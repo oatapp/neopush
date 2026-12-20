@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package neopush.v1;
+
+option go_package = "github.com/oatapp/neopush/api/proto/v1;pushv1";
+
+// AuthReq is sent by a client right after establishing a long connection.
+message AuthReq {
+  int64 app_id = 1;
+  string token = 2;          // Short-lived HS256 JWT issued by app backend
+  string device_id = 3;
+  string platform = 4;       // web | ios | android
+  int64 last_inbox_seq = 5;  // Client's last confirmed inbox_seq for catch-up
+}
+
+// AuthResp acknowledges authentication and reports the latest user inbox cursor.
+message AuthResp {
+  bool ok = 1;
+  string conn_id = 2;
+  int64 latest_inbox_seq = 3;
+  int32 heartbeat_sec = 4;
+  string error = 5;
+}
+
+// PushMessage carries a notification payload from server to client.
+message PushMessage {
+  int64 msg_id = 1;
+  int64 task_id = 2;
+  int64 inbox_seq = 3;
+  string title = 4;
+  string body = 5;
+  string collapse_key = 6;
+  string deep_link = 7;
+  string image_url = 8;
+  map<string, string> extra = 9;
+  int64 created_at_ms = 10;
+  int64 expire_at_ms = 11;
+}
+
+// PushAck confirms one or more delivered messages and advances the device ACK cursor.
+message PushAck {
+  repeated int64 msg_ids = 1;
+  int64 max_inbox_seq = 2;
+}
+
+// SyncReq asks the server for missed QoS 1 messages after last_inbox_seq.
+message SyncReq {
+  int64 last_inbox_seq = 1;
+  int32 limit = 2;
+}
+
+// SyncResp returns a page of missed QoS 1 messages.
+message SyncResp {
+  repeated PushMessage messages = 1;
+  bool has_more = 2;
+  int64 latest_inbox_seq = 3;
+}
+
+// SubReq subscribes or unsubscribes the authenticated user to/from topics.
+message SubReq {
+  string action = 1; // subscribe | unsubscribe
+  repeated string topics = 2;
+}
+
+// SubResp confirms a topic subscription mutation.
+message SubResp {
+  bool ok = 1;
+  string error = 2;
+}
+
+// ReconnectNotice instructs a client to reconnect gracefully with jitter.
+message ReconnectNotice {
+  string reason = 1;
+  int32 delay_ms = 2;
+  string target_addr = 3;
+}
+
+// KickNotice notifies a client before forcefully closing its connection.
+message KickNotice {
+  string reason = 1;
+}
+
+// RevokeNotice instructs a client to retract/remove a previously delivered message.
+message RevokeNotice {
+  int64 msg_id = 1;
+  string reason = 2;
+}
+
+// ReceiptReport reports displayed/clicked client funnel events.
+message ReceiptReport {
+  int64 msg_id = 1;
+  int64 task_id = 2;
+  string event_type = 3; // displayed | clicked
+  int64 timestamp_ms = 4;
+}
+
+// ErrorFrame reports standardized protocol or processing errors.
+message ErrorFrame {
+  int32 code = 1;
+  string message = 2;
+  uint64 ref_seq_id = 3;
+}

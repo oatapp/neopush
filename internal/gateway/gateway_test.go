@@ -1,0 +1,230 @@
+package gateway
+
+import (
+	"context"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/oatapp/neopush/internal/router"
+	"github.com/oatapp/neopush/pkg/protocol"
+)
+
+type stubBackend struct {
+	mu           sync.Mutex
+	secret       []byte
+	latestSeq    int64
+	syncMsgs     []protocol.PushMessage
+	topics       map[string][]string
+	delivered    []int64
+	fallbacks    []int64
+	receipts     []protocol.ReceiptReport
+	fallbackDone chan int64
+}
+
+func newStubBackend() *stubBackend {
+	return &stubBackend{
+		secret:       []byte("test-app-secret-32-bytes-0123456"),
+		topics:       make(map[string][]string),
+		fallbackDone: make(chan int64, 16),
+	}
+}
+
+func (s *stubBackend) GetAppSecret(_ context.Context, _ int64) ([]byte, error) {
+	return s.secret, nil
+}
+func (s *stubBackend) GetUserLatestInboxSeq(_ context.Context, _ int64, _ string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.latestSeq, nil
+}
+func (s *stubBackend) SyncUserInbox(_ context.Context, _ int64, _, _ string, afterSeq int64, _ int) ([]protocol.PushMessage, bool, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []protocol.PushMessage
+	for _, m := range s.syncMsgs {
+		if m.InboxSeq > afterSeq {
+			out = append(out, m)
+		}
+	}
+	return out, false, s.latestSeq, nil
+}
+func (s *stubBackend) SubscribeTopics(_ context.Context, _ int64, userID string, topics []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.topics[userID] = append(s.topics[userID], topics...)
+	return nil
+}
+func (s *stubBackend) UnsubscribeTopics(_ context.Context, _ int64, _ string, _ []string) error {
+	return nil
+}
+func (s *stubBackend) ListUserTopics(_ context.Context, _ int64, userID string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.topics[userID]...), nil
+}
+func (s *stubBackend) RecordDelivered(_ context.Context, _, _, msgID int64, _, _ string) {
+	s.mu.Lock()
+	s.delivered = append(s.delivered, msgID)
+	s.mu.Unlock()
+}
+func (s *stubBackend) RecordReceipt(_ context.Context, _ int64, _, _ string, report protocol.ReceiptReport) {
+	s.mu.Lock()
+	s.receipts = append(s.receipts, report)
+	s.mu.Unlock()
+}
+func (s *stubBackend) OnOfflineFallback(_ context.Context, _ int64, _, _ string, msg protocol.PushMessage) {
+	s.mu.Lock()
+	s.fallbacks = append(s.fallbacks, msg.MsgID)
+	s.mu.Unlock()
+	select {
+	case s.fallbackDone <- msg.MsgID:
+	default:
+	}
+}
+
+func dialAndAuth(t *testing.T, wsURL string, appID int64, userID, deviceID string, secret []byte) (*websocket.Conn, protocol.AuthResp) {
+	t.Helper()
+	ctx := t.Context()
+
+	tok, err := SignClientToken(ClientClaims{
+		AppID:    appID,
+		UserID:   userID,
+		DeviceID: deviceID,
+		Exp:      time.Now().Add(time.Hour).Unix(),
+	}, secret)
+	if err != nil {
+		t.Fatalf("SignClientToken failed: %v", err)
+	}
+
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial failed: %v", err)
+	}
+	body, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{
+		AppID:    appID,
+		Token:    tok,
+		DeviceID: deviceID,
+		Platform: "web",
+	})
+	raw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdAuthReq, Codec: protocol.CodecProto, SeqID: 1},
+		Body:   body,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, raw); err != nil {
+		t.Fatalf("write auth frame failed: %v", err)
+	}
+	_, respRaw, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read auth resp failed: %v", err)
+	}
+	f, err := protocol.DecodeFrame(respRaw)
+	if err != nil || f.Header.Cmd != protocol.CmdAuthResp {
+		t.Fatalf("unexpected auth resp frame: %+v err=%v", f.Header, err)
+	}
+	var resp protocol.AuthResp
+	if err := protocol.UnmarshalPayload(f.Header.Codec, f.Body, &resp); err != nil || !resp.OK {
+		t.Fatalf("auth failed: %+v err=%v", resp, err)
+	}
+	return ws, resp
+}
+
+func TestGatewayAuthHeartbeatTopicQoS1AndFallback(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	rt := router.NewMemoryRouter()
+	be := newStubBackend()
+	be.latestSeq = 5
+	be.syncMsgs = []protocol.PushMessage{{MsgID: 900, InboxSeq: 5, Title: "Missed", Body: "Catchup"}}
+
+	gw := New(Options{
+		GatewayID:         "gw-test",
+		HeartbeatInterval: 2 * time.Second,
+		HeartbeatTimeout:  6 * time.Second,
+		InflightTimeout:   80 * time.Millisecond,
+		DrainTimeout:      200 * time.Millisecond,
+	}, rt, be)
+	gw.Start(ctx)
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ws, authResp := dialAndAuth(t, wsURL, 1, "u1", "dev-1", be.secret)
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	if authResp.LatestInboxSeq != 5 {
+		t.Fatalf("LatestInboxSeq = %d, want 5", authResp.LatestInboxSeq)
+	}
+
+	// 1. PING -> PONG
+	pingRaw, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdPing, SeqID: 2}})
+	_ = ws.Write(ctx, websocket.MessageBinary, pingRaw)
+	_, pongRaw, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read pong failed: %v", err)
+	}
+	pongFrame, _ := protocol.DecodeFrame(pongRaw)
+	if pongFrame.Header.Cmd != protocol.CmdPong || pongFrame.Header.SeqID != 2 {
+		t.Fatalf("unexpected pong frame: %+v", pongFrame.Header)
+	}
+
+	// 2. SUB_REQ -> SUB_RESP & PushToTopic
+	subBody, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.SubReq{Action: "subscribe", Topics: []string{"news"}})
+	subRaw, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdSubReq, SeqID: 3}, Body: subBody})
+	_ = ws.Write(ctx, websocket.MessageBinary, subRaw)
+	_, subRespRaw, _ := ws.Read(ctx)
+	subRespFrame, _ := protocol.DecodeFrame(subRespRaw)
+	if subRespFrame.Header.Cmd != protocol.CmdSubResp {
+		t.Fatalf("expected CmdSubResp, got 0x%02x", byte(subRespFrame.Header.Cmd))
+	}
+	if n := gw.PushToTopic(1, "news", protocol.PushMessage{MsgID: 77, Title: "Breaking"}); n != 1 {
+		t.Fatalf("PushToTopic delivered %d, want 1", n)
+	}
+	_, topicRaw, _ := ws.Read(ctx)
+	topicFrame, _ := protocol.DecodeFrame(topicRaw)
+	if topicFrame.Header.Cmd != protocol.CmdPush {
+		t.Fatalf("expected CmdPush from topic, got 0x%02x", byte(topicFrame.Header.Cmd))
+	}
+
+	// 3. QoS 1 push without ACK -> expect 1 retry with IsDup=true, then offline fallback callback.
+	gw.PushToUser(1, "u1", "", protocol.QoS1, protocol.PushMessage{MsgID: 88, TaskID: 1, InboxSeq: 6, Title: "QoS1"})
+	_, firstRaw, _ := ws.Read(ctx)
+	firstFrame, _ := protocol.DecodeFrame(firstRaw)
+	if firstFrame.Header.IsDup {
+		t.Fatalf("first QoS1 frame must not have IsDup=true")
+	}
+	_, retryRaw, _ := ws.Read(ctx)
+	retryFrame, _ := protocol.DecodeFrame(retryRaw)
+	if !retryFrame.Header.IsDup {
+		t.Fatalf("retried QoS1 frame must have IsDup=true")
+	}
+	select {
+	case fbID := <-be.fallbackDone:
+		if fbID != 88 {
+			t.Fatalf("fallback msg_id = %d, want 88", fbID)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for QoS 1 offline fallback")
+	}
+
+	// 4. Graceful shutdown sends RECONNECT frame and completes cleanly.
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- gw.Shutdown(ctx)
+	}()
+	_, recRaw, err := ws.Read(ctx)
+	if err == nil {
+		recFrame, _ := protocol.DecodeFrame(recRaw)
+		if recFrame.Header.Cmd != protocol.CmdReconnect {
+			t.Fatalf("expected CmdReconnect on shutdown, got 0x%02x", byte(recFrame.Header.Cmd))
+		}
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "reconnecting")
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+}

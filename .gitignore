@@ -1,0 +1,15 @@
+# Build outputs
+bin/
+*.exe
+*.out
+coverage.out
+
+# Local environment & secrets
+.env
+.env.*
+
+# OS & editor artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp

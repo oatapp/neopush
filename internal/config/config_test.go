@@ -1,0 +1,94 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestKeyRingEncryptDecryptAndRotation(t *testing.T) {
+	t.Parallel()
+
+	keyV1 := strings.Repeat("a1", 32)
+	keyV2 := strings.Repeat("b2", 32)
+
+	ringV1, err := NewKeyRing("v1", map[string]string{"v1": keyV1})
+	if err != nil {
+		t.Fatalf("NewKeyRing v1 failed: %v", err)
+	}
+
+	secret := []byte("super-secret-apns-p8-key")
+	ct1, err := ringV1.Encrypt(secret)
+	if err != nil {
+		t.Fatalf("Encrypt failed: %v", err)
+	}
+	if !bytes.HasPrefix(ct1, []byte("v1:")) {
+		t.Fatalf("expected v1: prefix, got %q", ct1[:min(4, len(ct1))])
+	}
+
+	got, err := ringV1.Decrypt(ct1)
+	if err != nil {
+		t.Fatalf("Decrypt failed: %v", err)
+	}
+	if !bytes.Equal(got, secret) {
+		t.Fatalf("plaintext mismatch: got %q want %q", got, secret)
+	}
+
+	// Rotate to v2 while retaining v1 for decryption.
+	ringV2, err := NewKeyRing("v2", map[string]string{"v1": keyV1, "v2": keyV2})
+	if err != nil {
+		t.Fatalf("NewKeyRing v2 failed: %v", err)
+	}
+	needRot, err := ringV2.NeedsRotation(ct1)
+	if err != nil || !needRot {
+		t.Fatalf("NeedsRotation = (%v, %v), want (true, nil)", needRot, err)
+	}
+
+	ct2, err := ringV2.ReEncrypt(ct1)
+	if err != nil {
+		t.Fatalf("ReEncrypt failed: %v", err)
+	}
+	if !bytes.HasPrefix(ct2, []byte("v2:")) {
+		t.Fatalf("expected v2: prefix after rotation")
+	}
+	got2, err := ringV2.Decrypt(ct2)
+	if err != nil || !bytes.Equal(got2, secret) {
+		t.Fatalf("Decrypt after rotation = (%q, %v), want (%q, nil)", got2, err, secret)
+	}
+
+	// Tampered ciphertext must fail authentication.
+	tampered := append([]byte(nil), ct2...)
+	tampered[len(tampered)-1] ^= 0xFF
+	if _, err := ringV2.Decrypt(tampered); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("tampered decrypt error = %v, want ErrDecryptFailed", err)
+	}
+
+	// Unknown version must fail with ErrUnknownKeyVersion.
+	if _, err := ringV1.Decrypt(ct2); !errors.Is(err, ErrUnknownKeyVersion) {
+		t.Fatalf("unknown version decrypt error = %v, want ErrUnknownKeyVersion", err)
+	}
+}
+
+func TestConfigLoadAndParseKeySpec(t *testing.T) {
+	t.Setenv("NEOPUSH_MODE", "all")
+	t.Setenv("NEOPUSH_NODE_ID", "7")
+	t.Setenv("NEOPUSH_MASTER_KEY_VERSION", "v2")
+	t.Setenv("NEOPUSH_MASTER_KEYS", "v1="+strings.Repeat("11", 32)+",v2="+strings.Repeat("22", 32))
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	if cfg.NodeID != 7 || cfg.MasterKeyVersion != "v2" || len(cfg.MasterKeys) != 2 {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+
+	ring, err := NewKeyRing(cfg.MasterKeyVersion, cfg.MasterKeys)
+	if err != nil {
+		t.Fatalf("NewKeyRing from config failed: %v", err)
+	}
+	if ring.ActiveVersion() != "v2" {
+		t.Fatalf("ActiveVersion = %q, want v2", ring.ActiveVersion())
+	}
+}

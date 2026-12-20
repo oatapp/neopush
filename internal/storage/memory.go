@@ -1,0 +1,996 @@
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+type appUserKey struct {
+	appID  int64
+	userID string
+}
+
+type appDeviceKey struct {
+	appID    int64
+	deviceID string
+}
+
+type appBizKey struct {
+	appID    int64
+	bizMsgID string
+}
+
+type templateKey struct {
+	appID  int64
+	code   string
+	locale string
+}
+
+type topicKey struct {
+	appID int64
+	topic string
+}
+
+type tzRunKey struct {
+	taskID   int64
+	timezone string
+}
+
+type funnelKey struct {
+	appID     int64
+	taskID    int64
+	eventType string
+}
+
+// MemoryStore is a thread-safe in-memory Store implementation for unit tests and zero-dependency development.
+type MemoryStore struct {
+	mu           sync.RWMutex
+	appsByID     map[int64]App
+	appsByKey    map[string]int64
+	devices      map[appDeviceKey]Device
+	templates    map[templateKey]Template
+	tasks        map[int64]PushTask
+	tasksByBiz   map[appBizKey]int64
+	tzRuns       map[tzRunKey]TaskTimezoneRun
+	topics       map[topicKey]map[string]struct{}
+	userSeq      map[appUserKey]int64
+	inbox        map[appUserKey][]InboxMessage
+	logs         []DeliveryLog
+	nextLogID    int64
+	funnelCounts map[funnelKey]int64
+}
+
+// NewMemoryStore initializes an empty MemoryStore.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		appsByID:     make(map[int64]App),
+		appsByKey:    make(map[string]int64),
+		devices:      make(map[appDeviceKey]Device),
+		templates:    make(map[templateKey]Template),
+		tasks:        make(map[int64]PushTask),
+		tasksByBiz:   make(map[appBizKey]int64),
+		tzRuns:       make(map[tzRunKey]TaskTimezoneRun),
+		topics:       make(map[topicKey]map[string]struct{}),
+		userSeq:      make(map[appUserKey]int64),
+		inbox:        make(map[appUserKey][]InboxMessage),
+		funnelCounts: make(map[funnelKey]int64),
+	}
+}
+
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	return append([]byte(nil), b...)
+}
+
+func cloneDevice(d Device) Device {
+	d.WebPushSub = cloneBytes(d.WebPushSub)
+	d.Tags = slices.Clone(d.Tags)
+	if d.DNDStartMin != nil {
+		v := *d.DNDStartMin
+		d.DNDStartMin = &v
+	}
+	if d.DNDEndMin != nil {
+		v := *d.DNDEndMin
+		d.DNDEndMin = &v
+	}
+	return d
+}
+
+// CreateApp persists a new tenant application.
+func (m *MemoryStore) CreateApp(_ context.Context, app App) (App, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.appsByID[app.AppID]; exists {
+		return App{}, fmt.Errorf("%w: duplicate app_id %d", ErrConflict, app.AppID)
+	}
+	if _, exists := m.appsByKey[app.AppKey]; exists {
+		return App{}, fmt.Errorf("%w: duplicate app_key %q", ErrConflict, app.AppKey)
+	}
+	now := time.Now().UTC()
+	if app.QPSLimit <= 0 {
+		app.QPSLimit = 5000
+	}
+	if app.Status == 0 {
+		app.Status = 1
+	}
+	app.CreatedAt = now
+	app.UpdatedAt = now
+	app.AppSecretEnc = cloneBytes(app.AppSecretEnc)
+	app.VendorConfigsEnc = cloneBytes(app.VendorConfigsEnc)
+	app.WebhookSecretEnc = cloneBytes(app.WebhookSecretEnc)
+
+	m.appsByID[app.AppID] = app
+	m.appsByKey[app.AppKey] = app.AppID
+	return app, nil
+}
+
+// GetAppByKey returns an enabled app matching appKey.
+func (m *MemoryStore) GetAppByKey(_ context.Context, appKey string) (App, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	id, ok := m.appsByKey[appKey]
+	if !ok {
+		return App{}, ErrNotFound
+	}
+	app := m.appsByID[id]
+	if app.Status != 1 {
+		return App{}, ErrNotFound
+	}
+	return app, nil
+}
+
+// GetAppByID returns an app by appID.
+func (m *MemoryStore) GetAppByID(_ context.Context, appID int64) (App, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	app, ok := m.appsByID[appID]
+	if !ok {
+		return App{}, ErrNotFound
+	}
+	return app, nil
+}
+
+// ListApps returns all registered applications ordered by AppID.
+func (m *MemoryStore) ListApps(_ context.Context) ([]App, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]App, 0, len(m.appsByID))
+	for _, a := range m.appsByID {
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b App) int {
+		if a.AppID < b.AppID {
+			return -1
+		}
+		if a.AppID > b.AppID {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+// UpdateAppVendorConfigs replaces encrypted vendor credentials for appID.
+func (m *MemoryStore) UpdateAppVendorConfigs(_ context.Context, appID int64, enc []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	app, ok := m.appsByID[appID]
+	if !ok {
+		return ErrNotFound
+	}
+	app.VendorConfigsEnc = cloneBytes(enc)
+	app.UpdatedAt = time.Now().UTC()
+	m.appsByID[appID] = app
+	return nil
+}
+
+// UpdateAppSecret replaces the encrypted AppSecret for appID.
+func (m *MemoryStore) UpdateAppSecret(_ context.Context, appID int64, enc []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	app, ok := m.appsByID[appID]
+	if !ok {
+		return ErrNotFound
+	}
+	app.AppSecretEnc = cloneBytes(enc)
+	app.UpdatedAt = time.Now().UTC()
+	m.appsByID[appID] = app
+	return nil
+}
+
+// RegisterDevice atomically deactivates stale devices sharing the same active push token and upserts dev.
+func (m *MemoryStore) RegisterDevice(_ context.Context, dev Device) (Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	if dev.Vendor == "" {
+		dev.Vendor = "none"
+	}
+	if dev.Locale == "" {
+		dev.Locale = "zh-CN"
+	}
+	if dev.Timezone == "" {
+		dev.Timezone = "UTC"
+	}
+
+	// Deactivate any other active device holding the same (app_id, vendor, push_token).
+	if dev.Vendor != "none" && dev.PushToken != "" {
+		for k, existing := range m.devices {
+			if k.appID == dev.AppID && k.deviceID != dev.DeviceID &&
+				existing.Status == 1 && existing.Vendor == dev.Vendor && existing.PushToken == dev.PushToken {
+				existing.Status = 0
+				existing.PushToken = ""
+				existing.UpdatedAt = now
+				m.devices[k] = existing
+			}
+		}
+	}
+
+	key := appDeviceKey{appID: dev.AppID, deviceID: dev.DeviceID}
+	if prev, ok := m.devices[key]; ok {
+		if dev.UserID == "" {
+			dev.UserID = prev.UserID
+		}
+		if dev.Vendor == "none" {
+			dev.PushToken = ""
+			dev.WebPushSub = nil
+		} else {
+			if dev.PushToken == "" {
+				dev.PushToken = prev.PushToken
+			}
+			if len(dev.WebPushSub) == 0 {
+				dev.WebPushSub = prev.WebPushSub
+			}
+		}
+		if dev.AppVersion == "" {
+			dev.AppVersion = prev.AppVersion
+		}
+		if dev.Tags == nil {
+			dev.Tags = prev.Tags
+		}
+		dev.CreatedAt = prev.CreatedAt
+	} else {
+		dev.CreatedAt = now
+	}
+	dev.Status = 1
+	dev.LastActiveAt = now
+	dev.UpdatedAt = now
+	stored := cloneDevice(dev)
+	m.devices[key] = stored
+	return cloneDevice(stored), nil
+}
+
+// BindDeviceUser explicitly binds a device to userID.
+func (m *MemoryStore) BindDeviceUser(_ context.Context, appID int64, deviceID, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := appDeviceKey{appID: appID, deviceID: deviceID}
+	dev, ok := m.devices[key]
+	if !ok {
+		return ErrNotFound
+	}
+	dev.UserID = userID
+	dev.LastActiveAt = time.Now().UTC()
+	dev.UpdatedAt = dev.LastActiveAt
+	m.devices[key] = dev
+	return nil
+}
+
+// UnbindDeviceUser explicitly clears user_id on a device (e.g. on logout).
+func (m *MemoryStore) UnbindDeviceUser(_ context.Context, appID int64, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := appDeviceKey{appID: appID, deviceID: deviceID}
+	dev, ok := m.devices[key]
+	if !ok {
+		return ErrNotFound
+	}
+	dev.UserID = ""
+	dev.UpdatedAt = time.Now().UTC()
+	m.devices[key] = dev
+	return nil
+}
+
+// ClearDevicePushToken clears vendor token metadata for a device.
+func (m *MemoryStore) ClearDevicePushToken(_ context.Context, appID int64, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := appDeviceKey{appID: appID, deviceID: deviceID}
+	dev, ok := m.devices[key]
+	if !ok {
+		return ErrNotFound
+	}
+	dev.Vendor = "none"
+	dev.PushToken = ""
+	dev.WebPushSub = nil
+	dev.UpdatedAt = time.Now().UTC()
+	m.devices[key] = dev
+	return nil
+}
+
+// DeleteDevice permanently removes a device record.
+func (m *MemoryStore) DeleteDevice(_ context.Context, appID int64, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.devices, appDeviceKey{appID: appID, deviceID: deviceID})
+	return nil
+}
+
+// DeleteUserData permanently removes all devices, inbox messages, sequence cursor, and topic subscriptions for a user.
+func (m *MemoryStore) DeleteUserData(_ context.Context, appID int64, userID string, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, dev := range m.devices {
+		if k.appID == appID && dev.UserID == userID {
+			delete(m.devices, k)
+		}
+	}
+	uk := appUserKey{appID: appID, userID: userID}
+	delete(m.inbox, uk)
+	delete(m.userSeq, uk)
+	for tk, users := range m.topics {
+		if tk.appID == appID {
+			delete(users, userID)
+		}
+	}
+	return nil
+}
+
+// GetDevice fetches a device by (appID, deviceID).
+func (m *MemoryStore) GetDevice(_ context.Context, appID int64, deviceID string) (Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	dev, ok := m.devices[appDeviceKey{appID: appID, deviceID: deviceID}]
+	if !ok {
+		return Device{}, ErrNotFound
+	}
+	return cloneDevice(dev), nil
+}
+
+// ListActiveDevicesByUser returns active devices bound to userID.
+func (m *MemoryStore) ListActiveDevicesByUser(_ context.Context, appID int64, userID string) ([]Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []Device
+	for _, dev := range m.devices {
+		if dev.AppID == appID && dev.UserID == userID && dev.Status == 1 {
+			out = append(out, cloneDevice(dev))
+		}
+	}
+	sortDevicesByID(out)
+	return out, nil
+}
+
+// ListActiveDevicesByUsers returns active devices bound to any user in userIDs.
+func (m *MemoryStore) ListActiveDevicesByUsers(_ context.Context, appID int64, userIDs []string) ([]Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	set := make(map[string]struct{}, len(userIDs))
+	for _, u := range userIDs {
+		set[u] = struct{}{}
+	}
+	var out []Device
+	for _, dev := range m.devices {
+		if dev.AppID == appID && dev.Status == 1 {
+			if _, ok := set[dev.UserID]; ok {
+				out = append(out, cloneDevice(dev))
+			}
+		}
+	}
+	sortDevicesByID(out)
+	return out, nil
+}
+
+// ListActiveDevicesByApp returns a keyset-paginated slice of active devices in appID.
+func (m *MemoryStore) ListActiveDevicesByApp(_ context.Context, appID int64, lastDeviceID string, limit int) ([]Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []Device
+	for _, dev := range m.devices {
+		if dev.AppID == appID && dev.Status == 1 && dev.DeviceID > lastDeviceID {
+			out = append(out, cloneDevice(dev))
+		}
+	}
+	sortDevicesByID(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// MarkDeviceTokenInvalid marks any active device holding (appID, vendor, token) as invalid.
+func (m *MemoryStore) MarkDeviceTokenInvalid(_ context.Context, appID int64, vendor, token string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	for k, dev := range m.devices {
+		if k.appID == appID && dev.Vendor == vendor && dev.PushToken == token && dev.Status == 1 {
+			dev.Status = 0
+			dev.UpdatedAt = now
+			m.devices[k] = dev
+		}
+	}
+	return nil
+}
+
+// UpdateDeviceTags replaces the tags slice on a device.
+func (m *MemoryStore) UpdateDeviceTags(_ context.Context, appID int64, deviceID string, tags []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	k := appDeviceKey{appID: appID, deviceID: deviceID}
+	dev, ok := m.devices[k]
+	if !ok {
+		return ErrNotFound
+	}
+	dev.Tags = slices.Clone(tags)
+	dev.UpdatedAt = time.Now().UTC()
+	m.devices[k] = dev
+	return nil
+}
+
+// ListActiveDevicesByTagFilter evaluates structured all/any/not tag filters with keyset pagination.
+func (m *MemoryStore) ListActiveDevicesByTagFilter(_ context.Context, appID int64, filter TagFilter, lastDeviceID string, limit int) ([]Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []Device
+	for _, dev := range m.devices {
+		if dev.AppID != appID || dev.Status != 1 || dev.DeviceID <= lastDeviceID {
+			continue
+		}
+		if matchesTagFilter(dev.Tags, filter) {
+			out = append(out, cloneDevice(dev))
+		}
+	}
+	sortDevicesByID(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListActiveDevicesByTimezone returns keyset-paginated active devices in a specific IANA timezone.
+func (m *MemoryStore) ListActiveDevicesByTimezone(_ context.Context, appID int64, timezone, lastDeviceID string, limit int) ([]Device, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []Device
+	for _, dev := range m.devices {
+		if dev.AppID == appID && dev.Status == 1 && dev.Timezone == timezone && dev.DeviceID > lastDeviceID {
+			out = append(out, cloneDevice(dev))
+		}
+	}
+	sortDevicesByID(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListDistinctActiveTimezones returns sorted distinct timezones among active devices for appID.
+func (m *MemoryStore) ListDistinctActiveTimezones(_ context.Context, appID int64) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	seen := make(map[string]struct{})
+	for _, dev := range m.devices {
+		if dev.AppID == appID && dev.Status == 1 {
+			seen[dev.Timezone] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for tz := range seen {
+		out = append(out, tz)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// UpsertTemplate creates or updates a localized template, incrementing its version on update.
+func (m *MemoryStore) UpsertTemplate(_ context.Context, tpl Template) (Template, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	if tpl.Locale == "" {
+		tpl.Locale = "zh-CN"
+	}
+	if len(tpl.ExtraTpl) == 0 {
+		tpl.ExtraTpl = json.RawMessage(`{}`)
+	}
+	k := templateKey{appID: tpl.AppID, code: tpl.TemplateCode, locale: tpl.Locale}
+	if prev, ok := m.templates[k]; ok {
+		tpl.Version = prev.Version + 1
+		tpl.CreatedAt = prev.CreatedAt
+	} else {
+		tpl.Version = 1
+		tpl.CreatedAt = now
+	}
+	tpl.UpdatedAt = now
+	tpl.ExtraTpl = cloneBytes(tpl.ExtraTpl)
+	m.templates[k] = tpl
+	return tpl, nil
+}
+
+// GetTemplate fetches a localized template.
+func (m *MemoryStore) GetTemplate(_ context.Context, appID int64, code, locale string) (Template, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	tpl, ok := m.templates[templateKey{appID: appID, code: code, locale: locale}]
+	if !ok {
+		return Template{}, ErrNotFound
+	}
+	return tpl, nil
+}
+
+// CreatePushTask stores a push task while enforcing unique (app_id, biz_msg_id) when biz_msg_id is non-empty.
+func (m *MemoryStore) CreatePushTask(_ context.Context, task PushTask) (PushTask, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if task.BizMsgID != "" {
+		bk := appBizKey{appID: task.AppID, bizMsgID: task.BizMsgID}
+		if _, dup := m.tasksByBiz[bk]; dup {
+			return PushTask{}, fmt.Errorf("%w: duplicate biz_msg_id %q", ErrConflict, task.BizMsgID)
+		}
+		m.tasksByBiz[bk] = task.TaskID
+	}
+	now := time.Now().UTC()
+	if task.TTLSec <= 0 {
+		task.TTLSec = 86400
+	}
+	task.CreatedAt = now
+	task.UpdatedAt = now
+	task.TargetExpr = cloneBytes(task.TargetExpr)
+	task.Payload = cloneBytes(task.Payload)
+	m.tasks[task.TaskID] = task
+	return task, nil
+}
+
+// GetPushTask fetches a push task by (appID, taskID).
+func (m *MemoryStore) GetPushTask(_ context.Context, appID, taskID int64) (PushTask, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	task, ok := m.tasks[taskID]
+	if !ok || task.AppID != appID {
+		return PushTask{}, ErrNotFound
+	}
+	return task, nil
+}
+
+// ListPushTasks returns recent push tasks for appID sorted newest-first.
+func (m *MemoryStore) ListPushTasks(_ context.Context, appID int64, limit int) ([]PushTask, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []PushTask
+	for _, t := range m.tasks {
+		if t.AppID == appID {
+			out = append(out, t)
+		}
+	}
+	slices.SortFunc(out, func(a, b PushTask) int {
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		return 0
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ClaimDueScheduledTasks atomically transitions due non-timezone scheduled tasks from Pending to Running.
+func (m *MemoryStore) ClaimDueScheduledTasks(_ context.Context, now time.Time, limit int) ([]PushTask, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var due []PushTask
+	for _, t := range m.tasks {
+		if t.Status == TaskPending && !t.RespectTimezone && t.ScheduleAt != nil && !t.ScheduleAt.After(now) {
+			due = append(due, t)
+		}
+	}
+	slices.SortFunc(due, func(a, b PushTask) int {
+		return a.ScheduleAt.Compare(*b.ScheduleAt)
+	})
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	ts := time.Now().UTC()
+	for i := range due {
+		due[i].Status = TaskRunning
+		due[i].UpdatedAt = ts
+		m.tasks[due[i].TaskID] = due[i]
+	}
+	return due, nil
+}
+
+// UpdatePushTaskStatusCAS transitions taskID from expected to next if its current status matches expected.
+func (m *MemoryStore) UpdatePushTaskStatusCAS(_ context.Context, taskID int64, expected, next TaskStatus) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	t, ok := m.tasks[taskID]
+	if !ok || t.Status != expected {
+		return false, nil
+	}
+	t.Status = next
+	t.UpdatedAt = time.Now().UTC()
+	m.tasks[taskID] = t
+	return true, nil
+}
+
+// CreateTaskTimezoneRun records a per-timezone slice for a scheduled task (idempotent).
+func (m *MemoryStore) CreateTaskTimezoneRun(_ context.Context, run TaskTimezoneRun) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	k := tzRunKey{taskID: run.TaskID, timezone: run.Timezone}
+	if _, exists := m.tzRuns[k]; exists {
+		return nil
+	}
+	now := time.Now().UTC()
+	run.Status = TZRunPending
+	run.CreatedAt = now
+	run.UpdatedAt = now
+	m.tzRuns[k] = run
+	return nil
+}
+
+// ClaimDueTimezoneRuns atomically claims due timezone slices from Pending to Running.
+func (m *MemoryStore) ClaimDueTimezoneRuns(_ context.Context, now time.Time, limit int) ([]TaskTimezoneRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var due []TaskTimezoneRun
+	for _, r := range m.tzRuns {
+		if r.Status == TZRunPending && !r.FireAt.After(now) {
+			due = append(due, r)
+		}
+	}
+	slices.SortFunc(due, func(a, b TaskTimezoneRun) int {
+		return a.FireAt.Compare(b.FireAt)
+	})
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	ts := time.Now().UTC()
+	for i := range due {
+		due[i].Status = TZRunRunning
+		due[i].UpdatedAt = ts
+		m.tzRuns[tzRunKey{taskID: due[i].TaskID, timezone: due[i].Timezone}] = due[i]
+	}
+	return due, nil
+}
+
+// UpdateTaskTimezoneRunStatusCAS transitions a timezone run status with CAS semantics.
+func (m *MemoryStore) UpdateTaskTimezoneRunStatusCAS(_ context.Context, taskID int64, tz string, expected, next TimezoneRunStatus) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	k := tzRunKey{taskID: taskID, timezone: tz}
+	r, ok := m.tzRuns[k]
+	if !ok || r.Status != expected {
+		return false, nil
+	}
+	r.Status = next
+	r.UpdatedAt = time.Now().UTC()
+	m.tzRuns[k] = r
+	return true, nil
+}
+
+// CountRemainingTimezoneRuns counts pending or running timezone slices for taskID.
+func (m *MemoryStore) CountRemainingTimezoneRuns(_ context.Context, taskID int64) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var n int64
+	for _, r := range m.tzRuns {
+		if r.TaskID == taskID && (r.Status == TZRunPending || r.Status == TZRunRunning) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// NextUserInboxSeq atomically increments and returns the authoritative inbox_seq for (appID, userID).
+func (m *MemoryStore) NextUserInboxSeq(_ context.Context, appID int64, userID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	k := appUserKey{appID: appID, userID: userID}
+	m.userSeq[k]++
+	return m.userSeq[k], nil
+}
+
+// GetUserLatestInboxSeq returns the latest authoritative inbox_seq for (appID, userID).
+func (m *MemoryStore) GetUserLatestInboxSeq(_ context.Context, appID int64, userID string) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.userSeq[appUserKey{appID: appID, userID: userID}], nil
+}
+
+// InsertInboxMessage appends a QoS 1 message into user_inbox.
+func (m *MemoryStore) InsertInboxMessage(_ context.Context, msg InboxMessage) (InboxMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	msg.Payload = cloneBytes(msg.Payload)
+	msg.FallbackDevices = slices.Clone(msg.FallbackDevices)
+	k := appUserKey{appID: msg.AppID, userID: msg.UserID}
+	m.inbox[k] = append(m.inbox[k], msg)
+	return msg, nil
+}
+
+// SyncUserInbox returns non-revoked, non-expired messages after afterSeq visible to deviceID.
+func (m *MemoryStore) SyncUserInbox(_ context.Context, appID int64, userID string, afterSeq int64, since time.Time, deviceID string, limit int) ([]InboxMessage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	now := time.Now().UTC()
+	msgs := m.inbox[appUserKey{appID: appID, userID: userID}]
+	var out []InboxMessage
+	for _, msg := range msgs {
+		if msg.InboxSeq <= afterSeq || msg.CreatedAt.Before(since) || msg.Revoked || !msg.ExpireAt.After(now) {
+			continue
+		}
+		if msg.TargetDeviceID != "" && msg.TargetDeviceID != deviceID {
+			continue
+		}
+		if slices.Contains(msg.FallbackDevices, deviceID) {
+			continue
+		}
+		cp := msg
+		cp.Payload = cloneBytes(msg.Payload)
+		cp.FallbackDevices = slices.Clone(msg.FallbackDevices)
+		out = append(out, cp)
+	}
+	slices.SortFunc(out, func(a, b InboxMessage) int {
+		if a.InboxSeq < b.InboxSeq {
+			return -1
+		}
+		if a.InboxSeq > b.InboxSeq {
+			return 1
+		}
+		return 0
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// MarkInboxFallbackDevice records deviceID on the inbox message to suppress duplicate SYNC delivery.
+func (m *MemoryStore) MarkInboxFallbackDevice(_ context.Context, appID, msgID int64, deviceID string, since time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, msgs := range m.inbox {
+		if k.appID != appID {
+			continue
+		}
+		for i := range msgs {
+			if msgs[i].MsgID == msgID && !msgs[i].CreatedAt.Before(since) {
+				if !slices.Contains(msgs[i].FallbackDevices, deviceID) {
+					msgs[i].FallbackDevices = append(msgs[i].FallbackDevices, deviceID)
+				}
+			}
+		}
+		m.inbox[k] = msgs
+	}
+	return nil
+}
+
+// RevokeInboxMessage marks matching messages as revoked.
+func (m *MemoryStore) RevokeInboxMessage(_ context.Context, appID, msgID int64, since time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, msgs := range m.inbox {
+		if k.appID != appID {
+			continue
+		}
+		for i := range msgs {
+			if msgs[i].MsgID == msgID && !msgs[i].CreatedAt.Before(since) {
+				msgs[i].Revoked = true
+			}
+		}
+		m.inbox[k] = msgs
+	}
+	return nil
+}
+
+// SubscribeTopic subscribes userID to topic under appID.
+func (m *MemoryStore) SubscribeTopic(_ context.Context, appID int64, topic, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	tk := topicKey{appID: appID, topic: topic}
+	if m.topics[tk] == nil {
+		m.topics[tk] = make(map[string]struct{})
+	}
+	m.topics[tk][userID] = struct{}{}
+	return nil
+}
+
+// UnsubscribeTopic removes userID from topic under appID.
+func (m *MemoryStore) UnsubscribeTopic(_ context.Context, appID int64, topic, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	tk := topicKey{appID: appID, topic: topic}
+	delete(m.topics[tk], userID)
+	return nil
+}
+
+// ListUserTopics returns all topics subscribed by userID under appID.
+func (m *MemoryStore) ListUserTopics(_ context.Context, appID int64, userID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []string
+	for tk, users := range m.topics {
+		if tk.appID == appID {
+			if _, ok := users[userID]; ok {
+				out = append(out, tk.topic)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// ListTopicUsers returns keyset-paginated userIDs subscribed to topic.
+func (m *MemoryStore) ListTopicUsers(_ context.Context, appID int64, topic, lastUserID string, limit int) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	users := m.topics[topicKey{appID: appID, topic: topic}]
+	var out []string
+	for u := range users {
+		if u > lastUserID {
+			out = append(out, u)
+		}
+	}
+	slices.Sort(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// InsertDeliveryLog appends a delivery event record.
+func (m *MemoryStore) InsertDeliveryLog(_ context.Context, log DeliveryLog) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.nextLogID++
+	log.ID = m.nextLogID
+	if log.CreatedAt.IsZero() {
+		log.CreatedAt = time.Now().UTC()
+	}
+	m.logs = append(m.logs, log)
+	return nil
+}
+
+// ListMessageTrace returns all delivery events for msgID since the given timestamp.
+func (m *MemoryStore) ListMessageTrace(_ context.Context, appID, msgID int64, since time.Time) ([]DeliveryLog, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []DeliveryLog
+	for _, l := range m.logs {
+		if l.AppID == appID && l.MsgID == msgID && !l.CreatedAt.Before(since) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// AddTaskFunnelCount increments the task rollup counter for eventType.
+func (m *MemoryStore) AddTaskFunnelCount(_ context.Context, appID, taskID int64, eventType string, delta int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	k := funnelKey{appID: appID, taskID: taskID, eventType: eventType}
+	m.funnelCounts[k] += delta
+	return nil
+}
+
+// GetTaskFunnelStats returns all funnel event counts for (appID, taskID).
+func (m *MemoryStore) GetTaskFunnelStats(_ context.Context, appID, taskID int64) (map[string]int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make(map[string]int64)
+	for k, total := range m.funnelCounts {
+		if k.appID == appID && k.taskID == taskID {
+			out[k.eventType] = total
+		}
+	}
+	return out, nil
+}
+
+// EnsurePartitionsAhead is a no-op for MemoryStore.
+func (m *MemoryStore) EnsurePartitionsAhead(_ context.Context, _ int) error { return nil }
+
+// DropExpiredPartitions is a no-op for MemoryStore.
+func (m *MemoryStore) DropExpiredPartitions(_ context.Context, _ int) (int, error) { return 0, nil }
+
+// CheckDefaultPartitionsNonEmpty reports clean partition health for MemoryStore.
+func (m *MemoryStore) CheckDefaultPartitionsNonEmpty(_ context.Context) (PartitionHealth, error) {
+	return PartitionHealth{}, nil
+}
+
+func sortDevicesByID(devs []Device) {
+	slices.SortFunc(devs, func(a, b Device) int {
+		if a.DeviceID < b.DeviceID {
+			return -1
+		}
+		if a.DeviceID > b.DeviceID {
+			return 1
+		}
+		return 0
+	})
+}
+
+func matchesTagFilter(tags []string, f TagFilter) bool {
+	for _, req := range f.All {
+		if !slices.Contains(tags, req) {
+			return false
+		}
+	}
+	if len(f.Any) > 0 {
+		matchedAny := false
+		for _, cand := range f.Any {
+			if slices.Contains(tags, cand) {
+				matchedAny = true
+				break
+			}
+		}
+		if !matchedAny {
+			return false
+		}
+	}
+	for _, excl := range f.Not {
+		if slices.Contains(tags, excl) {
+			return false
+		}
+	}
+	return true
+}

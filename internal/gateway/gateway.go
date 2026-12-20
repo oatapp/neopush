@@ -1,0 +1,756 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/oatapp/neopush/internal/router"
+	"github.com/oatapp/neopush/pkg/protocol"
+)
+
+// Backend is the consumer-side interface gateway uses to interact with logic/analytics without touching PostgreSQL.
+type Backend interface {
+	GetAppSecret(ctx context.Context, appID int64) ([]byte, error)
+	GetUserLatestInboxSeq(ctx context.Context, appID int64, userID string) (int64, error)
+	SyncUserInbox(ctx context.Context, appID int64, userID, deviceID string, afterSeq int64, limit int) ([]protocol.PushMessage, bool, int64, error)
+	SubscribeTopics(ctx context.Context, appID int64, userID string, topics []string) error
+	UnsubscribeTopics(ctx context.Context, appID int64, userID string, topics []string) error
+	ListUserTopics(ctx context.Context, appID int64, userID string) ([]string, error)
+	RecordDelivered(ctx context.Context, appID, taskID, msgID int64, userID, deviceID string)
+	RecordReceipt(ctx context.Context, appID int64, userID, deviceID string, report protocol.ReceiptReport)
+	OnOfflineFallback(ctx context.Context, appID int64, userID, deviceID string, msg protocol.PushMessage)
+}
+
+// Options configures gateway timeouts, heartbeat cadence, and graceful drain behavior.
+type Options struct {
+	GatewayID         string
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
+	InflightTimeout   time.Duration
+	DrainTimeout      time.Duration
+	SecretCacheTTL    time.Duration
+}
+
+type inflightEntry struct {
+	msg     protocol.PushMessage
+	codec   protocol.Codec
+	sentAt  time.Time
+	retried bool
+	seqID   uint64
+}
+
+// ClientConn represents a single authenticated WebSocket client connection.
+type ClientConn struct {
+	ConnID   string
+	AppID    int64
+	UserID   string
+	DeviceID string
+	Platform string
+	Codec    protocol.Codec
+
+	ws           *websocket.Conn
+	sendCh       chan []byte
+	closeOnce    sync.Once
+	closed       chan struct{}
+	seqCounter   atomic.Uint64
+	lastActiveMS atomic.Int64
+
+	topicsMu sync.RWMutex
+	topics   map[string]struct{}
+
+	inflightMu sync.Mutex
+	inflight   map[int64]*inflightEntry
+}
+
+func (c *ClientConn) nextSeq() uint64 {
+	return c.seqCounter.Add(1)
+}
+
+func (c *ClientConn) touch() {
+	c.lastActiveMS.Store(time.Now().UnixMilli())
+}
+
+func (c *ClientConn) addTopic(topic string) {
+	c.topicsMu.Lock()
+	if c.topics == nil {
+		c.topics = make(map[string]struct{})
+	}
+	c.topics[topic] = struct{}{}
+	c.topicsMu.Unlock()
+}
+
+func (c *ClientConn) removeTopic(topic string) {
+	c.topicsMu.Lock()
+	delete(c.topics, topic)
+	c.topicsMu.Unlock()
+}
+
+// TopicsSnapshot returns a copy of topics currently attached to this connection.
+func (c *ClientConn) TopicsSnapshot() []string {
+	c.topicsMu.RLock()
+	defer c.topicsMu.RUnlock()
+	out := make([]string, 0, len(c.topics))
+	for t := range c.topics {
+		out = append(out, t)
+	}
+	return out
+}
+
+func (c *ClientConn) enqueue(raw []byte) bool {
+	select {
+	case <-c.closed:
+		return false
+	default:
+	}
+	select {
+	case c.sendCh <- raw:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *ClientConn) sendFrame(cmd protocol.Command, qos protocol.QoS, isDup bool, seqID uint64, payload any) error {
+	var body []byte
+	if payload != nil {
+		var err error
+		body, err = protocol.MarshalPayload(c.Codec, payload)
+		if err != nil {
+			return fmt.Errorf("gateway: marshal cmd 0x%02x: %w", byte(cmd), err)
+		}
+	}
+	raw, err := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{
+			Version:  protocol.ProtocolVersion,
+			IsDup:    isDup,
+			QoS:      qos,
+			Compress: protocol.CompressNone,
+			Codec:    c.Codec,
+			Cmd:      cmd,
+			SeqID:    seqID,
+		},
+		Body: body,
+	})
+	if err != nil {
+		return err
+	}
+	if !c.enqueue(raw) {
+		return errors.New("gateway: send buffer full or connection closed")
+	}
+	return nil
+}
+
+func (c *ClientConn) close(code websocket.StatusCode, reason string) {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		_ = c.ws.Close(code, reason)
+	})
+}
+
+// Gateway serves WebSocket Binary long connections, manages QoS 1 inflight retries, and coordinates graceful drain.
+type Gateway struct {
+	opts     Options
+	router   router.Router
+	backend  Backend
+	secrets  *SecretCache
+	manager  *ConnManager
+	connSeq  atomic.Uint64
+	draining atomic.Bool
+	bgCancel context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+// New creates a Gateway bound to rt and backend. Call Start(ctx) to run background heartbeat/retry loops.
+func New(opts Options, rt router.Router, backend Backend) *Gateway {
+	if opts.GatewayID == "" {
+		opts.GatewayID = "gw-1"
+	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = 30 * time.Second
+	}
+	if opts.HeartbeatTimeout <= opts.HeartbeatInterval {
+		opts.HeartbeatTimeout = opts.HeartbeatInterval * 3
+	}
+	if opts.InflightTimeout <= 0 {
+		opts.InflightTimeout = 5 * time.Second
+	}
+	if opts.DrainTimeout <= 0 {
+		opts.DrainTimeout = 5 * time.Second
+	}
+	if opts.SecretCacheTTL <= 0 {
+		opts.SecretCacheTTL = 60 * time.Second
+	}
+
+	g := &Gateway{
+		opts:    opts,
+		router:  rt,
+		backend: backend,
+		manager: NewConnManager(),
+	}
+	g.secrets = NewSecretCache(opts.SecretCacheTTL, backend.GetAppSecret)
+	return g
+}
+
+// Manager exposes the sharded ConnManager for diagnostics and metrics.
+func (g *Gateway) Manager() *ConnManager {
+	return g.manager
+}
+
+// InvalidateAppSecret evicts appID from the local JWT signing secret cache.
+func (g *Gateway) InvalidateAppSecret(appID int64) {
+	g.secrets.Invalidate(appID)
+}
+
+// Start launches the gateway heartbeat loop and QoS 1 inflight retry/idle-eviction scanner.
+func (g *Gateway) Start(ctx context.Context) {
+	bgCtx, cancel := context.WithCancel(ctx)
+	g.bgCancel = cancel
+
+	// Initial heartbeat so routes registered immediately see this gateway alive.
+	_ = g.router.HeartbeatGateway(bgCtx, g.opts.GatewayID, g.opts.HeartbeatTimeout)
+
+	g.wg.Go(func() {
+		g.heartbeatLoop(bgCtx)
+	})
+	g.wg.Go(func() {
+		g.scannerLoop(bgCtx)
+	})
+}
+
+func (g *Gateway) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(g.opts.HeartbeatInterval / 2)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := g.router.HeartbeatGateway(ctx, g.opts.GatewayID, g.opts.HeartbeatTimeout); err != nil {
+				slog.WarnContext(ctx, "gateway heartbeat failed", "gw_id", g.opts.GatewayID, "error", err)
+			}
+		}
+	}
+}
+
+func (g *Gateway) scannerLoop(ctx context.Context) {
+	scanInterval := min(g.opts.InflightTimeout/4, time.Second)
+	if scanInterval < 20*time.Millisecond {
+		scanInterval = 20 * time.Millisecond
+	}
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.scanConnections(ctx)
+		}
+	}
+}
+
+func (g *Gateway) scanConnections(ctx context.Context) {
+	now := time.Now()
+	idleCutoffMS := now.Add(-g.opts.HeartbeatTimeout).UnixMilli()
+
+	for _, conn := range g.manager.All() {
+		// Evict zombie connections exceeding heartbeat timeout.
+		if conn.lastActiveMS.Load() < idleCutoffMS {
+			slog.InfoContext(ctx, "evicting idle gateway connection", "conn_id", conn.ConnID, "user_id", conn.UserID)
+			conn.close(websocket.StatusGoingAway, "heartbeat timeout")
+			continue
+		}
+
+		// Scan QoS 1 inflight window: retry once with IsDup=true, then fall back to offline vendor push.
+		var toRetry []*inflightEntry
+		var toFallback []*inflightEntry
+
+		conn.inflightMu.Lock()
+		for msgID, entry := range conn.inflight {
+			if now.Sub(entry.sentAt) < g.opts.InflightTimeout {
+				continue
+			}
+			if !entry.retried {
+				entry.retried = true
+				entry.sentAt = now
+				cp := *entry
+				toRetry = append(toRetry, &cp)
+			} else {
+				cp := *entry
+				toFallback = append(toFallback, &cp)
+				delete(conn.inflight, msgID)
+			}
+		}
+		conn.inflightMu.Unlock()
+
+		for _, e := range toRetry {
+			_ = conn.sendFrame(protocol.CmdPush, protocol.QoS1, true, e.seqID, e.msg)
+		}
+		for _, e := range toFallback {
+			g.backend.OnOfflineFallback(ctx, conn.AppID, conn.UserID, conn.DeviceID, e.msg)
+		}
+	}
+}
+
+// ServeHTTP upgrades an HTTP request to a NeoPush WebSocket Binary long connection.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.draining.Load() {
+		http.Error(w, "gateway draining", http.StatusServiceUnavailable)
+		return
+	}
+	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Allow browser/SDK origins; auth is strictly enforced via AUTH_REQ JWT.
+	})
+	if err != nil {
+		slog.DebugContext(r.Context(), "websocket accept failed", "error", err)
+		return
+	}
+	wsConn.SetReadLimit(int64(protocol.HeaderSize) + 60 + int64(protocol.MaxBodyLen))
+
+	g.wg.Add(1)
+	defer g.wg.Done()
+	g.handleConnection(r.Context(), wsConn)
+}
+
+func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn) {
+	connCtx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	// Step 1: Expect AUTH_REQ within 10s.
+	authCtx, authCancel := context.WithTimeout(connCtx, 10*time.Second)
+	msgType, raw, err := wsConn.Read(authCtx)
+	authCancel()
+	if err != nil || msgType != websocket.MessageBinary {
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "expected binary AUTH_REQ")
+		return
+	}
+	frame, err := protocol.DecodeFrame(raw)
+	if err != nil || frame.Header.Cmd != protocol.CmdAuthReq {
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "invalid AUTH_REQ frame")
+		return
+	}
+
+	var authReq protocol.AuthReq
+	if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &authReq); err != nil {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "malformed auth payload"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "malformed auth payload")
+		return
+	}
+
+	secret, err := g.secrets.Get(connCtx, authReq.AppID)
+	if err != nil {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unknown app"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "unknown app")
+		return
+	}
+	claims, err := VerifyClientToken(authReq.Token, secret, time.Now())
+	if err != nil || claims.AppID != authReq.AppID {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unauthorized"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "unauthorized")
+		return
+	}
+	if authReq.DeviceID == "" {
+		authReq.DeviceID = claims.DeviceID
+	}
+	if authReq.DeviceID == "" {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id required"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id required")
+		return
+	}
+
+	connID := fmt.Sprintf("%s-%d", g.opts.GatewayID, g.connSeq.Add(1))
+	cc := &ClientConn{
+		ConnID:   connID,
+		AppID:    claims.AppID,
+		UserID:   claims.UserID,
+		DeviceID: authReq.DeviceID,
+		Platform: authReq.Platform,
+		Codec:    frame.Header.Codec,
+		ws:       wsConn,
+		sendCh:   make(chan []byte, 256),
+		closed:   make(chan struct{}),
+		inflight: make(map[int64]*inflightEntry),
+	}
+	cc.touch()
+
+	// Load user's persisted topics into sharded manager and register route.
+	var topics []string
+	if cc.UserID != "" {
+		topics, _ = g.backend.ListUserTopics(connCtx, cc.AppID, cc.UserID)
+	}
+	g.manager.Add(cc, topics)
+
+	if cc.UserID != "" {
+		_ = g.router.SetRoute(connCtx, cc.AppID, cc.UserID, cc.DeviceID, router.Route{
+			GatewayID: g.opts.GatewayID,
+			ConnID:    cc.ConnID,
+			Platform:  cc.Platform,
+			Timestamp: time.Now().UnixMilli(),
+		})
+	}
+
+	var latestSeq int64
+	if cc.UserID != "" {
+		latestSeq, _ = g.backend.GetUserLatestInboxSeq(connCtx, cc.AppID, cc.UserID)
+	}
+
+	// Start dedicated writer goroutine so concurrent sends never race on websocket.Write.
+	var writerWG sync.WaitGroup
+	writerWG.Go(func() {
+		g.writeLoop(connCtx, cc)
+	})
+
+	_ = cc.sendFrame(protocol.CmdAuthResp, protocol.QoS0, false, frame.Header.SeqID, protocol.AuthResp{
+		OK:             true,
+		ConnID:         cc.ConnID,
+		LatestInboxSeq: latestSeq,
+		HeartbeatSec:   int32(g.opts.HeartbeatInterval.Seconds()),
+	})
+
+	// Step 2: Main read loop.
+	g.readLoop(connCtx, cc)
+
+	// Step 3: Clean up connection, drain any unacked inflight QoS 1 messages to offline fallback, and CAS-remove route.
+	cc.close(websocket.StatusNormalClosure, "closed")
+	cancel()
+	writerWG.Wait()
+	g.manager.Remove(cc)
+
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cleanupCancel()
+
+	if cc.UserID != "" {
+		_, _ = g.router.RemoveRouteCAS(cleanupCtx, cc.AppID, cc.UserID, cc.DeviceID, cc.ConnID)
+	}
+	g.flushInflightFallback(cleanupCtx, cc)
+}
+
+func (g *Gateway) writeLoop(ctx context.Context, cc *ClientConn) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-cc.closed:
+			return
+		case raw := <-cc.sendCh:
+			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := cc.ws.Write(writeCtx, websocket.MessageBinary, raw)
+			cancel()
+			if err != nil {
+				cc.close(websocket.StatusGoingAway, "write failed")
+				return
+			}
+		}
+	}
+}
+
+func (g *Gateway) readLoop(ctx context.Context, cc *ClientConn) {
+	for {
+		msgType, raw, err := cc.ws.Read(ctx)
+		if err != nil {
+			return
+		}
+		if msgType != websocket.MessageBinary {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "binary frame required"})
+			continue
+		}
+		frame, err := protocol.DecodeFrame(raw)
+		if err != nil {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: err.Error()})
+			continue
+		}
+		cc.touch()
+		g.dispatchFrame(ctx, cc, frame)
+	}
+}
+
+func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame protocol.Frame) {
+	switch frame.Header.Cmd {
+	case protocol.CmdPing:
+		_ = cc.sendFrame(protocol.CmdPong, protocol.QoS0, false, frame.Header.SeqID, nil)
+
+	case protocol.CmdPushAck:
+		var ack protocol.PushAck
+		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &ack); err != nil {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid push_ack", RefSeqID: frame.Header.SeqID})
+			return
+		}
+		cc.inflightMu.Lock()
+		var ackedEntries []*inflightEntry
+		for _, id := range ack.MsgIDs {
+			if e, ok := cc.inflight[id]; ok {
+				ackedEntries = append(ackedEntries, e)
+				delete(cc.inflight, id)
+			}
+		}
+		cc.inflightMu.Unlock()
+		for _, e := range ackedEntries {
+			g.backend.RecordDelivered(ctx, cc.AppID, e.msg.TaskID, e.msg.MsgID, cc.UserID, cc.DeviceID)
+		}
+		if cc.UserID != "" && ack.MaxInboxSeq > 0 {
+			_, _ = g.router.UpdateDeviceAckSeq(ctx, cc.AppID, cc.UserID, cc.DeviceID, ack.MaxInboxSeq)
+		}
+
+	case protocol.CmdSyncReq:
+		if cc.UserID == "" {
+			_ = cc.sendFrame(protocol.CmdSyncResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SyncResp{})
+			return
+		}
+		var req protocol.SyncReq
+		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid sync_req", RefSeqID: frame.Header.SeqID})
+			return
+		}
+		limit := int(req.Limit)
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		msgs, hasMore, latestSeq, err := g.backend.SyncUserInbox(ctx, cc.AppID, cc.UserID, cc.DeviceID, req.LastInboxSeq, limit)
+		if err != nil {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 500, Message: "sync failed", RefSeqID: frame.Header.SeqID})
+			return
+		}
+		_ = cc.sendFrame(protocol.CmdSyncResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SyncResp{
+			Messages:       msgs,
+			HasMore:        hasMore,
+			LatestInboxSeq: latestSeq,
+		})
+
+	case protocol.CmdSubReq:
+		var req protocol.SubReq
+		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
+			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "invalid sub_req"})
+			return
+		}
+		if cc.UserID == "" {
+			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "user_id required for topics"})
+			return
+		}
+		switch req.Action {
+		case "subscribe":
+			if err := g.backend.SubscribeTopics(ctx, cc.AppID, cc.UserID, req.Topics); err != nil {
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: err.Error()})
+				return
+			}
+			for _, t := range req.Topics {
+				g.manager.Subscribe(cc, t)
+			}
+		case "unsubscribe":
+			if err := g.backend.UnsubscribeTopics(ctx, cc.AppID, cc.UserID, req.Topics); err != nil {
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: err.Error()})
+				return
+			}
+			for _, t := range req.Topics {
+				g.manager.Unsubscribe(cc, t)
+			}
+		default:
+			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "unknown action"})
+			return
+		}
+		_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: true})
+
+	case protocol.CmdReceipt:
+		var report protocol.ReceiptReport
+		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &report); err != nil {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid receipt", RefSeqID: frame.Header.SeqID})
+			return
+		}
+		g.backend.RecordReceipt(ctx, cc.AppID, cc.UserID, cc.DeviceID, report)
+
+	default:
+		_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "unsupported command", RefSeqID: frame.Header.SeqID})
+	}
+}
+
+// PushToUser delivers msg to online connections of (appID, userID), optionally filtered to targetDeviceID.
+// It returns the set of device IDs that accepted the frame into their outbound queue.
+func (g *Gateway) PushToUser(appID int64, userID, targetDeviceID string, qos protocol.QoS, msg protocol.PushMessage) []string {
+	conns := g.manager.GetByUser(appID, userID)
+	var delivered []string
+	for _, cc := range conns {
+		if targetDeviceID != "" && cc.DeviceID != targetDeviceID {
+			continue
+		}
+		if g.deliverToConn(cc, qos, msg) {
+			delivered = append(delivered, cc.DeviceID)
+		}
+	}
+	return delivered
+}
+
+// PushToTopic delivers a QoS 0 message to all local connections subscribed to (appID, topic).
+func (g *Gateway) PushToTopic(appID int64, topic string, msg protocol.PushMessage) int {
+	conns := g.manager.GetByTopic(appID, topic)
+	count := 0
+	for _, cc := range conns {
+		if g.deliverToConn(cc, protocol.QoS0, msg) {
+			count++
+		}
+	}
+	return count
+}
+
+// PushToApp broadcasts a QoS 0 message to all local connections of appID.
+func (g *Gateway) PushToApp(appID int64, msg protocol.PushMessage) int {
+	conns := g.manager.GetByApp(appID)
+	count := 0
+	for _, cc := range conns {
+		if g.deliverToConn(cc, protocol.QoS0, msg) {
+			count++
+		}
+	}
+	return count
+}
+
+// PushRevoke sends a REVOKE frame to all online connections of appID (or a specific user if userID != "").
+func (g *Gateway) PushRevoke(appID int64, userID string, notice protocol.RevokeNotice) int {
+	var conns []*ClientConn
+	if userID != "" {
+		conns = g.manager.GetByUser(appID, userID)
+	} else {
+		conns = g.manager.GetByApp(appID)
+	}
+	sent := 0
+	for _, cc := range conns {
+		if err := cc.sendFrame(protocol.CmdRevoke, protocol.QoS1, false, cc.nextSeq(), notice); err == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
+func (g *Gateway) deliverToConn(cc *ClientConn, qos protocol.QoS, msg protocol.PushMessage) bool {
+	seqID := cc.nextSeq()
+	if qos == protocol.QoS1 {
+		cc.inflightMu.Lock()
+		cc.inflight[msg.MsgID] = &inflightEntry{
+			msg:    msg,
+			codec:  cc.Codec,
+			sentAt: time.Now(),
+			seqID:  seqID,
+		}
+		cc.inflightMu.Unlock()
+	}
+	if err := cc.sendFrame(protocol.CmdPush, qos, false, seqID, msg); err != nil {
+		if qos == protocol.QoS1 {
+			cc.inflightMu.Lock()
+			delete(cc.inflight, msg.MsgID)
+			cc.inflightMu.Unlock()
+		}
+		return false
+	}
+	return true
+}
+
+func (g *Gateway) flushInflightFallback(ctx context.Context, cc *ClientConn) {
+	cc.inflightMu.Lock()
+	remaining := make([]*inflightEntry, 0, len(cc.inflight))
+	for id, e := range cc.inflight {
+		remaining = append(remaining, e)
+		delete(cc.inflight, id)
+	}
+	cc.inflightMu.Unlock()
+
+	for _, e := range remaining {
+		g.backend.OnOfflineFallback(ctx, cc.AppID, cc.UserID, cc.DeviceID, e.msg)
+	}
+}
+
+// Shutdown performs graceful gateway drain: sends RECONNECT with random jitter, waits for inflight ACKs,
+// falls back remaining unacked QoS 1 messages, closes all connections, and waits for all goroutines.
+func (g *Gateway) Shutdown(ctx context.Context) error {
+	g.draining.Store(true)
+	if g.bgCancel != nil {
+		g.bgCancel()
+	}
+
+	conns := g.manager.All()
+	for _, cc := range conns {
+		delayMS := int32(500 + rand.IntN(2500))
+		_ = cc.sendFrame(protocol.CmdReconnect, protocol.QoS0, false, cc.nextSeq(), protocol.ReconnectNotice{
+			Reason:  "gateway_shutdown",
+			DelayMS: delayMS,
+		})
+	}
+
+	// Brief drain window so clients can flush pending PUSH_ACKs before socket teardown.
+	drainDeadline := min(g.opts.DrainTimeout, 2*time.Second)
+	timer := time.NewTimer(drainDeadline)
+	defer timer.Stop()
+
+	waitTick := time.NewTicker(25 * time.Millisecond)
+	defer waitTick.Stop()
+
+drainLoop:
+	for {
+		if !g.hasInflight() && g.manager.Count() == 0 {
+			break drainLoop
+		}
+		select {
+		case <-ctx.Done():
+			break drainLoop
+		case <-timer.C:
+			break drainLoop
+		case <-waitTick.C:
+		}
+	}
+
+	for _, cc := range g.manager.All() {
+		cc.close(websocket.StatusGoingAway, "gateway_shutdown")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		g.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *Gateway) hasInflight() bool {
+	for _, cc := range g.manager.All() {
+		cc.inflightMu.Lock()
+		n := len(cc.inflight)
+		cc.inflightMu.Unlock()
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeImmediateFrame(ctx context.Context, ws *websocket.Conn, codec protocol.Codec, cmd protocol.Command, seqID uint64, payload any) error {
+	body, err := protocol.MarshalPayload(codec, payload)
+	if err != nil {
+		return err
+	}
+	raw, err := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{
+			Version: protocol.ProtocolVersion,
+			Codec:   codec,
+			Cmd:     cmd,
+			SeqID:   seqID,
+		},
+		Body: body,
+	})
+	if err != nil {
+		return err
+	}
+	return ws.Write(ctx, websocket.MessageBinary, raw)
+}

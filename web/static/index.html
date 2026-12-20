@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NeoPush Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>NeoPush Console</h1>
+    <div>
+      <span id="status-badge" class="badge">Loading...</span>
+    </div>
+  </header>
+  <main>
+    <section class="grid" id="funnel-grid">
+      <div class="card"><div class="stat-label">Active Connections</div><div class="stat-val" id="m-conns">0</div></div>
+      <div class="card"><div class="stat-label">Accepted</div><div class="stat-val" id="m-accepted">0</div></div>
+      <div class="card"><div class="stat-label">Dispatched</div><div class="stat-val" id="m-dispatched">0</div></div>
+      <div class="card"><div class="stat-label">Delivered (ACK)</div><div class="stat-val" id="m-delivered">0</div></div>
+      <div class="card"><div class="stat-label">Displayed</div><div class="stat-val" id="m-displayed">0</div></div>
+      <div class="card"><div class="stat-label">Clicked</div><div class="stat-val" id="m-clicked">0</div></div>
+      <div class="card"><div class="stat-label">Failed / Revoked</div><div class="stat-val" id="m-term">0 / 0</div></div>
+    </section>
+
+    <section class="two-col">
+      <div class="card">
+        <h2>Live WebSocket Binary Client</h2>
+        <label>App Key <input id="app-key" value="demo_app_key" /></label>
+        <label>App Secret (for local dev HMAC) <input id="app-secret" value="demo_app_secret_change_me_32bytes" /></label>
+        <label>User ID <input id="ws-user" value="user-1" /></label>
+        <label>Device ID <input id="ws-device" value="web-console-1" /></label>
+        <button id="btn-connect">Connect /ws (16B Binary)</button>
+        <button id="btn-sync" class="secondary">Send SYNC_REQ</button>
+        <pre id="ws-log" class="log">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h2>Test Push &amp; Trace</h2>
+        <label>Target Type
+          <select id="push-target-type">
+            <option value="user">user (QoS 1)</option>
+            <option value="topic">topic (QoS 0)</option>
+            <option value="broadcast">broadcast (QoS 0)</option>
+          </select>
+        </label>
+        <label>Target (user_id or topic) <input id="push-target" value="user-1" /></label>
+        <label>Title <input id="push-title" value="Hello from NeoPush" /></label>
+        <label>Body <input id="push-body" value="Delivered over 16B binary WebSocket framing!" /></label>
+        <button id="btn-send">Send Push (/v1/push)</button>
+        <pre id="api-log" class="log">Ready.</pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Applications</h2>
+      <table>
+        <thead><tr><th>App ID</th><th>App Key</th><th>Name</th><th>Active Devices</th></tr></thead>
+        <tbody id="apps-body"></tbody>
+      </table>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

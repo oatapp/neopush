@@ -1,0 +1,55 @@
+# NeoPush 架构说明（Architecture）
+
+NeoPush 是一个面向 **Web / iOS / Android** 的高并发推送服务。v1 采用 **Go 模块化单体 + 可拆分角色**（`all | gateway | logic | dispatcher | scheduler`），仅依赖 PostgreSQL 16 与 Redis 7（开发/测试模式支持全内存零外部依赖启动）；通过清晰的接口边界预留 v2 百万级演进路径（`gnet`/QUIC、Kafka、ClickHouse）。
+
+## 1. 分层与核心组件
+
+1. **接入与管控 API（`internal/server`）**：统一采用 `/v1/...` 版本化路径；服务端 S2S 多租户鉴权（`X-App-Key` + `X-Timestamp` + `X-Nonce` + `X-Signature` HMAC-SHA256，校验 ±5 分钟窗口与 Nonce 防重放）；提供应用管理、`/v1/auth/token` 客户端短期 JWT 签发、设备注册与显式 `BindUser`/`UnbindUser`、GDPR 设备/用户数据删除、标签/Topic 管理、推送与撤回、回执上报、任务漏斗与消息链路排障。TLS 默认在边缘 LB（Nginx/Envoy）终结，亦支持直接配置 `NEOPUSH_TLS_CERT_FILE`/`NEOPUSH_TLS_KEY_FILE`。
+2. **长连接网关（`internal/gateway`）**：基于 `coder/websocket` 维持 WebSocket Binary 长连接；内置 64 分片内存连接索引（`conn_id` / `user_id` / `topic`），负责 `AUTH` 鉴权、心跳超时回收、QoS 1 在途重试窗口与优雅停机。
+   - **JWT 零 DB 验签**：客户端使用由业务端或 `/v1/auth/token` 以 `AppSecret` 签发的短期 HS256 JWT，客户端 SDK 永不持有 `AppSecret`。`gateway` 不引入或直连 PostgreSQL，通过 `Backend` 接口加载解密后的验签密钥并存入本地短 TTL `SecretCache`（支持调用 `InvalidateAppSecret` 主动失效）。
+   - **优雅停机（Graceful Drain）**：收到停机信号后下发带随机抖动的 `RECONNECT`，等待短暂窗口回收在途 `PUSH_ACK`，关闭连接后将剩余未确认的 QoS 1 消息经 `OnOfflineFallback` 降级至离线通道，并通过 CAS 清理在线路由。
+3. **在线路由层（`internal/router`）**：基于 Redis Hash 维护 `np:route:{app:uid}` -> `device_id` -> `{gw_id, conn_id, platform, ts}`，断连使用 Lua CAS 校验 `conn_id` 防止旧连接误删新连接。因 Redis 7.4 前 Hash 字段不支持单独过期，查询路由时若发现 `np:gw:alive:{gw_id}` 已失效则立即以 Lua CAS 惰性摘除陈旧路由；设备级 ACK 游标 `np:ack:{app:uid}:{device_id}` 通过 Lua 脚本单调递增维护。
+4. **调度与逻辑核心（`internal/logic`）**：实现幂等去重（`biz_msg_id`）、多语言模板渲染（`{{var}}` 替换 + 语言回退）、按用户/设备时区计算的日频控（缺省 UTC）、支持跨午夜窗口的免打扰（DND）、结构化标签圈人（`all`/`any`/`not` + Keyset 分页）、广播平滑限速与在线/离线双轨分流。
+   - **大广播防写放大**：单推与小批量用户推默认走 **QoS 1**（写 `user_inbox`）；Topic、标签圈人与全量广播在 v1 默认走 **QoS 0 + 离线厂商通道**（不按用户逐行写 `user_inbox`），避免百万级广播压垮 PG；v2 可扩展共享 `broadcast_inbox`。
+   - **匿名设备定位**：`user_id` 为空的匿名设备（如未登录 Web Push）支持 `device` 单推、标签圈人与广播（QoS 0 / Web Push）；用户级 QoS 1 收件箱与 Topic 订阅要求绑定 `user_id`。
+5. **内部消息总线（`internal/bus`）**：提供 `MemoryBus` 与 `RedisStreamBus` 实现，按 `realtime`（高优单推）与 `batch`（批量/广播）分级隔离，v2 可平滑切 Kafka。
+6. **厂商通道适配层（`internal/dispatcher`）**：统一 `Provider` 接口与动态注册表（厂商标识由应用层校验，不硬编码数据库 CHECK 约束），内置 Web Push（VAPID ES256 + RFC 8291 `aes128gcm`）、iOS APNs（HTTP/2 + `.p8` ES256 JWT）、Android FCM HTTP v1、华为 HMS 与小米 MiPush 适配器，支持无凭证 DryRun 联调、指数退避重试与 `InvalidToken` 自动置失效。
+7. **延时、定时与分区维护调度（`internal/scheduler`）**：
+   - **单一事实源**：PostgreSQL `push_tasks` 与 `push_task_timezone_runs` 为定时及按时区调度的权威源，多实例调度器通过 `FOR UPDATE SKIP LOCKED` + CAS 原子抢占，杜绝重复触发并支持记录“部分时区已完成”进度。Redis ZSet（`np:delay:{shard}`）用于短周期厂商失败延时重试。
+   - **分区维护**：定时调用 `ensure_partitions_ahead(7)` 预建未来 7 天 UTC 日分区、调用 `drop_expired_partitions` 按保留期（默认 30 天）DROP 过期分区，并巡检 `*_default` 分区非空告警。
+8. **统计与回执（`internal/analytics`）**：记录 **五级转化漏斗**（`accepted -> dispatched -> delivered -> displayed -> clicked`）及 **2 类异常/终态**（`failed`、`revoked`），写入追加流水表 `delivery_logs` 并增量更新 `task_funnel_stats` 汇总表，同时暴露零依赖 Prometheus `/metrics` 指标；异步 Webhook 投递携带 `X-NeoPush-Timestamp` 与 `X-NeoPush-Signature: sha256=<HMAC>` 签名头，支持指数退避重试与死信队列记录。
+
+## 2. 自建长连接二进制协议（`pkg/protocol`）
+
+采用 **16 字节定长帧头（大端序）+ 可选扩展头 + 变长载荷**，兼容 WebSocket Binary Frame、TCP 与 QUIC：
+
+| 偏移 | 长度 | 字段 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0` | 1 B | `Magic` | 固定 `0x9E` |
+| `1` | 1 B | `VerExt` | 高 4 位版本（`0x1`），低 4 位扩展头长度 `ExtLen`（以 4B 计，默认 `0`；紧随 16B 帧头，未知扩展按长度跳过） |
+| `2` | 1 B | `Flags` | `Bit7` 保留（必须为 `0`）、`Bit6` IsDup、`Bit5..4` QoS(0/1)、`Bit3..2` Compress(0无/1LZ4/2Zstd)、`Bit1..0` Codec(0Proto/1JSON)；非法取值直接拒收 |
+| `3` | 1 B | `Cmd` | `0x01/02` AUTH_REQ/RESP、`0x03/04` PING/PONG、`0x05/06` PUSH/PUSH_ACK、`0x07/08` SYNC_REQ/RESP、`0x09/0A` SUB_REQ/RESP（载荷内区分 subscribe/unsubscribe）、`0x0B` RECONNECT、`0x0C` KICK、`0x0D` REVOKE、`0x0E` RECEIPT、`0x0F` ERROR |
+| `4..7` | 4 B | `BodyLen` | 载荷字节数（不含 16B 帧头与扩展头，上限 `64 KiB`；解压后上限 `256 KiB` 防压缩炸弹；总帧长 `16 + ExtLen*4 + BodyLen`） |
+| `8..15` | 8 B | `SeqID` | 连接内单调递增序列号 |
+
+- **`PUSH_ACK`（`0x06`）批量确认载荷**：携带 `msg_ids[]` 与设备当前已确认的 `max_inbox_seq`；网关按 `msg_ids[]` 清理在途重试条目并单调推进设备级 ACK 游标。
+- **`REVOKE`（`0x0D`） / `RECEIPT`（`0x0E`） / `ERROR`（`0x0F`）**：分别用于服务端在线撤回（按 `msg_id`）、客户端上报 `displayed`/`clicked`（系统通知场景辅以 REST `/v1/receipts`）及统一协议错误/NACK 响应（携带 `code` 与 `ref_seq_id`）。
+
+## 3. 可靠投递与断线重连闭环
+
+- **心跳与退避**：客户端定时发送 16B `PING`，断连后按指数退避 + Full Jitter（1–30s）重连；网关定时扫描并回收超时僵尸连接。
+- **权威 `inbox_seq`**：单推/小批量 QoS 1 消息通过 PostgreSQL `user_seq` 原子行锁 UPSERT 分配严格唯一且单调递增的 `inbox_seq`，写入 `user_inbox` 后再推网关；`AUTH_RESP` 直接读取 `user_seq`（O(1) 主键查询）返回 `latest_inbox_seq`，规避缓存丢失导致的序列回退。
+- **设备级 ACK 与防重复降级**：`user_inbox` 不存用户级 `acked` 列（避免多端互串与分区表 UPDATE MVCC 膨胀），每台设备的 ACK 游标保存在 Redis `np:ack:{app:uid}:{device_id}` 与客户端本地。网关维护在途窗口，超时无 `PUSH_ACK` 重发 1 次（`IsDup=1`），仍失败则降级厂商离线通道，并将当前 `device_id` 记入 `user_inbox.fallback_devices`，避免重连 SYNC 时造成“系统通知 + 应用内”重复展示。
+- **重连补拉（带分区裁剪）**：`AUTH_REQ` 携带 `last_inbox_seq`，存在差值时客户端发起 `SYNC_REQ` 分页拉取；查询强制携带 `created_at >= NOW() - max_ttl` 触发分区裁剪，并过滤 `(target_device_id IS NULL OR target_device_id = device_id)` 与 `NOT (device_id = ANY(fallback_devices))`，客户端本地再按 `msg_id` 幂等去重。
+
+## 4. 存储分工
+
+- **PostgreSQL**：`apps`（`app_secret_enc` / `vendor_configs_enc` / `webhook_secret_enc` 均经 AES-256-GCM 加密）、`devices`（`(app_id, vendor, push_token)` 活跃部分唯一索引与 `(app_id, tags)` `btree_gin` 复合索引）、`templates`、`push_tasks`、`push_task_timezone_runs`、`topic_subscriptions`、`user_seq`、`task_funnel_stats`，以及按 UTC 天范围分区的 `user_inbox` 与 `delivery_logs`。
+- **Redis**：在线路由 `np:route:{app:uid}`、网关存活 `np:gw:alive:{gw_id}`、设备 ACK 游标 `np:ack:{app:uid}:{device_id}`、用户时区日频控 `np:freq:{app:uid}:YYYYMMDD`、内部消息总线流 `np:bus:{lane}`、厂商重试延时队列 `np:delay:{shard}`。
+
+## 5. v2 性能演进边界
+
+1. `gateway` 不直连 PostgreSQL，保持无状态水平扩展。
+2. `pkg/protocol` 零网络库依赖，可无痛切换 `gnet`/`netpoll`/QUIC。
+3. 跨模块投递统一经 `bus.Queue`，Redis Streams → Kafka 零业务改动。
+4. 回执异步经 `analytics.Sink`，PostgreSQL → ClickHouse 零业务改动。
