@@ -1,5 +1,7 @@
 # Build outputs
 bin/
+dist/
+release/
 *.exe
 *.out
 coverage.out

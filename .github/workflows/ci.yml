@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Unit Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod and formatting
+        run: |
+          go mod verify
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify module boundaries
+        run: |
+          if go list -f '{{join .Imports "\n"}}' ./pkg/protocol | grep -Eq '^(net/http|github\.com/coder/websocket|github\.com/jackc/pgx|github\.com/redis/go-redis|github\.com/oatapp/neopush/internal/storage)'; then
+            echo "ERROR: pkg/protocol violates AGENTS.md import boundary"
+            exit 1
+          fi
+          if go list -f '{{join .Imports "\n"}}' ./internal/gateway | grep -Eq '^(github\.com/jackc/pgx|github\.com/oatapp/neopush/internal/storage)'; then
+            echo "ERROR: internal/gateway violates AGENTS.md import boundary"
+            exit 1
+          fi
+
+      - name: Static analysis (go vet)
+        run: go vet ./...
+
+      - name: Run unit tests (-race -shuffle=on)
+        run: go test -race -shuffle=on -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Verify integration tests compile
+        run: go test -tags=integration -run=^$ ./...
+
+      - name: Build Linux binaries (amd64 & arm64)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/neopush-linux-amd64 ./cmd/neopush
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/neopush-bench-linux-amd64 ./cmd/bench
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/neopush-linux-arm64 ./cmd/neopush
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/neopush-bench-linux-arm64 ./cmd/bench
+
+  integration:
+    name: Integration Tests (PostgreSQL 16 + Redis 7)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: neopush
+          POSTGRES_PASSWORD: neopush_ci_password
+          POSTGRES_DB: neopush
+          TZ: UTC
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U neopush -d neopush"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run integration tests
+        env:
+          NEOPUSH_TEST_POSTGRES_DSN: postgres://neopush:neopush_ci_password@127.0.0.1:5432/neopush?sslmode=disable
+          NEOPUSH_TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: go test -race -tags=integration -count=1 -v ./internal/storage/... ./internal/router/...

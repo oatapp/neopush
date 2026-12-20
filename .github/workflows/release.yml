@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Release Linux Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify vet and unit tests
+        run: |
+          go vet ./...
+          go test -race -shuffle=on -count=1 ./...
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package Linux tarballs (amd64 & arm64)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p release
+          for arch in amd64 arm64; do
+            stage="release/neopush_${TAG}_linux_${arch}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/neopush" ./cmd/neopush
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/neopush-bench" ./cmd/bench
+            cp README.md "$stage/"
+            cp -r deploy "$stage/"
+            tar -C release -czf "release/neopush_${TAG}_linux_${arch}.tar.gz" "neopush_${TAG}_linux_${arch}"
+            rm -rf "$stage"
+          done
+          (cd release && sha256sum *.tar.gz > checksums.txt)
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            release/*.tar.gz \
+            release/checksums.txt \
+            --title "NeoPush ${TAG}" \
+            --generate-notes
