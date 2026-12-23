@@ -76,3 +76,44 @@ func TestSchedulerMultiInstanceNoDuplicateAndTimezoneSlices(t *testing.T) {
 		t.Fatalf("expected 1 remaining timezone slice, got %d", rem)
 	}
 }
+
+func TestSchedulerLeaseExpirationRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	st := storage.NewMemoryStore()
+	now := time.Now().UTC()
+	due := now.Add(-time.Minute)
+
+	_, _ = st.CreatePushTask(ctx, storage.PushTask{
+		TaskID: 2001, AppID: 1, TargetType: "broadcast", TargetExpr: json.RawMessage(`"*"`),
+		Payload: json.RawMessage(`{"title":"crash-recover"}`), ScheduleAt: &due, Status: storage.TaskPending,
+	})
+
+	// Simulate worker-1 claiming the task with a short lease and then crashing without completing it.
+	claimed, err := st.ClaimDueScheduledTasksWithLease(ctx, now, "worker-1", 10*time.Second, 10)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim failed: %+v err=%v", claimed, err)
+	}
+	_ = st.UpdateTaskCursor(ctx, 2001, "dev-500", now.Add(10*time.Second))
+
+	// After lease expires, ReapExpiredOnce resets task to pending while preserving cursor_last_id.
+	exec := &recordingExecutor{store: st}
+	sched := New(Options{OwnerID: "worker-2", BatchSize: 10}, st, exec)
+	sched.nowFunc = func() time.Time { return now.Add(20 * time.Second) }
+
+	reaped, err := sched.ReapExpiredOnce(ctx)
+	if err != nil || reaped != 1 {
+		t.Fatalf("ReapExpiredOnce = (%d, %v), want (1, nil)", reaped, err)
+	}
+
+	taskAfterReap, _ := st.GetPushTask(ctx, 1, 2001)
+	if taskAfterReap.Status != storage.TaskPending || taskAfterReap.CursorLastID != "dev-500" {
+		t.Fatalf("expected pending task preserving cursor dev-500, got %+v", taskAfterReap)
+	}
+
+	// Worker-2 can now claim and finish it.
+	if n, _, err := sched.TickOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("TickOnce after reap = (%d, %v), want (1, nil)", n, err)
+	}
+}

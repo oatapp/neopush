@@ -1,0 +1,240 @@
+# NeoPush Distributed Kubernetes Base Manifests
+# Replace image tag and inject secrets via ExternalSecrets / SealedSecrets before applying.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: neopush
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-logic
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: neopush-logic }
+  template:
+    metadata:
+      labels: { app: neopush-logic }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: logic
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=logic", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "10" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            initialDelaySeconds: 5
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neopush-gateway
+  namespace: neopush
+spec:
+  serviceName: neopush-gateway
+  replicas: 2
+  selector:
+    matchLabels: { app: neopush-gateway }
+  template:
+    metadata:
+      labels: { app: neopush-gateway }
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: gateway
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=gateway", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: ws, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "20" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-dispatcher
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: neopush-dispatcher }
+  template:
+    metadata:
+      labels: { app: neopush-dispatcher }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: dispatcher
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=dispatcher", "--admin-addr=:9090"]
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "30" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 9090 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 9090 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-scheduler
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: neopush-scheduler }
+  template:
+    metadata:
+      labels: { app: neopush-scheduler }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: scheduler
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=scheduler", "--admin-addr=:9090"]
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "40" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 9090 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 9090 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-admin
+  namespace: neopush
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: neopush-admin }
+  template:
+    metadata:
+      labels: { app: neopush-admin }
+    spec:
+      containers:
+        - name: admin
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=admin", "--admin-addr=:9090"]
+          ports:
+            - { name: admin, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "50" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 9090 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 9090 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-portal
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: neopush-portal }
+  template:
+    metadata:
+      labels: { app: neopush-portal }
+    spec:
+      containers:
+        - name: portal
+          image: ghcr.io/oatapp/neopush:latest
+          args: ["--mode=portal", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef: { name: neopush-secrets }
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "60" }
+            - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-admin
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector: { app: neopush-admin }
+  ports:
+    - { name: admin, port: 9090, targetPort: 9090 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-logic
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector: { app: neopush-logic }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-gateway
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector: { app: neopush-gateway }
+  ports:
+    - { name: ws, port: 8080, targetPort: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-portal
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector: { app: neopush-portal }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }

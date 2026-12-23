@@ -11,7 +11,7 @@ const CMD = {
 let ws = null;
 let seq = 1;
 let lastInboxSeq = 0;
-let firstAppId = 0;
+let firstAppId = "";
 
 function logTo(id, msg) {
   const el = document.getElementById(id);
@@ -82,23 +82,23 @@ async function signedFetch(method, path, bodyObj) {
 
 async function refreshOverview() {
   try {
-    const data = await fetch("/v1/console/overview").then(r => r.json());
+    const resp = await fetch("/healthz");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
     document.getElementById("status-badge").textContent = "Online";
     document.getElementById("m-conns").textContent = data.active_connections ?? 0;
-    const f = data.funnel_totals || {};
-    document.getElementById("m-accepted").textContent = f.accepted ?? 0;
-    document.getElementById("m-dispatched").textContent = f.dispatched ?? 0;
-    document.getElementById("m-delivered").textContent = f.delivered ?? 0;
-    document.getElementById("m-displayed").textContent = f.displayed ?? 0;
-    document.getElementById("m-clicked").textContent = f.clicked ?? 0;
-    document.getElementById("m-term").textContent = `${f.failed ?? 0} / ${f.revoked ?? 0}`;
 
     const tbody = document.getElementById("apps-body");
-    tbody.innerHTML = "";
+    tbody.replaceChildren();
     for (const a of data.apps || []) {
-      if (!firstAppId) firstAppId = a.app_id;
+      const appIdStr = String(a.app_id ?? "");
+      if (!firstAppId && appIdStr) firstAppId = appIdStr;
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${a.app_id}</td><td>${a.app_key}</td><td>${a.name}</td><td>${a.device_count}</td>`;
+      for (const val of [appIdStr, String(a.app_key ?? ""), String(a.name ?? ""), String(a.device_count ?? 0)]) {
+        const td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      }
       tbody.appendChild(tr);
     }
   } catch (err) {
@@ -120,9 +120,10 @@ document.getElementById("btn-connect").addEventListener("click", async () => {
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
+    const appId = document.getElementById("app-id").value.trim() || firstAppId;
     logTo("ws-log", "WS opened, sending AUTH_REQ...");
     ws.send(encodeFrame(CMD.AUTH_REQ, {
-      app_id: firstAppId,
+      app_id: String(appId),
       token: tokRes.token,
       device_id: deviceId,
       platform: "web",
@@ -134,8 +135,8 @@ document.getElementById("btn-connect").addEventListener("click", async () => {
     logTo("ws-log", `RECV cmd=0x${f.cmd.toString(16)} ${JSON.stringify(f.body)}`);
     if (f.cmd === CMD.PUSH && f.body) {
       if (f.body.inbox_seq > lastInboxSeq) lastInboxSeq = f.body.inbox_seq;
-      ws.send(encodeFrame(CMD.PUSH_ACK, { msg_ids: [f.body.msg_id], max_inbox_seq: lastInboxSeq }));
-      ws.send(encodeFrame(CMD.RECEIPT, { msg_id: f.body.msg_id, task_id: f.body.task_id, event_type: "displayed", timestamp_ms: Date.now() }));
+      ws.send(encodeFrame(CMD.PUSH_ACK, { msg_ids: [String(f.body.msg_id)], max_inbox_seq: lastInboxSeq }));
+      ws.send(encodeFrame(CMD.RECEIPT, { msg_id: String(f.body.msg_id), task_id: String(f.body.task_id), event_type: "displayed", timestamp_ms: Date.now() }));
       refreshOverview();
     }
   };

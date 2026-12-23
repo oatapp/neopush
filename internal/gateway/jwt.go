@@ -105,50 +105,104 @@ func VerifyClientToken(token string, appSecret []byte, now time.Time) (ClientCla
 	return claims, nil
 }
 
+// VerifyClientTokenAny verifies token against one or more candidate secrets (supporting dual-secret rotation).
+func VerifyClientTokenAny(token string, secrets [][]byte, now time.Time) (ClientClaims, error) {
+	var lastErr error = ErrInvalidToken
+	for _, sec := range secrets {
+		claims, err := VerifyClientToken(token, sec, now)
+		if err == nil {
+			return claims, nil
+		}
+		lastErr = err
+	}
+	return ClientClaims{}, lastErr
+}
+
 type cachedSecret struct {
-	secret []byte
-	exp    time.Time
+	secrets  [][]byte
+	notFound bool
+	exp      time.Time
 }
 
-// SecretCache caches decrypted app signing secrets locally with a short TTL for zero-DB gateway verification.
+// SecretCache caches decrypted app signing secrets locally with a short TTL and negative caching
+// to protect Postgres from random app_id WebSocket handshake floods.
 type SecretCache struct {
-	mu      sync.RWMutex
-	entries map[int64]cachedSecret
-	ttl     time.Duration
-	loader  func(ctx context.Context, appID int64) ([]byte, error)
+	mu          sync.RWMutex
+	entries     map[int64]cachedSecret
+	ttl         time.Duration
+	negativeTTL time.Duration
+	loader      func(ctx context.Context, appID int64) ([][]byte, error)
 }
 
-// NewSecretCache creates a SecretCache backed by loader with cache duration ttl.
+// NewSecretCache creates a SecretCache backed by a single-secret loader.
 func NewSecretCache(ttl time.Duration, loader func(ctx context.Context, appID int64) ([]byte, error)) *SecretCache {
+	return NewMultiSecretCache(ttl, func(ctx context.Context, appID int64) ([][]byte, error) {
+		sec, err := loader(ctx, appID)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{sec}, nil
+	})
+}
+
+// NewMultiSecretCache creates a SecretCache supporting multiple active secrets per app during rotation.
+func NewMultiSecretCache(ttl time.Duration, loader func(ctx context.Context, appID int64) ([][]byte, error)) *SecretCache {
 	if ttl <= 0 {
 		ttl = 60 * time.Second
 	}
 	return &SecretCache{
-		entries: make(map[int64]cachedSecret),
-		ttl:     ttl,
-		loader:  loader,
+		entries:     make(map[int64]cachedSecret),
+		ttl:         ttl,
+		negativeTTL: min(ttl, 15*time.Second),
+		loader:      loader,
 	}
 }
 
-// Get returns the signing secret for appID from cache or reloads it via loader on miss/expiry.
+// Get returns the primary signing secret for appID.
 func (c *SecretCache) Get(ctx context.Context, appID int64) ([]byte, error) {
+	secs, err := c.GetAll(ctx, appID)
+	if err != nil || len(secs) == 0 {
+		return nil, ErrInvalidToken
+	}
+	return secs[0], nil
+}
+
+// GetAll returns all currently valid signing secrets for appID from cache or reloads via loader.
+func (c *SecretCache) GetAll(ctx context.Context, appID int64) ([][]byte, error) {
 	now := time.Now()
 	c.mu.RLock()
 	entry, ok := c.entries[appID]
 	c.mu.RUnlock()
 	if ok && entry.exp.After(now) {
-		return entry.secret, nil
+		if entry.notFound {
+			return nil, ErrInvalidToken
+		}
+		return entry.secrets, nil
 	}
 
-	secret, err := c.loader(ctx, appID)
+	secrets, err := c.loader(ctx, appID)
 	if err != nil {
+		// Negative cache to shield Postgres from unknown/disabled app_id floods.
+		c.mu.Lock()
+		if len(c.entries) > 10000 {
+			for k, e := range c.entries {
+				if !e.exp.After(now) {
+					delete(c.entries, k)
+				}
+			}
+		}
+		c.entries[appID] = cachedSecret{notFound: true, exp: now.Add(c.negativeTTL)}
+		c.mu.Unlock()
 		return nil, err
 	}
-	cp := append([]byte(nil), secret...)
+	copied := make([][]byte, 0, len(secrets))
+	for _, s := range secrets {
+		copied = append(copied, append([]byte(nil), s...))
+	}
 	c.mu.Lock()
-	c.entries[appID] = cachedSecret{secret: cp, exp: now.Add(c.ttl)}
+	c.entries[appID] = cachedSecret{secrets: copied, exp: now.Add(c.ttl)}
 	c.mu.Unlock()
-	return cp, nil
+	return copied, nil
 }
 
 // Invalidate removes appID from the local secret cache immediately (e.g., on key rotation pub/sub event).

@@ -26,9 +26,10 @@
 
     <section class="two-col">
       <div class="card">
-        <h2>Live WebSocket Binary Client</h2>
-        <label>App Key <input id="app-key" value="demo_app_key" /></label>
-        <label>App Secret (for local dev HMAC) <input id="app-secret" value="demo_app_secret_change_me_32bytes" /></label>
+        <h2>Live WebSocket Binary Client (Local Dev Only)</h2>
+        <label>App ID (string) <input id="app-id" placeholder="64-bit App ID" /></label>
+        <label>App Key <input id="app-key" placeholder="Enter app key" /></label>
+        <label>App Secret (local dev HMAC) <input id="app-secret" type="password" placeholder="Enter local dev app secret" /></label>
         <label>User ID <input id="ws-user" value="user-1" /></label>
         <label>Device ID <input id="ws-device" value="web-console-1" /></label>
         <button id="btn-connect">Connect /ws (16B Binary)</button>

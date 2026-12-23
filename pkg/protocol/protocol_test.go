@@ -301,3 +301,86 @@ func ExampleEncodeFrame() {
 	fmt.Printf("cmd=0x%02x msg_id=%d reason=%s\n", byte(frame.Header.Cmd), notice.MsgID, notice.Reason)
 	// Output: cmd=0x0d msg_id=42 reason=recalled
 }
+
+func TestJSONSnowflakeIDsEncodedAsStringsAndAcceptBothForms(t *testing.T) {
+	t.Parallel()
+
+	// Value well beyond JS Number.MAX_SAFE_INTEGER (2^53 - 1 = 9007199254740991).
+	const bigID int64 = 260123456789012349
+
+	raw, err := MarshalPayload(CodecJSON, PushMessage{
+		MsgID:  bigID,
+		TaskID: bigID + 1,
+		Title:  "BigID",
+		Body:   "Precision Safe",
+	})
+	if err != nil {
+		t.Fatalf("MarshalPayload JSON failed: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"msg_id":"260123456789012349"`)) {
+		t.Fatalf("expected stringified msg_id in JSON, got %s", raw)
+	}
+	if !bytes.Contains(raw, []byte(`"task_id":"260123456789012350"`)) {
+		t.Fatalf("expected stringified task_id in JSON, got %s", raw)
+	}
+
+	var decoded PushMessage
+	if err := UnmarshalPayload(CodecJSON, raw, &decoded); err != nil {
+		t.Fatalf("UnmarshalPayload string IDs failed: %v", err)
+	}
+	if decoded.MsgID != bigID || decoded.TaskID != bigID+1 {
+		t.Fatalf("decoded IDs mismatch: got (%d, %d) want (%d, %d)", decoded.MsgID, decoded.TaskID, bigID, bigID+1)
+	}
+
+	// Numeric JSON IDs remain accepted for non-JS callers.
+	var fromNum AuthReq
+	if err := UnmarshalPayload(CodecJSON, []byte(`{"app_id":42,"token":"t","device_id":"d1"}`), &fromNum); err != nil {
+		t.Fatalf("UnmarshalPayload numeric app_id failed: %v", err)
+	}
+	if fromNum.AppID != 42 {
+		t.Fatalf("fromNum.AppID = %d, want 42", fromNum.AppID)
+	}
+}
+
+func TestZstdPooledDecompressionConcurrent(t *testing.T) {
+	t.Parallel()
+
+	payload := bytes.Repeat([]byte("neopush-zstd-pooled-frame-"), 128)
+	raw, err := EncodeFrame(Frame{
+		Header: Header{
+			Version:  ProtocolVersion,
+			QoS:      QoS1,
+			Compress: CompressZstd,
+			Codec:    CodecProto,
+			Cmd:      CmdPush,
+			SeqID:    99,
+		},
+		Body: payload,
+	})
+	if err != nil {
+		t.Fatalf("EncodeFrame zstd failed: %v", err)
+	}
+
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			for range 25 {
+				f, err := DecodeFrame(raw)
+				if err != nil {
+					done <- err
+					return
+				}
+				if !bytes.Equal(f.Body, payload) {
+					done <- fmt.Errorf("body mismatch")
+					return
+				}
+			}
+			done <- nil
+		}()
+	}
+	for range 8 {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent zstd decode failed: %v", err)
+		}
+	}
+}

@@ -22,7 +22,10 @@ import (
 )
 
 func main() {
-	baseURL := flag.String("url", "http://127.0.0.1:8080", "NeoPush HTTP base URL")
+	baseURL := flag.String("url", "http://127.0.0.1:8080", "NeoPush public HTTP base URL")
+	adminURL := flag.String("admin-url", "http://127.0.0.1:9090", "NeoPush internal admin base URL")
+	adminToken := flag.String("admin-token", os.Getenv("NEOPUSH_ADMIN_TOKEN"), "Admin Bearer token for app_id discovery")
+	appIDFlag := flag.Int64("app-id", 0, "Explicit 64-bit AppID (skips admin /v1/apps discovery when > 0)")
 	appKey := flag.String("app-key", "demo_app_key", "AppKey for HMAC API calls")
 	appSecret := flag.String("app-secret", "demo_app_secret_change_me_32bytes", "AppSecret for HMAC API calls")
 	conns := flag.Int("conns", 100, "Number of concurrent WebSocket connections")
@@ -33,10 +36,14 @@ func main() {
 	defer cancel()
 
 	client := &http.Client{Timeout: 10 * time.Second}
-	appID, err := fetchFirstAppID(ctx, client, *baseURL, *appKey)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "discover app_id failed: %v\n", err)
-		os.Exit(1)
+	appID := *appIDFlag
+	if appID <= 0 {
+		var err error
+		appID, err = fetchFirstAppID(ctx, client, *adminURL, *adminToken, *appKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "discover app_id failed: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	wsBase := strings.Replace(*baseURL, "https://", "wss://", 1)
@@ -151,19 +158,25 @@ func main() {
 		p50.Round(time.Millisecond), p95.Round(time.Millisecond), p99.Round(time.Millisecond))
 }
 
-func fetchFirstAppID(ctx context.Context, client *http.Client, baseURL, appKey string) (int64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/apps", nil)
+func fetchFirstAppID(ctx context.Context, client *http.Client, adminURL, adminToken, appKey string) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, adminURL+"/v1/apps", nil)
 	if err != nil {
 		return 0, err
+	}
+	if adminToken != "" {
+		req.Header.Set("Authorization", "Bearer "+adminToken)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("GET /v1/apps returned HTTP %d", resp.StatusCode)
+	}
 	var out struct {
 		Apps []struct {
-			AppID  int64  `json:"app_id"`
+			AppID  string `json:"app_id"`
 			AppKey string `json:"app_key"`
 		} `json:"apps"`
 	}
@@ -172,7 +185,7 @@ func fetchFirstAppID(ctx context.Context, client *http.Client, baseURL, appKey s
 	}
 	for _, a := range out.Apps {
 		if a.AppKey == appKey {
-			return a.AppID, nil
+			return strconv.ParseInt(a.AppID, 10, 64)
 		}
 	}
 	return 0, fmt.Errorf("app_key %q not found", appKey)

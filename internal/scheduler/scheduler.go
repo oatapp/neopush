@@ -21,13 +21,17 @@ type TaskExecutor interface {
 	ExecuteTimezoneRun(ctx context.Context, run storage.TaskTimezoneRun) error
 }
 
-// Options configures scheduler polling cadence and partition retention settings.
+// Options configures scheduler polling cadence, worker concurrency, lease recovery, and partition retention settings.
 type Options struct {
+	OwnerID           string
 	PollInterval      time.Duration
+	ReapInterval      time.Duration
+	LeaseDuration     time.Duration
 	PartitionInterval time.Duration
 	PartitionAhead    int
 	RetentionDays     int
 	BatchSize         int
+	Workers           int
 }
 
 // Scheduler coordinates multi-instance-safe scheduled execution and partition maintenance.
@@ -43,8 +47,17 @@ type Scheduler struct {
 
 // New creates a Scheduler backed by store and executor.
 func New(opts Options, store storage.Store, executor TaskExecutor) *Scheduler {
+	if opts.OwnerID == "" {
+		opts.OwnerID = "scheduler-1"
+	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = time.Second
+	}
+	if opts.ReapInterval <= 0 {
+		opts.ReapInterval = 30 * time.Second
+	}
+	if opts.LeaseDuration <= 0 {
+		opts.LeaseDuration = 3 * time.Minute
 	}
 	if opts.PartitionInterval <= 0 {
 		opts.PartitionInterval = 6 * time.Hour
@@ -58,6 +71,9 @@ func New(opts Options, store storage.Store, executor TaskExecutor) *Scheduler {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 50
 	}
+	if opts.Workers <= 0 {
+		opts.Workers = 4
+	}
 	return &Scheduler{
 		opts:     opts,
 		store:    store,
@@ -66,13 +82,16 @@ func New(opts Options, store storage.Store, executor TaskExecutor) *Scheduler {
 	}
 }
 
-// Start launches the task-claiming and partition-maintenance background loops.
+// Start launches the task-claiming, lease-reaping, and partition-maintenance background loops.
 func (s *Scheduler) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
 	s.wg.Go(func() {
 		s.pollLoop(runCtx)
+	})
+	s.wg.Go(func() {
+		s.reapLoop(runCtx)
 	})
 	s.wg.Go(func() {
 		s.partitionLoop(runCtx)
@@ -87,31 +106,52 @@ func (s *Scheduler) Shutdown() {
 	s.wg.Wait()
 }
 
-// TickOnce claims and runs one batch of due scheduled tasks and timezone runs (also useful for deterministic tests).
+// ReapExpiredOnce re-queues running tasks and timezone runs whose leases have expired.
+func (s *Scheduler) ReapExpiredOnce(ctx context.Context) (int, error) {
+	return s.store.ReapExpiredTaskLeases(ctx, s.nowFunc().UTC())
+}
+
+// TickOnce claims and concurrently executes one batch of due scheduled tasks and timezone runs.
 func (s *Scheduler) TickOnce(ctx context.Context) (tasksRun, tzRuns int, err error) {
 	now := s.nowFunc().UTC()
 
-	tasks, err := s.store.ClaimDueScheduledTasks(ctx, now, s.opts.BatchSize)
+	tasks, err := s.store.ClaimDueScheduledTasksWithLease(ctx, now, s.opts.OwnerID, s.opts.LeaseDuration, s.opts.BatchSize)
 	if err != nil {
 		return 0, 0, fmt.Errorf("scheduler: claim due tasks: %w", err)
 	}
+	runs, err := s.store.ClaimDueTimezoneRunsWithLease(ctx, now, s.opts.OwnerID, s.opts.LeaseDuration, s.opts.BatchSize)
+	if err != nil {
+		return 0, 0, fmt.Errorf("scheduler: claim due timezone runs: %w", err)
+	}
+
+	sem := make(chan struct{}, s.opts.Workers)
+	var batchWG sync.WaitGroup
+
 	for _, t := range tasks {
-		if execErr := s.executor.ExecuteScheduledTask(ctx, t); execErr != nil {
-			slog.ErrorContext(ctx, "scheduled task execution failed", "task_id", t.TaskID, "error", execErr)
-		}
+		task := t
+		sem <- struct{}{}
+		batchWG.Go(func() {
+			defer func() { <-sem }()
+			if execErr := s.executor.ExecuteScheduledTask(ctx, task); execErr != nil {
+				slog.ErrorContext(ctx, "scheduled task execution failed", "task_id", task.TaskID, "error", execErr)
+			}
+		})
 		tasksRun++
 	}
 
-	runs, err := s.store.ClaimDueTimezoneRuns(ctx, now, s.opts.BatchSize)
-	if err != nil {
-		return tasksRun, 0, fmt.Errorf("scheduler: claim due timezone runs: %w", err)
-	}
 	for _, r := range runs {
-		if execErr := s.executor.ExecuteTimezoneRun(ctx, r); execErr != nil {
-			slog.ErrorContext(ctx, "timezone run execution failed", "task_id", r.TaskID, "tz", r.Timezone, "error", execErr)
-		}
+		run := r
+		sem <- struct{}{}
+		batchWG.Go(func() {
+			defer func() { <-sem }()
+			if execErr := s.executor.ExecuteTimezoneRun(ctx, run); execErr != nil {
+				slog.ErrorContext(ctx, "timezone run execution failed", "task_id", run.TaskID, "tz", run.Timezone, "error", execErr)
+			}
+		})
 		tzRuns++
 	}
+
+	batchWG.Wait()
 	return tasksRun, tzRuns, nil
 }
 
@@ -150,6 +190,25 @@ func (s *Scheduler) pollLoop(ctx context.Context) {
 		case <-ticker.C:
 			if _, _, err := s.TickOnce(ctx); err != nil && ctx.Err() == nil {
 				slog.WarnContext(ctx, "scheduler poll tick failed", "error", err)
+			}
+		}
+	}
+}
+
+func (s *Scheduler) reapLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.opts.ReapInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reaped, err := s.ReapExpiredOnce(ctx)
+			if err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "reap expired task leases failed", "error", err)
+			} else if reaped > 0 {
+				slog.WarnContext(ctx, "reaped expired task leases back to pending", "count", reaped)
 			}
 		}
 	}

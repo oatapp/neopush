@@ -1,13 +1,54 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+// flexInt64 marshals 64-bit Snowflake IDs as JSON strings (preventing IEEE-754 precision loss
+// in JavaScript/TypeScript clients where Number.MAX_SAFE_INTEGER is 2^53-1) and accepts either
+// JSON strings or JSON integers when unmarshaling.
+type flexInt64 int64
+
+func (f flexInt64) MarshalJSON() ([]byte, error) {
+	return json.Marshal(strconv.FormatInt(int64(f), 10))
+}
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return fmt.Errorf("protocol: parse int64 string %q: %w", s, err)
+		}
+		*f = flexInt64(v)
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexInt64(v)
+	return nil
+}
 
 // AuthReq is sent by clients to authenticate a newly established connection.
 type AuthReq struct {
@@ -16,6 +57,45 @@ type AuthReq struct {
 	DeviceID     string `json:"device_id"`
 	Platform     string `json:"platform"`
 	LastInboxSeq int64  `json:"last_inbox_seq"`
+}
+
+// MarshalJSON encodes AppID as a JSON string to preserve 64-bit precision in JS clients.
+func (a AuthReq) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		AppID        flexInt64 `json:"app_id"`
+		Token        string    `json:"token"`
+		DeviceID     string    `json:"device_id"`
+		Platform     string    `json:"platform"`
+		LastInboxSeq int64     `json:"last_inbox_seq"`
+	}
+	return json.Marshal(wire{
+		AppID:        flexInt64(a.AppID),
+		Token:        a.Token,
+		DeviceID:     a.DeviceID,
+		Platform:     a.Platform,
+		LastInboxSeq: a.LastInboxSeq,
+	})
+}
+
+// UnmarshalJSON decodes AppID from either a JSON string or integer.
+func (a *AuthReq) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		AppID        flexInt64 `json:"app_id"`
+		Token        string    `json:"token"`
+		DeviceID     string    `json:"device_id"`
+		Platform     string    `json:"platform"`
+		LastInboxSeq int64     `json:"last_inbox_seq"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	a.AppID = int64(w.AppID)
+	a.Token = w.Token
+	a.DeviceID = w.DeviceID
+	a.Platform = w.Platform
+	a.LastInboxSeq = w.LastInboxSeq
+	return nil
 }
 
 // AuthResp is returned by the gateway after verifying AuthReq.
@@ -42,10 +122,106 @@ type PushMessage struct {
 	ExpireAtMS  int64             `json:"expire_at_ms"`
 }
 
+// MarshalJSON encodes MsgID and TaskID as JSON strings to preserve 64-bit precision in JS clients.
+func (m PushMessage) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		MsgID       flexInt64         `json:"msg_id"`
+		TaskID      flexInt64         `json:"task_id"`
+		InboxSeq    int64             `json:"inbox_seq"`
+		Title       string            `json:"title"`
+		Body        string            `json:"body"`
+		CollapseKey string            `json:"collapse_key,omitempty"`
+		DeepLink    string            `json:"deep_link,omitempty"`
+		ImageURL    string            `json:"image_url,omitempty"`
+		Extra       map[string]string `json:"extra,omitempty"`
+		CreatedAtMS int64             `json:"created_at_ms"`
+		ExpireAtMS  int64             `json:"expire_at_ms"`
+	}
+	return json.Marshal(wire{
+		MsgID:       flexInt64(m.MsgID),
+		TaskID:      flexInt64(m.TaskID),
+		InboxSeq:    m.InboxSeq,
+		Title:       m.Title,
+		Body:        m.Body,
+		CollapseKey: m.CollapseKey,
+		DeepLink:    m.DeepLink,
+		ImageURL:    m.ImageURL,
+		Extra:       m.Extra,
+		CreatedAtMS: m.CreatedAtMS,
+		ExpireAtMS:  m.ExpireAtMS,
+	})
+}
+
+// UnmarshalJSON decodes MsgID and TaskID from either JSON strings or integers.
+func (m *PushMessage) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		MsgID       flexInt64         `json:"msg_id"`
+		TaskID      flexInt64         `json:"task_id"`
+		InboxSeq    int64             `json:"inbox_seq"`
+		Title       string            `json:"title"`
+		Body        string            `json:"body"`
+		CollapseKey string            `json:"collapse_key,omitempty"`
+		DeepLink    string            `json:"deep_link,omitempty"`
+		ImageURL    string            `json:"image_url,omitempty"`
+		Extra       map[string]string `json:"extra,omitempty"`
+		CreatedAtMS int64             `json:"created_at_ms"`
+		ExpireAtMS  int64             `json:"expire_at_ms"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	m.MsgID = int64(w.MsgID)
+	m.TaskID = int64(w.TaskID)
+	m.InboxSeq = w.InboxSeq
+	m.Title = w.Title
+	m.Body = w.Body
+	m.CollapseKey = w.CollapseKey
+	m.DeepLink = w.DeepLink
+	m.ImageURL = w.ImageURL
+	m.Extra = w.Extra
+	m.CreatedAtMS = w.CreatedAtMS
+	m.ExpireAtMS = w.ExpireAtMS
+	return nil
+}
+
 // PushAck batches acknowledgements for delivered messages and advances the device ACK cursor.
 type PushAck struct {
 	MsgIDs      []int64 `json:"msg_ids"`
 	MaxInboxSeq int64   `json:"max_inbox_seq"`
+}
+
+// MarshalJSON encodes MsgIDs as JSON strings to preserve 64-bit precision in JS clients.
+func (a PushAck) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		MsgIDs      []flexInt64 `json:"msg_ids"`
+		MaxInboxSeq int64       `json:"max_inbox_seq"`
+	}
+	ids := make([]flexInt64, len(a.MsgIDs))
+	for i, id := range a.MsgIDs {
+		ids[i] = flexInt64(id)
+	}
+	return json.Marshal(wire{MsgIDs: ids, MaxInboxSeq: a.MaxInboxSeq})
+}
+
+// UnmarshalJSON decodes MsgIDs from either JSON strings or integers.
+func (a *PushAck) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		MsgIDs      []flexInt64 `json:"msg_ids"`
+		MaxInboxSeq int64       `json:"max_inbox_seq"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	a.MaxInboxSeq = w.MaxInboxSeq
+	if w.MsgIDs != nil {
+		a.MsgIDs = make([]int64, len(w.MsgIDs))
+		for i, id := range w.MsgIDs {
+			a.MsgIDs[i] = int64(id)
+		}
+	}
+	return nil
 }
 
 // SyncReq asks the server for missed QoS 1 messages after LastInboxSeq.
@@ -91,12 +267,71 @@ type RevokeNotice struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// MarshalJSON encodes MsgID as a JSON string to preserve 64-bit precision in JS clients.
+func (r RevokeNotice) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		MsgID  flexInt64 `json:"msg_id"`
+		Reason string    `json:"reason,omitempty"`
+	}
+	return json.Marshal(wire{MsgID: flexInt64(r.MsgID), Reason: r.Reason})
+}
+
+// UnmarshalJSON decodes MsgID from either a JSON string or integer.
+func (r *RevokeNotice) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		MsgID  flexInt64 `json:"msg_id"`
+		Reason string    `json:"reason,omitempty"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	r.MsgID = int64(w.MsgID)
+	r.Reason = w.Reason
+	return nil
+}
+
 // ReceiptReport reports displayed or clicked client funnel events.
 type ReceiptReport struct {
 	MsgID       int64  `json:"msg_id"`
 	TaskID      int64  `json:"task_id"`
 	EventType   string `json:"event_type"` // displayed | clicked
 	TimestampMS int64  `json:"timestamp_ms"`
+}
+
+// MarshalJSON encodes MsgID and TaskID as JSON strings to preserve 64-bit precision in JS clients.
+func (r ReceiptReport) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		MsgID       flexInt64 `json:"msg_id"`
+		TaskID      flexInt64 `json:"task_id"`
+		EventType   string    `json:"event_type"`
+		TimestampMS int64     `json:"timestamp_ms"`
+	}
+	return json.Marshal(wire{
+		MsgID:       flexInt64(r.MsgID),
+		TaskID:      flexInt64(r.TaskID),
+		EventType:   r.EventType,
+		TimestampMS: r.TimestampMS,
+	})
+}
+
+// UnmarshalJSON decodes MsgID and TaskID from either JSON strings or integers.
+func (r *ReceiptReport) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		MsgID       flexInt64 `json:"msg_id"`
+		TaskID      flexInt64 `json:"task_id"`
+		EventType   string    `json:"event_type"`
+		TimestampMS int64     `json:"timestamp_ms"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	r.MsgID = int64(w.MsgID)
+	r.TaskID = int64(w.TaskID)
+	r.EventType = w.EventType
+	r.TimestampMS = w.TimestampMS
+	return nil
 }
 
 // ErrorFrame reports standardized protocol or server-side errors.

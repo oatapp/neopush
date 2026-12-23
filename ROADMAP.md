@@ -13,12 +13,12 @@
 
 ---
 
-## 下一阶段：v1.x 生产加固
+## 已完成：v1.x 生产加固（Phase 1–3）
 
-- **多节点总线闭环**：完善 `gateway` 与 `logic` 独立部署模式下经 Redis Streams 跨节点转发在线推送及通过 Redis Pub/Sub 广播 `AppSecret` 轮换失效事件。
-- **统计高频写缓冲**：在 `analytics.Service` 中引入 Redis `HINCRBY` 聚合缓冲层并定时批量刷入 `task_funnel_stats`，进一步降低超高 QPS 下的 PostgreSQL 写入压力。
-- **厂商凭证自动刷新**：为 FCM Service Account OAuth2 与华为 HMS OAuth2 Token 增加内置自动签发与过期刷新，并扩展 OPPO / vivo / 荣耀等国内通道 `Provider`。
-- **管控台安全与运维**：为管理接口增加独立管理员鉴权/RBAC、Webhook 死信持久化重放接口，以及在 CI 中接入真实 PostgreSQL/Redis 容器自动执行 `make test-integration` 与大规模压测基线验证（目标：单节点 4C8G ≥ 50,000 连接、≤ 12 KiB/连接，5,000 msg/s 下 p99 < 200ms）。
+- **安全与生产启动守卫**：`NEOPUSH_ENV=production` 强制校验主密钥、PostgreSQL/Redis 连接、唯一 `NODE_ID`/`GATEWAY_ID`、禁止默认 DryRun 与 Demo 密钥；SSRF 防护（`internal/netguard` 拦截内网/元数据 IP 与重定向）；HMAC 覆盖 Query String、Redis 跨节点防重放与 `413` 请求体上限；WS `device_id` Claim 强校验与 `QPSLimit` 限流。
+- **分布式角色拆分与高可靠总线**：支持 `--mode=all|gateway|logic|dispatcher|scheduler|admin|portal` 独立部署；`RedisStreamBus` 支持 `XAUTOCLAIM` 崩溃恢复与 DLQ 死信流；`logic` 经 `router` + 按网关分流 `bus.GatewayLane(gw_id)` 实现跨网关在线推送与撤回；Redis Pub/Sub 广播 `AppSecret` 轮换失效事件。
+- **异步租约调度与厂商凭证刷新**：大广播/Topic/标签推送异步落库并由带租约与断点续传游标（`cursor_last_id`）的多 Worker 调度器执行，支持任务取消与崩溃自动重收；内置 FCM Service Account RS256 OAuth2 与华为 HMS OAuth2 自动签发/刷新；Web Push `410/404` 设备级 Token 清理与 RFC 8188 长度校验；64 位 Snowflake ID 在 JSON API/WS/SDK 中统一字符串序列化防 JS 精度丢失；Zstd 解码器池化与有序优雅停机。
+- **高吞吐统计与分离管控面**：`analytics` 支持异步 `pgx.CopyFrom` 批量写入、内存漏斗聚合、多 Worker 按租户隔离 Webhook 投递与持久化 DLQ；新增内置嵌入式迁移命令（`neopush migrate up|status`）、`/livez` + `/readyz` 探针、`Dockerfile`、分布式 `docker-compose` 与 Kubernetes 清单；独立 Admin Dashboard（内网端口 + 本地密码登录 + 审计日志）与 Tenant Portal（OIDC PKCE SSO + 1:N `tenants`→`apps` 多应用 RBAC + 双密钥无缝轮换）。
 
 ---
 

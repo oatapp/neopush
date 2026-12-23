@@ -117,9 +117,9 @@ var (
 	zstdEnc     *zstd.Encoder
 	zstdEncErr  error
 
-	zstdDecOnce sync.Once
-	zstdDec     *zstd.Decoder
-	zstdDecErr  error
+	// zstdDecPool reuses single-threaded streaming decoders (zero per-decoder background goroutines)
+	// so compressed frames avoid per-frame decoder allocation and goroutine churn.
+	zstdDecPool sync.Pool
 )
 
 func getZstdEncoder() (*zstd.Encoder, error) {
@@ -129,11 +129,24 @@ func getZstdEncoder() (*zstd.Encoder, error) {
 	return zstdEnc, zstdEncErr
 }
 
-func getZstdDecoder() (*zstd.Decoder, error) {
-	zstdDecOnce.Do(func() {
-		zstdDec, zstdDecErr = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(MaxDecompressedLen*4))
-	})
-	return zstdDec, zstdDecErr
+func borrowZstdDecoder() (*zstd.Decoder, error) {
+	if v := zstdDecPool.Get(); v != nil {
+		return v.(*zstd.Decoder), nil
+	}
+	return zstd.NewReader(
+		nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(MaxDecompressedLen*4),
+	)
+}
+
+func releaseZstdDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	if err := dec.Reset(nil); err == nil {
+		zstdDecPool.Put(dec)
+	}
 }
 
 // ValidCommand reports whether cmd is a known NeoPush v1 command code.
@@ -404,18 +417,15 @@ func decompressBody(alg Compression, wire []byte) ([]byte, error) {
 		lr := lz4.NewReader(bytes.NewReader(wire))
 		return readBounded(lr, MaxDecompressedLen)
 	case CompressZstd:
-		dec, err := getZstdDecoder()
+		dec, err := borrowZstdDecoder()
 		if err != nil {
 			return nil, fmt.Errorf("protocol: init zstd decoder: %w", err)
 		}
-		zr, err := zstd.NewReader(bytes.NewReader(wire), zstd.WithDecoderMaxMemory(MaxDecompressedLen*4))
-		if err != nil {
-			// Fallback to shared decoder if streaming reader fails.
-			_ = dec
-			return nil, fmt.Errorf("protocol: zstd reader: %w", err)
+		defer releaseZstdDecoder(dec)
+		if err := dec.Reset(bytes.NewReader(wire)); err != nil {
+			return nil, fmt.Errorf("protocol: zstd reset: %w", err)
 		}
-		defer zr.Close()
-		return readBounded(zr, MaxDecompressedLen)
+		return readBounded(dec, MaxDecompressedLen)
 	default:
 		return nil, fmt.Errorf("%w: compress=%d", ErrInvalidFlags, alg)
 	}

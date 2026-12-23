@@ -5,7 +5,6 @@ package storage
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -22,14 +21,12 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Apply migration idempotently on clean test database.
-	migPath := filepath.Join("migrations", "000001_init_schema.up.sql")
-	sqlBytes, err := os.ReadFile(migPath)
-	if err != nil {
-		t.Fatalf("read migration: %v", err)
+	// Apply embedded migrations idempotently and verify schema version.
+	if _, err := MigrateUp(ctx, st.Pool()); err != nil {
+		t.Fatalf("MigrateUp failed: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, string(sqlBytes)); err != nil {
-		t.Logf("migration exec note (may already be applied): %v", err)
+	if err := VerifySchemaVersion(ctx, st.Pool()); err != nil {
+		t.Fatalf("VerifySchemaVersion failed: %v", err)
 	}
 
 	if err := st.EnsurePartitionsAhead(ctx, 7); err != nil {

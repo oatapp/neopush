@@ -154,3 +154,18 @@ func TestMemoryStoreScheduledTaskClaimAndCAS(t *testing.T) {
 		t.Fatalf("CAS from TaskRunning -> TaskCompleted must succeed")
 	}
 }
+
+func TestEmbeddedMigrationsDiscovery(t *testing.T) {
+	t.Parallel()
+	migs, err := ListEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("ListEmbeddedMigrations failed: %v", err)
+	}
+	if len(migs) < 2 || migs[0].Version != 1 || migs[1].Version != 2 {
+		t.Fatalf("unexpected embedded migrations: %+v", migs)
+	}
+	want, err := ExpectedSchemaVersion()
+	if err != nil || want != 2 {
+		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (2, nil)", want, err)
+	}
+}

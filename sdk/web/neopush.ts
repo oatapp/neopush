@@ -7,17 +7,18 @@
 
 export interface NeoPushOptions {
   wsUrl: string;
-  appId: number;
+  /** 64-bit Snowflake App ID as a decimal string to avoid IEEE-754 precision loss. */
+  appId: string;
   deviceId: string;
   getToken: () => Promise<string>;
   onMessage: (msg: PushMessage) => void;
-  onRevoke?: (msgId: number, reason: string) => void;
+  onRevoke?: (msgId: string, reason: string) => void;
   onStatusChange?: (connected: boolean) => void;
 }
 
 export interface PushMessage {
-  msg_id: number;
-  task_id: number;
+  msg_id: string;
+  task_id: string;
   inbox_seq: number;
   title: string;
   body: string;
@@ -59,8 +60,8 @@ export class NeoPushClient {
   private closed = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private ackTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingAckIds: number[] = [];
-  private readonly seenMsgIds = new Set<number>();
+  private pendingAckIds: string[] = [];
+  private readonly seenMsgIds = new Set<string>();
 
   constructor(opts: NeoPushOptions) {
     this.opts = opts;
@@ -112,10 +113,10 @@ export class NeoPushClient {
     this.sendFrame(CMD.SUB_REQ, { action: "unsubscribe", topics });
   }
 
-  public reportReceipt(msgId: number, taskId: number, eventType: "displayed" | "clicked"): void {
+  public reportReceipt(msgId: string, taskId: string, eventType: "displayed" | "clicked"): void {
     this.sendFrame(CMD.RECEIPT, {
-      msg_id: msgId,
-      task_id: taskId,
+      msg_id: String(msgId),
+      task_id: String(taskId),
       event_type: eventType,
       timestamp_ms: Date.now(),
     });
@@ -157,7 +158,7 @@ export class NeoPushClient {
         break;
 
       case CMD.REVOKE:
-        if (body?.msg_id) this.opts.onRevoke?.(body.msg_id, body.reason || "");
+        if (body?.msg_id) this.opts.onRevoke?.(String(body.msg_id), body.reason || "");
         break;
 
       case CMD.RECONNECT:
@@ -172,20 +173,21 @@ export class NeoPushClient {
   }
 
   private deliverOnce(msg: PushMessage): void {
+    const msgId = String(msg.msg_id);
     if (msg.inbox_seq > this.lastInboxSeq) {
       this.lastInboxSeq = msg.inbox_seq;
     }
-    this.queueAck(msg.msg_id);
-    if (this.seenMsgIds.has(msg.msg_id)) return;
-    this.seenMsgIds.add(msg.msg_id);
+    this.queueAck(msgId);
+    if (this.seenMsgIds.has(msgId)) return;
+    this.seenMsgIds.add(msgId);
     if (this.seenMsgIds.size > 4096) {
       const oldest = this.seenMsgIds.values().next().value;
       if (oldest !== undefined) this.seenMsgIds.delete(oldest);
     }
-    this.opts.onMessage(msg);
+    this.opts.onMessage({ ...msg, msg_id: msgId, task_id: String(msg.task_id) });
   }
 
-  private queueAck(msgId: number): void {
+  private queueAck(msgId: string): void {
     this.pendingAckIds.push(msgId);
     if (this.pendingAckIds.length >= 10) {
       this.flushAck();

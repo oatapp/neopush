@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NeoPush Admin Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>NeoPush Admin Dashboard</h1>
+    <div id="admin-user">Not signed in</div>
+  </header>
+  <main class="container">
+    <section id="login-card" class="card">
+      <h2>Platform Operator Sign In</h2>
+      <label>Username <input id="username" autocomplete="username" /></label>
+      <label>Password <input id="password" type="password" autocomplete="current-password" /></label>
+      <button id="btn-login">Sign In</button>
+      <p id="login-err" class="err"></p>
+    </section>
+
+    <section id="dash" class="hidden">
+      <div class="grid">
+        <div class="card"><div class="label">Tenants</div><div class="val" id="stat-tenants">0</div></div>
+        <div class="card"><div class="label">Apps</div><div class="val" id="stat-apps">0</div></div>
+        <div class="card"><div class="label">Active WS</div><div class="val" id="stat-conns">0</div></div>
+        <div class="card"><div class="label">Webhook DLQ</div><div class="val" id="stat-dlq">0</div></div>
+      </div>
+
+      <div class="two-col">
+        <section class="card">
+          <h2>Create Tenant</h2>
+          <label>Slug <input id="t-slug" placeholder="acme" /></label>
+          <label>Name <input id="t-name" placeholder="Acme Corp" /></label>
+          <button id="btn-create-tenant">Create Tenant</button>
+        </section>
+        <section class="card">
+          <h2>Create App</h2>
+          <label>Tenant ID <input id="a-tenant" value="1" /></label>
+          <label>App Key <input id="a-key" placeholder="acme_prod" /></label>
+          <label>Name <input id="a-name" placeholder="Acme Prod" /></label>
+          <button id="btn-create-app">Create App</button>
+          <pre id="app-secret-out" class="log"></pre>
+        </section>
+      </div>
+
+      <section class="card">
+        <h2>Tenants</h2>
+        <table><thead><tr><th>Tenant ID</th><th>Slug</th><th>Name</th><th>SSO</th><th>Status</th></tr></thead><tbody id="tenants-body"></tbody></table>
+      </section>
+      <section class="card">
+        <h2>Applications</h2>
+        <table><thead><tr><th>App ID</th><th>Tenant ID</th><th>App Key</th><th>Name</th><th>QPS</th><th>Status</th></tr></thead><tbody id="apps-body"></tbody></table>
+      </section>
+      <section class="card">
+        <h2>Operations</h2>
+        <button id="btn-rotate">Rotate Master Key Ciphertexts</button>
+        <button id="btn-logout" class="secondary">Sign Out</button>
+        <pre id="ops-log" class="log"></pre>
+      </section>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -10,26 +10,37 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// HMSProvider delivers Android notifications via Huawei Mobile Services Push Kit v1.
+const defaultHMSTokenURL = "https://oauth-login.cloud.huawei.com/oauth2/v3/token"
+
+// HMSProvider delivers Android notifications via Huawei Mobile Services Push Kit v1
+// with automatic OAuth2 client_credentials token minting and refresh.
 type HMSProvider struct {
-	client *http.Client
+	client              *http.Client
+	allowCustomEndpoint bool
+	mu                  sync.Mutex
+	tokens              map[string]cachedOAuthToken
 }
 
 // NewHMSProvider creates an HMSProvider backed by client.
 func NewHMSProvider(client *http.Client) *HMSProvider {
-	return &HMSProvider{client: client}
+	return &HMSProvider{
+		client: client,
+		tokens: make(map[string]cachedOAuthToken),
+	}
 }
 
 // Name returns "hms".
 func (h *HMSProvider) Name() string { return "hms" }
 
-// Send delivers req to Huawei HMS Push Kit and classifies token/transient errors.
+// Send delivers req to Huawei HMS Push Kit and classifies token/transient/auth-refresh errors.
 func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 	cfg := req.Creds.HMS
-	if cfg == nil || cfg.AppID == "" || cfg.AccessToken == "" {
+	hasOAuth := cfg != nil && cfg.ClientID != "" && cfg.ClientSecret != ""
+	if cfg == nil || cfg.AppID == "" || (!hasOAuth && cfg.AccessToken == "") {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "missing_config", Message: "hms config incomplete"}
 	}
 	if req.PushToken == "" {
@@ -37,8 +48,28 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 	}
 
 	endpoint := cfg.Endpoint
+	if endpoint != "" && !h.allowCustomEndpoint {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "custom_endpoint_forbidden", Message: "custom vendor endpoint override is disabled"}
+	}
 	if endpoint == "" {
 		endpoint = fmt.Sprintf("https://push-api.cloud.huawei.com/v1/%s/messages:send", cfg.AppID)
+	}
+
+	accessToken := cfg.AccessToken
+	cacheKey := cfg.AppID + ":" + cfg.ClientID
+	if hasOAuth {
+		tokenURL := cfg.TokenURL
+		if tokenURL != "" && tokenURL != defaultHMSTokenURL && !h.allowCustomEndpoint {
+			return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "custom_endpoint_forbidden", Message: "custom hms token_url override is disabled"}
+		}
+		if tokenURL == "" {
+			tokenURL = defaultHMSTokenURL
+		}
+		var err error
+		accessToken, err = h.getOrMintAccessToken(ctx, cacheKey, cfg.ClientID, cfg.ClientSecret, tokenURL)
+		if err != nil {
+			return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: h.Name(), Code: "oauth_mint_failed", Message: err.Error(), Err: err}
+		}
 	}
 
 	payload := map[string]any{
@@ -65,7 +96,7 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "build_req_failed", Message: err.Error(), Err: err}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
+	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := h.client.Do(httpReq)
 	if err != nil {
@@ -79,12 +110,15 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 		Msg       string `json:"msg"`
 		RequestID string `json:"requestId"`
 	}
-	_ = json.Unmarshal(body, &hmsResp)
+	unmarshalErr := json.Unmarshal(body, &hmsResp)
 
-	if resp.StatusCode == http.StatusOK && (hmsResp.Code == "80000000" || hmsResp.Code == "") {
+	if resp.StatusCode == http.StatusOK && unmarshalErr == nil && hmsResp.Code == "80000000" {
 		return Result{VendorMsgID: hmsResp.RequestID, LatencyMS: int(time.Since(start).Milliseconds())}, nil
 	}
 	switch {
+	case (resp.StatusCode == http.StatusUnauthorized || hmsResp.Code == "80200001" || hmsResp.Code == "80200003") && hasOAuth:
+		h.invalidateToken(cacheKey)
+		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: hmsResp.Msg}
 	case hmsResp.Code == "80300007": // All tokens invalid.
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: hmsResp.Msg}
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || hmsResp.Code == "80100000":
@@ -94,9 +128,63 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 	}
 }
 
+func (h *HMSProvider) invalidateToken(cacheKey string) {
+	h.mu.Lock()
+	delete(h.tokens, cacheKey)
+	h.mu.Unlock()
+}
+
+func (h *HMSProvider) getOrMintAccessToken(ctx context.Context, cacheKey, clientID, clientSecret, tokenURL string) (string, error) {
+	now := time.Now()
+	h.mu.Lock()
+	if cached, ok := h.tokens[cacheKey]; ok && cached.expiresAt.After(now.Add(5*time.Minute)) {
+		h.mu.Unlock()
+		return cached.token, nil
+	}
+	h.mu.Unlock()
+
+	form := url.Values{}
+	form.Set("grant_type", "client_credentials")
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := h.client.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("request hms oauth token: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("hms oauth status %d: %s", resp.StatusCode, string(body))
+	}
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &tokResp); err != nil || tokResp.AccessToken == "" {
+		return "", fmt.Errorf("invalid hms oauth response: %s", string(body))
+	}
+	ttl := time.Duration(tokResp.ExpiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+
+	h.mu.Lock()
+	h.tokens[cacheKey] = cachedOAuthToken{token: tokResp.AccessToken, expiresAt: now.Add(ttl)}
+	h.mu.Unlock()
+	return tokResp.AccessToken, nil
+}
+
 // XiaomiProvider delivers Android notifications via Xiaomi MiPush v3 API.
 type XiaomiProvider struct {
-	client *http.Client
+	client              *http.Client
+	allowCustomEndpoint bool
 }
 
 // NewXiaomiProvider creates a XiaomiProvider backed by client.
@@ -118,6 +206,9 @@ func (x *XiaomiProvider) Send(ctx context.Context, req Request) (Result, error) 
 	}
 
 	endpoint := cfg.Endpoint
+	if endpoint != "" && !x.allowCustomEndpoint {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: x.Name(), Code: "custom_endpoint_forbidden", Message: "custom vendor endpoint override is disabled"}
+	}
 	if endpoint == "" {
 		endpoint = "https://api.xmpush.xiaomi.com/v3/message/regid"
 	}

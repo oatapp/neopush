@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NeoPush Tenant Portal</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>NeoPush Tenant Portal</h1>
+    <div id="portal-user">Not signed in</div>
+  </header>
+  <main class="container">
+    <section id="sso-card" class="card">
+      <h2>Sign in with SSO</h2>
+      <label>Tenant Slug (optional for default IdP) <input id="sso-tenant" placeholder="acme" /></label>
+      <button id="btn-sso">Continue with OIDC SSO</button>
+    </section>
+
+    <section id="portal-main" class="hidden">
+      <section class="card two-col">
+        <label>Tenant <select id="sel-tenant"></select></label>
+        <label>Application <select id="sel-app"></select></label>
+      </section>
+
+      <div class="two-col">
+        <section class="card">
+          <h2>Compose Push</h2>
+          <label>Target Type
+            <select id="p-type">
+              <option value="user">user (QoS 1)</option>
+              <option value="topic">topic (QoS 0)</option>
+              <option value="broadcast">broadcast (QoS 0)</option>
+            </select>
+          </label>
+          <label>Target (user_id or topic) <input id="p-target" /></label>
+          <label>Title <input id="p-title" /></label>
+          <label>Body <textarea id="p-body" rows="3"></textarea></label>
+          <button id="btn-push">Send Push</button>
+          <pre id="push-out" class="log"></pre>
+        </section>
+
+        <section class="card">
+          <h2>App Security &amp; Webhook</h2>
+          <label>Webhook HTTPS URL <input id="wh-url" placeholder="https://api.example.com/neopush/webhook" /></label>
+          <label>Webhook Secret (write-only) <input id="wh-secret" type="password" /></label>
+          <button id="btn-wh">Save Webhook</button>
+          <button id="btn-rot-secret" class="secondary">Rotate App Secret (24h Grace)</button>
+          <pre id="sec-out" class="log"></pre>
+        </section>
+      </div>
+
+      <section class="card">
+        <h2>Recent Push Tasks</h2>
+        <table><thead><tr><th>Task ID</th><th>Target</th><th>QoS</th><th>Status</th><th>Created</th></tr></thead><tbody id="tasks-body"></tbody></table>
+      </section>
+
+      <section class="card">
+        <button id="btn-logout" class="secondary">Sign Out</button>
+      </section>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

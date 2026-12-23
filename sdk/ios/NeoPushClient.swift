@@ -8,8 +8,8 @@ public final class NeoPushClient: NSObject {
     private static let codecJSON: UInt8 = 0x01
 
     public struct Message: Codable {
-        public let msg_id: Int64
-        public let task_id: Int64
+        public let msg_id: String
+        public let task_id: String
         public let inbox_seq: Int64
         public let title: String
         public let body: String
@@ -17,17 +17,17 @@ public final class NeoPushClient: NSObject {
     }
 
     private let wsURL: URL
-    private let appID: Int64
+    private let appID: String
     private let deviceID: String
     private var tokenProvider: () async throws -> String
     private var task: URLSessionWebSocketTask?
     private var seq: UInt64 = 1
     private var lastInboxSeq: Int64 = 0
-    private var seen = Set<Int64>()
+    private var seen = Set<String>()
 
     public var onMessage: ((Message) -> Void)?
 
-    public init(wsURL: URL, appID: Int64, deviceID: String, tokenProvider: @escaping () async throws -> String) {
+    public init(wsURL: URL, appID: String, deviceID: String, tokenProvider: @escaping () async throws -> String) {
         self.wsURL = wsURL
         self.appID = appID
         self.deviceID = deviceID
@@ -52,7 +52,7 @@ public final class NeoPushClient: NSObject {
         receiveLoop()
     }
 
-    public func sendReceipt(msgID: Int64, taskID: Int64, eventType: String) async throws {
+    public func sendReceipt(msgID: String, taskID: String, eventType: String) async throws {
         try await sendFrame(cmd: 0x0E, jsonObject: [
             "msg_id": msgID,
             "task_id": taskID,

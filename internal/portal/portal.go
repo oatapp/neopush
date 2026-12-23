@@ -1,0 +1,924 @@
+// Package portal implements NeoPush's public Tenant Portal HTTP API (/portal/v1/*),
+// authenticated via OIDC PKCE SSO (platform default or per-tenant IdP) with strict
+// 1:N tenant-to-apps RBAC isolation, write-only secrets, dual-secret rotation, and audit logging.
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/oatapp/neopush/internal/analytics"
+	"github.com/oatapp/neopush/internal/authn"
+	"github.com/oatapp/neopush/internal/authz"
+	"github.com/oatapp/neopush/internal/config"
+	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/netguard"
+	"github.com/oatapp/neopush/internal/storage"
+	"github.com/oatapp/neopush/pkg/snowflake"
+)
+
+const (
+	portalIdleTTL     = 60 * time.Minute
+	portalAbsTTL      = 12 * time.Hour
+	oidcFlowCookie    = "np_portal_oidc"
+	maxPortalBody     = 1 << 20
+	defaultRotateWait = 24 * time.Hour
+)
+
+// Options configures Tenant Portal OIDC defaults, cookie flags, and cache invalidation hooks.
+type Options struct {
+	DefaultOIDC        *authn.OIDCConfig
+	OIDCClient         *authn.OIDCClient
+	SecureCookies      bool
+	OnInvalidateSecret func(appID int64)
+}
+
+// Service exposes /portal/v1/* endpoints and optional embedded Tenant Portal UI.
+type Service struct {
+	store     storage.Store
+	engine    *logic.Engine
+	analytics *analytics.Service
+	sessions  authn.SessionStore
+	oidc      *authn.OIDCClient
+	keyring   *config.KeyRing
+	idGen     *snowflake.Generator
+	uiHandler http.Handler
+	opts      Options
+	mux       *http.ServeMux
+}
+
+// New creates a configured Tenant Portal Service.
+func New(
+	store storage.Store,
+	engine *logic.Engine,
+	sink *analytics.Service,
+	sessions authn.SessionStore,
+	keyring *config.KeyRing,
+	idGen *snowflake.Generator,
+	uiHandler http.Handler,
+	opts Options,
+) *Service {
+	if sessions == nil {
+		sessions = authn.NewMemorySessionStore()
+	}
+	oidcClient := opts.OIDCClient
+	if oidcClient == nil {
+		oidcClient = authn.NewOIDCClient()
+	}
+	s := &Service{
+		store:     store,
+		engine:    engine,
+		analytics: sink,
+		sessions:  sessions,
+		oidc:      oidcClient,
+		keyring:   keyring,
+		idGen:     idGen,
+		uiHandler: uiHandler,
+		opts:      opts,
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the Tenant Portal HTTP handler.
+func (s *Service) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Service) registerRoutes() {
+	s.mux.HandleFunc("GET /portal/v1/auth/login", s.handleOIDCLogin)
+	s.mux.HandleFunc("GET /portal/v1/auth/callback", s.handleOIDCCallback)
+	s.mux.HandleFunc("POST /portal/v1/auth/logout", s.requireTenantUser(s.handleLogout))
+	s.mux.HandleFunc("GET /portal/v1/me", s.requireTenantUser(s.handleMe))
+
+	// Tenant-scoped routes (1:N tenant -> apps), enforcing role + tenant ownership on every request.
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps", s.requireTenantRole(authz.RoleViewer, s.handleListApps))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps", s.requireTenantRole(authz.RoleOwner, s.handleCreateApp))
+	s.mux.HandleFunc("PUT /portal/v1/tenants/{tenant_id}/apps/{app_id}/vendor-configs", s.requireTenantRole(authz.RoleOperator, s.handleUpdateVendorConfigs))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/secret/rotate", s.requireTenantRole(authz.RoleOwner, s.handleRotateAppSecret))
+	s.mux.HandleFunc("PUT /portal/v1/tenants/{tenant_id}/apps/{app_id}/webhook", s.requireTenantRole(authz.RoleOperator, s.handleUpdateWebhook))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/templates", s.requireTenantRole(authz.RoleOperator, s.handleUpsertTemplate))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/push", s.requireTenantRole(authz.RoleOperator, s.handleSubmitPush))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks", s.requireTenantRole(authz.RoleViewer, s.handleListTasks))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks/{task_id}/cancel", s.requireTenantRole(authz.RoleOperator, s.handleCancelTask))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks/{task_id}/stats", s.requireTenantRole(authz.RoleViewer, s.handleTaskStats))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/messages/{msg_id}/trace", s.requireTenantRole(authz.RoleViewer, s.handleMessageTrace))
+
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/members", s.requireTenantRole(authz.RoleViewer, s.handleListMembers))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/members", s.requireTenantRole(authz.RoleOwner, s.handleUpsertMember))
+	s.mux.HandleFunc("DELETE /portal/v1/tenants/{tenant_id}/members/{user_id}", s.requireTenantRole(authz.RoleOwner, s.handleDeleteMember))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/audit-logs", s.requireTenantRole(authz.RoleViewer, s.handleListAuditLogs))
+
+	if s.uiHandler != nil {
+		s.mux.Handle("GET /portal/", http.StripPrefix("/portal/", s.uiHandler))
+		s.mux.HandleFunc("GET /portal", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/portal/", http.StatusFound)
+		})
+	}
+}
+
+func (s *Service) resolveOIDCConfig(ctx context.Context, tenantSlug string) (authn.OIDCConfig, error) {
+	if tenantSlug != "" {
+		t, err := s.store.GetTenantBySlug(ctx, tenantSlug)
+		if err != nil {
+			return authn.OIDCConfig{}, err
+		}
+		if t.Status != 1 {
+			return authn.OIDCConfig{}, errors.New("tenant disabled")
+		}
+		if len(t.SSOConfigEnc) > 0 {
+			plain, err := s.keyring.Decrypt(t.SSOConfigEnc)
+			if err != nil {
+				return authn.OIDCConfig{}, err
+			}
+			var cfg authn.OIDCConfig
+			if err := json.Unmarshal(plain, &cfg); err == nil && cfg.IssuerURL != "" {
+				return cfg, nil
+			}
+		}
+	}
+	if s.opts.DefaultOIDC != nil && s.opts.DefaultOIDC.IssuerURL != "" {
+		return *s.opts.DefaultOIDC, nil
+	}
+	return authn.OIDCConfig{}, errors.New("oidc provider not configured")
+}
+
+type oidcFlowState struct {
+	State      string `json:"state"`
+	Nonce      string `json:"nonce"`
+	Verifier   string `json:"verifier"`
+	TenantSlug string `json:"tenant_slug,omitempty"`
+}
+
+func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	tenantSlug := strings.TrimSpace(r.URL.Query().Get("tenant"))
+	cfg, err := s.resolveOIDCConfig(r.Context(), tenantSlug)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "SSO is not configured for this tenant")
+		return
+	}
+	state, err := authn.NewRandomToken(24)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	nonce, err := authn.NewRandomToken(24)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	verifier, err := authn.NewRandomToken(32)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	authURL, err := s.oidc.AuthCodeURL(r.Context(), cfg, state, nonce, verifier)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	// Encrypt OIDC PKCE state in an HttpOnly SameSite=Lax cookie (compatible with IdP callback redirects).
+	flowJSON, _ := json.Marshal(oidcFlowState{State: state, Nonce: nonce, Verifier: verifier, TenantSlug: tenantSlug})
+	flowEnc, err := s.keyring.Encrypt(flowJSON)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	authn.SetSessionCookie(w, oidcFlowCookie, encodeCookieBytes(flowEnc), 600, s.opts.SecureCookies)
+	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	state := r.URL.Query().Get("state")
+	if code == "" || state == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing code or state")
+		return
+	}
+	c, err := r.Cookie(oidcFlowCookie)
+	if err != nil || c.Value == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing oidc flow cookie")
+		return
+	}
+	authn.ClearSessionCookie(w, oidcFlowCookie, s.opts.SecureCookies)
+
+	encBytes, err := decodeCookieBytes(c.Value)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid oidc flow cookie")
+		return
+	}
+	plain, err := s.keyring.Decrypt(encBytes)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid oidc flow state")
+		return
+	}
+	var flow oidcFlowState
+	if err := json.Unmarshal(plain, &flow); err != nil || flow.State != state {
+		writeJSONError(w, http.StatusUnauthorized, "oidc state mismatch")
+		return
+	}
+
+	cfg, err := s.resolveOIDCConfig(r.Context(), flow.TenantSlug)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "oidc provider unavailable")
+		return
+	}
+	claims, err := s.oidc.ExchangeAndVerify(r.Context(), cfg, code, flow.Verifier, flow.Nonce)
+	if err != nil {
+		slog.WarnContext(r.Context(), "portal oidc verification failed", "error", err)
+		writeJSONError(w, http.StatusUnauthorized, "SSO authentication failed")
+		return
+	}
+
+	user, err := s.store.UpsertTenantUser(r.Context(), storage.TenantUser{
+		UserID:     s.idGen.NextID(),
+		IdPIssuer:  claims.Issuer,
+		IdPSubject: claims.Subject,
+		Email:      claims.Email,
+		Name:       claims.Name,
+		Status:     1,
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if user.Status != 1 {
+		writeJSONError(w, http.StatusForbidden, "user account disabled")
+		return
+	}
+
+	sess, err := s.sessions.Create(r.Context(), authn.Session{
+		Namespace: authn.NamespacePortal,
+		SubjectID: user.UserID,
+		Email:     user.Email,
+		Name:      user.Name,
+	}, portalIdleTTL, portalAbsTTL)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	authn.SetSessionCookie(w, authn.PortalCookieName, sess.ID, int(portalAbsTTL.Seconds()), s.opts.SecureCookies)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":    strconv.FormatInt(user.UserID, 10),
+		"email":      user.Email,
+		"name":       user.Name,
+		"csrf_token": sess.CSRFToken,
+	})
+}
+
+func (s *Service) requireTenantUser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie(authn.PortalCookieName)
+		if err != nil || c.Value == "" {
+			writeJSONError(w, http.StatusUnauthorized, "portal authentication required")
+			return
+		}
+		sess, err := s.sessions.Get(r.Context(), authn.NamespacePortal, c.Value)
+		if err != nil {
+			writeJSONError(w, http.StatusUnauthorized, "portal session expired or invalid")
+			return
+		}
+		user, err := s.store.GetTenantUserByID(r.Context(), sess.SubjectID)
+		if err != nil || user.Status != 1 {
+			_ = s.sessions.Delete(r.Context(), authn.NamespacePortal, sess.ID)
+			writeJSONError(w, http.StatusUnauthorized, "user disabled")
+			return
+		}
+		if !authn.VerifyCSRF(r, sess.CSRFToken) {
+			writeJSONError(w, http.StatusForbidden, "invalid CSRF token")
+			return
+		}
+		_ = s.sessions.Touch(r.Context(), authn.NamespacePortal, sess.ID, portalIdleTTL)
+
+		mems, err := s.store.ListUserMemberships(r.Context(), user.UserID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		roles := make(map[int64]string, len(mems))
+		for _, m := range mems {
+			roles[m.TenantID] = m.Role
+		}
+
+		p := authz.TenantPrincipal{
+			UserID:      user.UserID,
+			Email:       user.Email,
+			Name:        user.Name,
+			SessionID:   sess.ID,
+			CSRFToken:   sess.CSRFToken,
+			Memberships: roles,
+		}
+		next(w, r.WithContext(authz.WithTenant(r.Context(), p)))
+	}
+}
+
+func (s *Service) requireTenantRole(minRole string, next http.HandlerFunc) http.HandlerFunc {
+	return s.requireTenantUser(func(w http.ResponseWriter, r *http.Request) {
+		tenantID, err := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+		if err != nil || tenantID <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
+		p, _ := authz.TenantFromContext(r.Context())
+		if !authz.CanAccessTenant(p, tenantID, minRole) {
+			writeJSONError(w, http.StatusForbidden, "insufficient tenant permissions")
+			return
+		}
+		t, err := s.store.GetTenant(r.Context(), tenantID)
+		if err != nil || t.Status != 1 {
+			writeJSONError(w, http.StatusForbidden, "tenant not found or suspended")
+			return
+		}
+		next(w, r)
+	})
+}
+
+func (s *Service) resolveOwnedApp(ctx context.Context, r *http.Request) (int64, storage.App, int, string) {
+	tenantID, err := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	if err != nil || tenantID <= 0 {
+		return 0, storage.App{}, http.StatusBadRequest, "invalid tenant_id"
+	}
+	appID, err := strconv.ParseInt(r.PathValue("app_id"), 10, 64)
+	if err != nil || appID <= 0 {
+		return 0, storage.App{}, http.StatusBadRequest, "invalid app_id"
+	}
+	app, err := s.store.GetAppByID(ctx, appID)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return 0, storage.App{}, http.StatusNotFound, "app not found"
+		}
+		return 0, storage.App{}, http.StatusInternalServerError, "internal server error"
+	}
+	// Strict cross-tenant IDOR prevention.
+	if app.TenantID != tenantID {
+		return 0, storage.App{}, http.StatusNotFound, "app not found"
+	}
+	return tenantID, app, 0, ""
+}
+
+func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	_ = s.sessions.Delete(r.Context(), authn.NamespacePortal, p.SessionID)
+	authn.ClearSessionCookie(w, authn.PortalCookieName, s.opts.SecureCookies)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenants := make([]map[string]any, 0, len(p.Memberships))
+	for tid, role := range p.Memberships {
+		t, err := s.store.GetTenant(r.Context(), tid)
+		if err != nil || t.Status != 1 {
+			continue
+		}
+		tenants = append(tenants, map[string]any{
+			"tenant_id": strconv.FormatInt(t.TenantID, 10),
+			"slug":      t.Slug,
+			"name":      t.Name,
+			"role":      role,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user_id":    strconv.FormatInt(p.UserID, 10),
+		"email":      p.Email,
+		"name":       p.Name,
+		"csrf_token": p.CSRFToken,
+		"tenants":    tenants,
+	})
+}
+
+func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	apps, err := s.store.ListAppsByTenant(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(apps))
+	for _, a := range apps {
+		out = append(out, map[string]any{
+			"app_id":         strconv.FormatInt(a.AppID, 10),
+			"tenant_id":      strconv.FormatInt(a.TenantID, 10),
+			"app_key":        a.AppKey,
+			"name":           a.Name,
+			"webhook_url":    a.WebhookURL,
+			"has_vendor_cfg": len(a.VendorConfigsEnc) > 0,
+			"qps_limit":      a.QPSLimit,
+			"daily_user_cap": a.DailyUserCap,
+			"status":         a.Status,
+			"created_at":     a.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apps": out})
+}
+
+func (s *Service) handleCreateApp(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	var req struct {
+		AppKey string `json:"app_key"`
+		Name   string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.AppKey == "" || req.Name == "" {
+		writeJSONError(w, http.StatusBadRequest, "app_key and name are required")
+		return
+	}
+	plainSecret, err := authn.NewRandomToken(32)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	secEnc, err := s.keyring.Encrypt([]byte(plainSecret))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	app, err := s.store.CreateApp(r.Context(), storage.App{
+		AppID:        s.idGen.NextID(),
+		TenantID:     tenantID,
+		AppKey:       req.AppKey,
+		AppSecretEnc: secEnc,
+		Name:         req.Name,
+		Status:       1,
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.app.create", tenantID, app.AppID, app.AppKey, map[string]any{"name": app.Name})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"app_id":     strconv.FormatInt(app.AppID, 10),
+		"tenant_id":  strconv.FormatInt(app.TenantID, 10),
+		"app_key":    app.AppKey,
+		"app_secret": plainSecret, // Shown once at creation.
+		"name":       app.Name,
+	})
+}
+
+func (s *Service) handleUpdateVendorConfigs(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPortalBody+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxPortalBody || !json.Valid(raw) {
+		writeJSONError(w, http.StatusBadRequest, "valid vendor_configs JSON body is required")
+		return
+	}
+	enc, err := s.keyring.Encrypt(raw)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.store.UpdateAppVendorConfigs(r.Context(), app.AppID, enc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.vendor_configs.update", tenantID, app.AppID, app.AppKey, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleRotateAppSecret(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		GracePeriodSec int64 `json:"grace_period_sec,omitempty"`
+	}
+	_ = decodeJSON(r, &req)
+	grace := defaultRotateWait
+	if req.GracePeriodSec > 0 && req.GracePeriodSec <= 7*86400 {
+		grace = time.Duration(req.GracePeriodSec) * time.Second
+	}
+
+	newSecret, err := authn.NewRandomToken(32)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	newEnc, err := s.keyring.Encrypt([]byte(newSecret))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	prevExpires := time.Now().UTC().Add(grace)
+	if err := s.store.RotateAppSecret(r.Context(), app.AppID, newEnc, app.AppSecretEnc, prevExpires); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if s.opts.OnInvalidateSecret != nil {
+		s.opts.OnInvalidateSecret(app.AppID)
+	}
+	s.recordAudit(r, p.UserID, "portal.app_secret.rotate", tenantID, app.AppID, app.AppKey, map[string]any{"prev_expires_at": prevExpires})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app_id":          strconv.FormatInt(app.AppID, 10),
+		"app_secret":      newSecret, // Shown once on rotation.
+		"prev_expires_at": prevExpires,
+	})
+}
+
+func (s *Service) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		WebhookURL    string `json:"webhook_url"`
+		WebhookSecret string `json:"webhook_secret,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.WebhookURL != "" {
+		if _, err := netguard.ValidateHTTPSURL(req.WebhookURL); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed webhook_url")
+			return
+		}
+	}
+	var whEnc []byte
+	if req.WebhookSecret != "" {
+		var err error
+		whEnc, err = s.keyring.Encrypt([]byte(req.WebhookSecret))
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	if err := s.store.UpdateAppWebhook(r.Context(), app.AppID, req.WebhookURL, whEnc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.webhook.update", tenantID, app.AppID, app.AppKey, map[string]any{"webhook_url": req.WebhookURL})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleUpsertTemplate(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		TemplateCode string          `json:"template_code"`
+		Locale       string          `json:"locale"`
+		TitleTpl     string          `json:"title_tpl"`
+		BodyTpl      string          `json:"body_tpl"`
+		ExtraTpl     json.RawMessage `json:"extra_tpl,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.TemplateCode == "" {
+		writeJSONError(w, http.StatusBadRequest, "template_code is required")
+		return
+	}
+	tpl, err := s.store.UpsertTemplate(r.Context(), storage.Template{
+		AppID:        app.AppID,
+		TemplateCode: req.TemplateCode,
+		Locale:       req.Locale,
+		TitleTpl:     req.TitleTpl,
+		BodyTpl:      req.BodyTpl,
+		ExtraTpl:     req.ExtraTpl,
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.template.upsert", tenantID, app.AppID, req.TemplateCode, map[string]any{"locale": req.Locale})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app_id":        strconv.FormatInt(tpl.AppID, 10),
+		"template_code": tpl.TemplateCode,
+		"locale":        tpl.Locale,
+		"version":       tpl.Version,
+	})
+}
+
+func (s *Service) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req logic.PushRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.AppID = app.AppID
+	res, err := s.engine.SubmitPush(r.Context(), req)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.push.submit", tenantID, app.AppID, strconv.FormatInt(res.TaskID, 10), map[string]any{"target_type": req.TargetType})
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 50)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, map[string]any{
+			"task_id":          strconv.FormatInt(t.TaskID, 10),
+			"app_id":           strconv.FormatInt(t.AppID, 10),
+			"target_type":      t.TargetType,
+			"qos":              t.QoS,
+			"status":           t.Status,
+			"schedule_at":      t.ScheduleAt,
+			"respect_timezone": t.RespectTimezone,
+			"created_at":       t.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
+}
+
+func (s *Service) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	taskID, err := strconv.ParseInt(r.PathValue("task_id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid task_id")
+		return
+	}
+	cancelled, err := s.engine.CancelTask(r.Context(), app.AppID, taskID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.task.cancel", tenantID, app.AppID, strconv.FormatInt(taskID, 10), map[string]any{"cancelled": cancelled})
+	writeJSON(w, http.StatusOK, map[string]any{"task_id": strconv.FormatInt(taskID, 10), "cancelled": cancelled})
+}
+
+func (s *Service) handleTaskStats(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	taskID, err := strconv.ParseInt(r.PathValue("task_id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid task_id")
+		return
+	}
+	stats, err := s.analytics.TaskFunnel(r.Context(), app.AppID, taskID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task_id": strconv.FormatInt(taskID, 10), "funnel": stats})
+}
+
+func (s *Service) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	msgID, err := strconv.ParseInt(r.PathValue("msg_id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid msg_id")
+		return
+	}
+	since := time.Now().UTC().Add(-30 * 24 * time.Hour)
+	logs, err := s.analytics.MessageTrace(r.Context(), app.AppID, msgID, since)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, map[string]any{
+			"id":         strconv.FormatInt(l.ID, 10),
+			"task_id":    strconv.FormatInt(l.TaskID, 10),
+			"msg_id":     strconv.FormatInt(l.MsgID, 10),
+			"device_id":  l.DeviceID,
+			"channel":    l.Channel,
+			"event_type": l.EventType,
+			"error_code": l.ErrorCode,
+			"latency_ms": l.LatencyMS,
+			"created_at": l.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"msg_id": strconv.FormatInt(msgID, 10), "events": out})
+}
+
+func (s *Service) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	mems, err := s.store.ListTenantMembers(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(mems))
+	for _, m := range mems {
+		out = append(out, map[string]any{
+			"tenant_id":  strconv.FormatInt(m.TenantID, 10),
+			"user_id":    strconv.FormatInt(m.UserID, 10),
+			"role":       m.Role,
+			"created_at": m.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": out})
+}
+
+func (s *Service) handleUpsertMember(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	var req struct {
+		UserID string `json:"user_id"`
+		Role   string `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.UserID == "" || !authz.ValidRole(req.Role) {
+		writeJSONError(w, http.StatusBadRequest, "valid user_id and role are required")
+		return
+	}
+	uid, err := strconv.ParseInt(req.UserID, 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid user_id")
+		return
+	}
+	if err := s.store.UpsertTenantMembership(r.Context(), storage.TenantMembership{
+		TenantID: tenantID, UserID: uid, Role: req.Role,
+	}); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.member.upsert", tenantID, 0, req.UserID, map[string]any{"role": req.Role})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	uid, err := strconv.ParseInt(r.PathValue("user_id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid user_id")
+		return
+	}
+	if err := s.store.DeleteTenantMembership(r.Context(), tenantID, uid); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.member.delete", tenantID, 0, strconv.FormatInt(uid, 10), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
+	logs, err := s.store.ListAuditLogs(r.Context(), tenantID, 100)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, map[string]any{
+			"id":         strconv.FormatInt(l.ID, 10),
+			"actor_type": l.ActorType,
+			"actor_id":   strconv.FormatInt(l.ActorID, 10),
+			"action":     l.Action,
+			"app_id":     strconv.FormatInt(l.AppID, 10),
+			"target":     l.Target,
+			"created_at": l.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": out})
+}
+
+func (s *Service) recordAudit(r *http.Request, userID int64, action string, tenantID, appID int64, target string, diff any) {
+	var raw json.RawMessage
+	if diff != nil {
+		raw, _ = json.Marshal(diff)
+	}
+	_ = s.store.InsertAuditLog(context.Background(), storage.AuditLog{
+		ActorType: "tenant_user",
+		ActorID:   userID,
+		ActorIP:   clientIP(r),
+		Action:    action,
+		TenantID:  tenantID,
+		AppID:     appID,
+		Target:    target,
+		Diff:      raw,
+	})
+}
+
+func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, logic.ErrValidation):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, logic.ErrAppDisabled):
+		writeJSONError(w, http.StatusForbidden, "application is disabled")
+	case errors.Is(err, storage.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "resource not found")
+	case errors.Is(err, storage.ErrConflict):
+		writeJSONError(w, http.StatusConflict, "resource already exists")
+	default:
+		slog.ErrorContext(r.Context(), "portal request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func encodeCookieBytes(b []byte) string {
+	const hexChars = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = hexChars[v>>4]
+		out[i*2+1] = hexChars[v&0x0f]
+	}
+	return string(out)
+}
+
+func decodeCookieBytes(s string) ([]byte, error) {
+	if len(s)%2 != 0 {
+		return nil, errors.New("odd hex len")
+	}
+	out := make([]byte, len(s)/2)
+	for i := 0; i < len(s); i += 2 {
+		hi, err := fromHexChar(s[i])
+		if err != nil {
+			return nil, err
+		}
+		lo, err := fromHexChar(s[i+1])
+		if err != nil {
+			return nil, err
+		}
+		out[i/2] = (hi << 4) | lo
+	}
+	return out, nil
+}
+
+func fromHexChar(c byte) (byte, error) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', nil
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, nil
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, nil
+	default:
+		return 0, errors.New("invalid hex char")
+	}
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPortalBody+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxPortalBody {
+		return errors.New("body too large")
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}

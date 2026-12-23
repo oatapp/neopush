@@ -40,6 +40,8 @@ func TestAnalyticsFunnelMetricsAndWebhookSigningRetry(t *testing.T) {
 	svc := NewService(st, func(_ context.Context, _ int64) (WebhookTarget, bool) {
 		return WebhookTarget{URL: srv.URL, Secret: secret}, true
 	})
+	svc.httpClient = srv.Client()
+	svc.allowUnsafeWebhooks = true
 	svc.baseBackoff = 10 * time.Millisecond
 	svc.Start(ctx)
 	defer svc.Shutdown()
@@ -74,5 +76,31 @@ func TestAnalyticsFunnelMetricsAndWebhookSigningRetry(t *testing.T) {
 	svc.Metrics().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(rec.Body.String(), `neopush_events_total{event="clicked"} 1`) {
 		t.Fatalf("metrics output missing clicked counter: %s", rec.Body.String())
+	}
+}
+
+func TestAnalyticsWebhookBlocksSSRFByDefault(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := storage.NewMemoryStore()
+
+	svc := NewService(st, func(_ context.Context, _ int64) (WebhookTarget, bool) {
+		return WebhookTarget{URL: "https://169.254.169.254/hook", Secret: []byte("s")}, true
+	})
+	svc.Start(ctx)
+	defer svc.Shutdown()
+
+	if err := svc.Record(ctx, Event{
+		AppID: 1, TaskID: 1, MsgID: 1, DeviceID: "d1", Channel: "ws", EventType: EventAccepted,
+	}); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && svc.Metrics().WebhookDeadLetter.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if svc.Metrics().WebhookDeadLetter.Load() != 1 {
+		t.Fatalf("expected SSRF webhook to be rejected into DLQ immediately, got dlq=%d", svc.Metrics().WebhookDeadLetter.Load())
 	}
 }

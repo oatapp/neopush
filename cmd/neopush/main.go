@@ -1,25 +1,31 @@
 // Command neopush starts the NeoPush push notification server in single-binary (--mode=all)
-// or role-split (--mode=gateway|logic|dispatcher|scheduler) mode.
+// or distributed role-split (--mode=gateway|logic|dispatcher|scheduler|admin|portal) mode,
+// and provides operational subcommands ("migrate", "admin create-user").
 package main
 
 import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/oatapp/neopush/internal/admin"
 	"github.com/oatapp/neopush/internal/analytics"
+	"github.com/oatapp/neopush/internal/authn"
 	"github.com/oatapp/neopush/internal/bus"
 	"github.com/oatapp/neopush/internal/config"
 	"github.com/oatapp/neopush/internal/dispatcher"
 	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/portal"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/internal/scheduler"
 	"github.com/oatapp/neopush/internal/server"
@@ -29,28 +35,47 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const secretInvalidateChannel = "np:secret:invalidate"
+
 func main() {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate":
+			runMigrateCmd(os.Args[2:])
+			return
+		case "admin":
+			runAdminCmd(os.Args[2:])
+			return
+		}
+	}
 
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		slog.Error("load config failed", "error", err)
 		os.Exit(1)
 	}
+	configureLogger(cfg.LogFormat)
 
-	modeFlag := flag.String("mode", string(cfg.Mode), "service role: all|gateway|logic|dispatcher|scheduler")
-	addrFlag := flag.String("http-addr", cfg.HTTPAddr, "HTTP/WS listen address")
+	modeFlag := flag.String("mode", string(cfg.Mode), "service role: all|gateway|logic|dispatcher|scheduler|admin|portal")
+	addrFlag := flag.String("http-addr", cfg.HTTPAddr, "public HTTP/WS listen address")
+	adminAddrFlag := flag.String("admin-addr", cfg.AdminAddr, "internal admin and /metrics listen address")
 	flag.Parse()
 
 	cfg.Mode = config.Mode(*modeFlag)
 	cfg.HTTPAddr = *addrFlag
+	cfg.AdminAddr = *adminAddrFlag
 	if err := cfg.Validate(); err != nil {
 		slog.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Decouple background component lifecycles from OS signal context so shutdown
+	// drains HTTP -> scheduler -> gateway -> dispatcher -> analytics in strict order.
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
 
 	keyring, err := config.NewKeyRing(cfg.MasterKeyVersion, cfg.MasterKeys)
 	if err != nil {
@@ -67,12 +92,25 @@ func main() {
 	var store storage.Store
 	var pgStore *storage.PostgresStore
 	if cfg.PostgresDSN != "" {
-		pgStore, err = storage.NewPostgresStore(ctx, cfg.PostgresDSN)
+		pgStore, err = storage.NewPostgresStore(bgCtx, cfg.PostgresDSN)
 		if err != nil {
 			slog.Error("connect postgres failed", "error", err)
 			os.Exit(1)
 		}
 		defer pgStore.Close()
+		if cfg.IsProduction() {
+			if err := storage.VerifySchemaVersion(bgCtx, pgStore.Pool()); err != nil {
+				slog.Error("schema version check failed", "error", err)
+				os.Exit(1)
+			}
+		} else {
+			if n, err := storage.MigrateUp(bgCtx, pgStore.Pool()); err != nil {
+				slog.Error("auto-migrate failed", "error", err)
+				os.Exit(1)
+			} else if n > 0 {
+				slog.Info("auto-applied database migrations", "count", n)
+			}
+		}
 		store = pgStore
 		slog.Info("connected to PostgreSQL storage")
 	} else {
@@ -80,41 +118,69 @@ func main() {
 		slog.Info("running with in-memory storage (set NEOPUSH_POSTGRES_DSN for PostgreSQL)")
 	}
 
-	// Redis: optional for routing, bus, and frequency limiting.
+	// Redis: required in production for distributed routing, bus, nonces, QPS rate limiting, and sessions.
+	var rdb *redis.Client
 	var rt router.Router
 	var q bus.Queue
 	var freq logic.FrequencyLimiter
+	var nonceStore server.NonceStore
+	var qpsLimiter server.QPSLimiter
+	var sessStore authn.SessionStore
+	var readyChecks []server.ReadinessCheck
+
 	if cfg.RedisAddr != "" {
-		rdb := redis.NewClient(&redis.Options{
-			Addr:     cfg.RedisAddr,
-			Password: cfg.RedisPassword,
-			DB:       cfg.RedisDB,
+		rdb = redis.NewClient(&redis.Options{
+			Addr:         cfg.RedisAddr,
+			Password:     cfg.RedisPassword,
+			DB:           cfg.RedisDB,
+			PoolSize:     64,
+			MinIdleConns: 8,
+			DialTimeout:  5 * time.Second,
+			ReadTimeout:  3 * time.Second,
+			WriteTimeout: 3 * time.Second,
 		})
 		defer rdb.Close()
-		if err := rdb.Ping(ctx).Err(); err != nil {
+		if err := rdb.Ping(bgCtx).Err(); err != nil {
 			slog.Error("connect redis failed", "error", err)
 			os.Exit(1)
 		}
 		rt = router.NewRedisRouter(rdb)
 		q = bus.NewRedisStreamBus(rdb, cfg.GatewayID)
 		freq = logic.NewRedisFrequencyLimiter(rdb)
-		slog.Info("connected to Redis router/bus", "addr", cfg.RedisAddr)
+		nonceStore = server.NewRedisNonceStore(rdb, 10*time.Minute)
+		qpsLimiter = server.NewRedisQPSLimiter(rdb)
+		sessStore = authn.NewRedisSessionStore(rdb)
+		readyChecks = append(readyChecks, server.ReadinessCheck{
+			Name:  "redis",
+			Check: func(c context.Context) error { return rdb.Ping(c).Err() },
+		})
+		slog.Info("connected to Redis router/bus/nonces/sessions", "addr", cfg.RedisAddr)
 	} else {
 		rt = router.NewMemoryRouter()
 		q = bus.NewMemoryBus(4096)
 		freq = logic.NewMemoryFrequencyLimiter()
+		nonceStore = server.NewNonceCache(5 * time.Minute)
+		qpsLimiter = server.NewMemoryQPSLimiter()
+		sessStore = authn.NewMemorySessionStore()
 		slog.Info("running with in-memory router/bus (set NEOPUSH_REDIS_ADDR for Redis)")
 	}
 	defer q.Close()
 
-	// Bootstrap default demo app when store has no apps (enables immediate out-of-the-box Web Console testing).
-	bootstrapDemoApp(ctx, store, keyring, idGen, cfg)
+	// Bootstrap default demo app only in non-production environments.
+	if !cfg.IsProduction() {
+		bootstrapDemoApp(bgCtx, store, keyring, idGen, cfg)
+	}
 
-	disp := dispatcher.NewDispatcher(cfg.DryRunVendors, dispatcher.Hooks{
-		OnInvalidToken: func(c context.Context, appID int64, vendor, token string) {
-			if err := store.MarkDeviceTokenInvalid(c, appID, vendor, token); err != nil {
-				slog.WarnContext(c, "mark invalid token failed", "app_id", appID, "vendor", vendor, "error", err)
-			}
+	disp := dispatcher.NewDispatcherWithOptions(dispatcher.Options{
+		DryRun:               cfg.DryRunVendors,
+		AllowCustomEndpoints: cfg.AllowCustomVendorEndpoints,
+		Hooks: dispatcher.Hooks{
+			OnInvalidDevice: func(c context.Context, appID int64, deviceID, vendor string) {
+				// Clear only vendor push token/subscription so the device retains WS QoS 1 capability.
+				if err := store.ClearDevicePushToken(c, appID, deviceID); err != nil {
+					slog.WarnContext(c, "clear invalid device push token failed", "app_id", appID, "device_id", deviceID, "vendor", vendor, "error", err)
+				}
+			},
 		},
 	})
 
@@ -125,12 +191,29 @@ func main() {
 		}
 		return eng.ResolveWebhookTarget(c, appID)
 	})
-	sink.Start(ctx)
-	defer sink.Shutdown()
+	if pgStore != nil {
+		sink.Metrics().SetPoolStatsFunc(func() analytics.PoolStats {
+			st := pgStore.Pool().Stat()
+			return analytics.PoolStats{
+				Acquired: st.AcquiredConns(),
+				Idle:     st.IdleConns(),
+				Total:    st.TotalConns(),
+			}
+		})
+	}
+	sink.Start(bgCtx)
 
 	eng = logic.NewEngine(store, rt, q, disp, sink, keyring, idGen, freq)
 
+	// Enable asynchronous bulk tasks and distributed vendor bus dispatch in split or all modes.
+	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeLogic {
+		eng.SetAsyncBulk(true)
+		eng.SetAsyncVendorDispatch(true)
+	}
+
 	var gw *gateway.Gateway
+	var wg sync.WaitGroup
+
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeGateway {
 		gw = gateway.New(gateway.Options{
 			GatewayID:         cfg.GatewayID,
@@ -140,64 +223,297 @@ func main() {
 			DrainTimeout:      cfg.DrainTimeout,
 		}, rt, eng)
 		eng.SetOnlinePusher(gw)
-		gw.Start(ctx)
+		eng.SetLocalGatewayID(cfg.GatewayID)
+		gw.Start(bgCtx)
+		gw.StartBusConsumer(bgCtx, q)
+		if rdb != nil {
+			wg.Go(func() {
+				subscribeSecretInvalidations(bgCtx, rdb, gw)
+			})
+		}
+	}
+
+	broadcastSecretInvalidation := func(appID int64) {
+		if gw != nil {
+			gw.InvalidateAppSecret(appID)
+		}
+		if rdb != nil {
+			_ = rdb.Publish(context.Background(), secretInvalidateChannel, strconv.FormatInt(appID, 10)).Err()
+		}
 	}
 
 	var sched *scheduler.Scheduler
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeScheduler {
 		sched = scheduler.New(scheduler.Options{
+			OwnerID:        cfg.GatewayID,
 			PollInterval:   time.Second,
 			PartitionAhead: cfg.PartitionAhead,
 			RetentionDays:  cfg.RetentionDays,
+			Workers:        cfg.SchedulerWorkers,
 		}, store, eng)
-		sched.Start(ctx)
+		sched.Start(bgCtx)
+	}
+
+	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeDispatcher {
+		wg.Go(func() {
+			slog.Info("starting dispatcher bus workers", "concurrency", cfg.DispatcherConcurrency)
+			eng.RunDispatcherWorkers(bgCtx, cfg.DispatcherConcurrency)
+		})
 	}
 
 	var uiHandler http.Handler
-	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeLogic {
+	if !cfg.IsProduction() && cfg.Mode == config.ModeAll {
 		uiHandler = web.Handler()
 	}
-	apiSrv := server.New(store, eng, gw, sink, keyring, idGen, uiHandler)
-	httpServer := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           apiSrv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		slog.Info("neopush server listening", "mode", cfg.Mode, "addr", cfg.HTTPAddr)
-		var serveErr error
-		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
-			serveErr = httpServer.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
-		} else {
-			serveErr = httpServer.ListenAndServe()
-		}
-		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			slog.Error("http server error", "error", serveErr)
-			stop()
-		}
+	enablePublicAPI := cfg.Mode == config.ModeAll || cfg.Mode == config.ModeLogic
+	enableWS := cfg.Mode == config.ModeAll || cfg.Mode == config.ModeGateway
+	enablePortal := cfg.Mode == config.ModeAll || cfg.Mode == config.ModePortal
+	enableAdmin := cfg.Mode == config.ModeAll || cfg.Mode == config.ModeAdmin
+	servePublicHTTP := enablePublicAPI || enableWS || enablePortal
+
+	apiSrv := server.NewWithOptions(store, eng, gw, sink, keyring, idGen, uiHandler, server.Options{
+		AdminToken:            cfg.AdminToken,
+		NonceStore:            nonceStore,
+		QPSLimiter:            qpsLimiter,
+		AllowUnsafeWebhookURL: !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
+		DisablePublicAPI:      !enablePublicAPI,
+		DisableWS:             !enableWS,
+		ReadinessChecks:       readyChecks,
 	})
 
-	<-ctx.Done()
+	secureCookies := cfg.IsProduction() || (cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
+
+	if enablePortal {
+		var defaultOIDC *authn.OIDCConfig
+		if cfg.PortalOIDCIssuer != "" && cfg.PortalOIDCClientID != "" {
+			defaultOIDC = &authn.OIDCConfig{
+				IssuerURL:    cfg.PortalOIDCIssuer,
+				ClientID:     cfg.PortalOIDCClientID,
+				ClientSecret: cfg.PortalOIDCClientSecret,
+				RedirectURL:  cfg.PortalOIDCRedirectURL,
+			}
+		}
+		portalSvc := portal.New(store, eng, sink, sessStore, keyring, idGen, web.PortalHandler(), portal.Options{
+			DefaultOIDC:        defaultOIDC,
+			SecureCookies:      secureCookies,
+			OnInvalidateSecret: broadcastSecretInvalidation,
+		})
+		apiSrv.MountPublicHandler("/portal/", portalSvc.Handler())
+		apiSrv.MountPublicHandler("/portal", portalSvc.Handler())
+	}
+
+	if enableAdmin {
+		adminSvc := admin.New(store, sessStore, keyring, idGen, sink, gw, web.AdminHandler(), admin.Options{
+			SecureCookies:      secureCookies,
+			OnInvalidateSecret: broadcastSecretInvalidation,
+		})
+		apiSrv.MountAdminHandler("/admin/", adminSvc.Handler())
+		apiSrv.MountAdminHandler("/admin", adminSvc.Handler())
+	}
+
+	var httpServer *http.Server
+	if servePublicHTTP {
+		httpServer = &http.Server{
+			Addr:              cfg.HTTPAddr,
+			Handler:           apiSrv.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
+		wg.Go(func() {
+			slog.Info("neopush public server listening", "env", cfg.Env, "mode", cfg.Mode, "addr", cfg.HTTPAddr)
+			var serveErr error
+			if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+				serveErr = httpServer.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+			} else {
+				serveErr = httpServer.ListenAndServe()
+			}
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				slog.Error("public http server error", "error", serveErr)
+				stop()
+			}
+		})
+	}
+
+	var adminServer *http.Server
+	if cfg.AdminAddr != "" {
+		adminServer = &http.Server{
+			Addr:              cfg.AdminAddr,
+			Handler:           apiSrv.AdminHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
+		wg.Go(func() {
+			slog.Info("neopush internal admin/metrics server listening", "mode", cfg.Mode, "addr", cfg.AdminAddr, "admin_dashboard", enableAdmin)
+			if serveErr := adminServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				slog.Error("admin http server error", "error", serveErr)
+				stop()
+			}
+		})
+	}
+
+	<-sigCtx.Done()
 	slog.Info("shutting down neopush gracefully")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancel()
 
+	// 1. Stop accepting new public API, portal, and admin HTTP requests first.
+	if httpServer != nil {
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("public http server shutdown warning", "error", err)
+		}
+	}
+	if adminServer != nil {
+		if err := adminServer.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("admin http server shutdown warning", "error", err)
+		}
+	}
+	// 2. Stop scheduler polling and wait for active leased tasks to finish.
 	if sched != nil {
 		sched.Shutdown()
 	}
+	// 3. Drain active WebSocket connections and flush unacked QoS 1 fallbacks.
 	if gw != nil {
 		if err := gw.Shutdown(shutdownCtx); err != nil {
 			slog.Warn("gateway shutdown warning", "error", err)
 		}
 	}
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("http server shutdown warning", "error", err)
-	}
+	// 4. Stop background contexts (dispatcher workers, pubsub) and flush analytics batches/webhooks.
+	bgCancel()
+	sink.Shutdown()
+
 	wg.Wait()
 	slog.Info("neopush stopped cleanly")
+}
+
+func configureLogger(format string) {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	if format == "json" {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, opts)))
+		return
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, opts)))
+}
+
+func subscribeSecretInvalidations(ctx context.Context, rdb *redis.Client, gw *gateway.Gateway) {
+	pubsub := rdb.Subscribe(ctx, secretInvalidateChannel)
+	defer pubsub.Close()
+	ch := pubsub.Channel()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-ch:
+			if !ok {
+				return
+			}
+			if appID, err := strconv.ParseInt(msg.Payload, 10, 64); err == nil && appID > 0 {
+				gw.InvalidateAppSecret(appID)
+				slog.InfoContext(ctx, "invalidated cached app secret", "app_id", appID)
+			}
+		}
+	}
+}
+
+func runMigrateCmd(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: neopush migrate <up|status>")
+		os.Exit(2)
+	}
+	dsn := os.Getenv("NEOPUSH_POSTGRES_DSN")
+	if dsn == "" {
+		fmt.Fprintln(os.Stderr, "error: NEOPUSH_POSTGRES_DSN is required for migrate")
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pgStore, err := storage.NewPostgresStore(ctx, dsn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect postgres failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer pgStore.Close()
+
+	switch args[0] {
+	case "up":
+		n, err := storage.MigrateUp(ctx, pgStore.Pool())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "migrate up failed: %v\n", err)
+			os.Exit(1)
+		}
+		ver, _ := storage.SchemaVersion(ctx, pgStore.Pool())
+		fmt.Printf("migrations applied=%d current_version=%d\n", n, ver)
+	case "status":
+		got, err := storage.SchemaVersion(ctx, pgStore.Pool())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "migrate status failed: %v\n", err)
+			os.Exit(1)
+		}
+		want, _ := storage.ExpectedSchemaVersion()
+		fmt.Printf("current_version=%d expected_version=%d\n", got, want)
+		if got < want {
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown migrate action %q (want up|status)\n", args[0])
+		os.Exit(2)
+	}
+}
+
+func runAdminCmd(args []string) {
+	if len(args) == 0 || args[0] != "create-user" {
+		fmt.Fprintln(os.Stderr, "usage: neopush admin create-user --username=<name> --password=<pass> [--email=<email>]")
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("create-user", flag.ExitOnError)
+	username := fs.String("username", "", "admin username")
+	password := fs.String("password", "", "admin password (min 10 chars)")
+	email := fs.String("email", "", "optional admin email")
+	_ = fs.Parse(args[1:])
+
+	if *username == "" || *password == "" {
+		fmt.Fprintln(os.Stderr, "error: --username and --password are required")
+		os.Exit(2)
+	}
+	dsn := os.Getenv("NEOPUSH_POSTGRES_DSN")
+	if dsn == "" {
+		fmt.Fprintln(os.Stderr, "error: NEOPUSH_POSTGRES_DSN is required")
+		os.Exit(1)
+	}
+	hash, err := authn.HashPassword(*password)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hash password failed: %v\n", err)
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pgStore, err := storage.NewPostgresStore(ctx, dsn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect postgres failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer pgStore.Close()
+
+	idGen, _ := snowflake.New(1)
+	u, err := pgStore.CreateAdminUser(ctx, storage.AdminUser{
+		AdminID:      idGen.NextID(),
+		Username:     *username,
+		Email:        *email,
+		PasswordHash: hash,
+		Status:       1,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create admin user failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("created admin user id=%d username=%s\n", u.AdminID, u.Username)
 }
 
 func bootstrapDemoApp(ctx context.Context, st storage.Store, kr *config.KeyRing, idGen *snowflake.Generator, cfg config.Config) {
@@ -209,10 +525,12 @@ func bootstrapDemoApp(ctx context.Context, st storage.Store, kr *config.KeyRing,
 	}
 	enc, err := kr.Encrypt([]byte(cfg.BootstrapSecret))
 	if err != nil {
+		slog.WarnContext(ctx, "bootstrap demo app encrypt failed", "error", err)
 		return
 	}
 	app, err := st.CreateApp(ctx, storage.App{
 		AppID:        idGen.NextID(),
+		TenantID:     1,
 		AppKey:       cfg.BootstrapAppKey,
 		AppSecretEnc: enc,
 		Name:         "Default Demo App",
@@ -220,7 +538,9 @@ func bootstrapDemoApp(ctx context.Context, st storage.Store, kr *config.KeyRing,
 		DailyUserCap: 1000,
 		Status:       1,
 	})
-	if err == nil {
-		slog.Info("bootstrapped demo app", "app_id", app.AppID, "app_key", app.AppKey)
+	if err != nil {
+		slog.WarnContext(ctx, "bootstrap demo app create failed", "app_key", cfg.BootstrapAppKey, "error", err)
+		return
 	}
+	slog.Info("bootstrapped demo app", "app_id", app.AppID, "app_key", app.AppKey)
 }

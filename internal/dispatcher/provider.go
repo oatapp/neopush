@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/oatapp/neopush/internal/netguard"
 )
 
 // ErrorKind classifies vendor push failures into retryable, invalid token, or fatal errors.
@@ -87,17 +89,27 @@ type APNsConfig struct {
 }
 
 // FCMConfig holds Firebase Cloud Messaging HTTP v1 configuration.
+// Production deployments should supply ServiceAccountJSON (or ClientEmail + PrivateKeyPEM)
+// so OAuth2 access tokens are minted and refreshed automatically.
 type FCMConfig struct {
-	ProjectID   string `json:"project_id"`
-	AccessToken string `json:"access_token"`
-	Endpoint    string `json:"endpoint,omitempty"`
+	ProjectID          string `json:"project_id"`
+	AccessToken        string `json:"access_token,omitempty"`
+	ServiceAccountJSON string `json:"service_account_json,omitempty"`
+	ClientEmail        string `json:"client_email,omitempty"`
+	PrivateKeyPEM      string `json:"private_key_pem,omitempty"`
+	TokenURL           string `json:"token_url,omitempty"`
+	Endpoint           string `json:"endpoint,omitempty"`
 }
 
 // HMSConfig holds Huawei Mobile Services Push Kit configuration.
+// Production deployments should supply ClientID and ClientSecret for automatic OAuth2 token refresh.
 type HMSConfig struct {
-	AppID       string `json:"app_id"`
-	AccessToken string `json:"access_token"`
-	Endpoint    string `json:"endpoint,omitempty"`
+	AppID        string `json:"app_id"`
+	AccessToken  string `json:"access_token,omitempty"`
+	ClientID     string `json:"client_id,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	TokenURL     string `json:"token_url,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
 }
 
 // XiaomiConfig holds Xiaomi MiPush configuration.
@@ -140,10 +152,11 @@ type Provider interface {
 	Send(ctx context.Context, req Request) (Result, error)
 }
 
-// Hooks defines optional callbacks invoked on invalid token or retryable failures.
+// Hooks defines optional callbacks invoked on invalid token/device or retryable failures.
 type Hooks struct {
-	OnInvalidToken func(ctx context.Context, appID int64, vendor, token string)
-	OnRetryable    func(ctx context.Context, req Request, attempt int, delay time.Duration)
+	OnInvalidToken  func(ctx context.Context, appID int64, vendor, token string)
+	OnInvalidDevice func(ctx context.Context, appID int64, deviceID, vendor string)
+	OnRetryable     func(ctx context.Context, req Request, attempt int, delay time.Duration)
 }
 
 // Dispatcher routes offline push requests to registered vendor Providers with DryRun and retry support.
@@ -156,21 +169,52 @@ type Dispatcher struct {
 	hooks       Hooks
 }
 
-// NewDispatcher creates a Dispatcher pre-populated with Web Push, APNs, FCM, HMS, and Xiaomi providers.
+// Options configures Dispatcher behavior, custom HTTP transport, and endpoint guardrails.
+type Options struct {
+	DryRun               bool
+	AllowCustomEndpoints bool
+	HTTPClient           *http.Client
+	Hooks                Hooks
+}
+
+// NewDispatcher creates a Dispatcher pre-populated with Web Push, APNs, FCM, HMS, and Xiaomi providers
+// using an SSRF-hardened HTTP client with custom vendor endpoint overrides disabled by default.
 func NewDispatcher(dryRun bool, hooks Hooks) *Dispatcher {
-	client := &http.Client{Timeout: 10 * time.Second}
+	return NewDispatcherWithOptions(Options{
+		DryRun: dryRun,
+		Hooks:  hooks,
+	})
+}
+
+// NewDispatcherWithOptions creates a Dispatcher using explicit Options.
+func NewDispatcherWithOptions(opts Options) *Dispatcher {
+	client := opts.HTTPClient
+	if client == nil {
+		client = netguard.NewSafeHTTPClient(10 * time.Second)
+	}
 	d := &Dispatcher{
 		providers:   make(map[string]Provider),
-		dryRun:      dryRun,
+		dryRun:      opts.DryRun,
 		maxRetries:  3,
 		baseBackoff: 100 * time.Millisecond,
-		hooks:       hooks,
+		hooks:       opts.Hooks,
 	}
-	d.Register(NewWebPushProvider(client))
-	d.Register(NewAPNsProvider(client))
-	d.Register(NewFCMProvider(client))
-	d.Register(NewHMSProvider(client))
-	d.Register(NewXiaomiProvider(client))
+	wp := NewWebPushProvider(client)
+	wp.allowUnsafeEndpoints = opts.AllowCustomEndpoints
+	apns := NewAPNsProvider(client)
+	apns.allowCustomEndpoint = opts.AllowCustomEndpoints
+	fcm := NewFCMProvider(client)
+	fcm.allowCustomEndpoint = opts.AllowCustomEndpoints
+	hms := NewHMSProvider(client)
+	hms.allowCustomEndpoint = opts.AllowCustomEndpoints
+	mi := NewXiaomiProvider(client)
+	mi.allowCustomEndpoint = opts.AllowCustomEndpoints
+
+	d.Register(wp)
+	d.Register(apns)
+	d.Register(fcm)
+	d.Register(hms)
+	d.Register(mi)
 	return d
 }
 
@@ -216,6 +260,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req Request) (Result, error) 
 		}
 		lastErr = err
 		if IsInvalidToken(err) {
+			if d.hooks.OnInvalidDevice != nil && req.DeviceID != "" {
+				d.hooks.OnInvalidDevice(ctx, req.AppID, req.DeviceID, req.Vendor)
+			}
 			if d.hooks.OnInvalidToken != nil && req.PushToken != "" {
 				d.hooks.OnInvalidToken(ctx, req.AppID, req.Vendor, req.PushToken)
 			}
@@ -248,9 +295,9 @@ func hasVendorCreds(vendor string, c VendorCredentials) bool {
 	case "apns":
 		return c.APNs != nil && c.APNs.PrivateKey != ""
 	case "fcm":
-		return c.FCM != nil && c.FCM.ProjectID != ""
+		return c.FCM != nil && (c.FCM.ProjectID != "" || c.FCM.ServiceAccountJSON != "")
 	case "hms":
-		return c.HMS != nil && c.HMS.AppID != ""
+		return c.HMS != nil && c.HMS.AppID != "" && (c.HMS.AccessToken != "" || (c.HMS.ClientID != "" && c.HMS.ClientSecret != ""))
 	case "xiaomi":
 		return c.Xiaomi != nil && c.Xiaomi.AppSecret != ""
 	default:

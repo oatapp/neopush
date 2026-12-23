@@ -23,18 +23,42 @@ make build
 
 Open **http://localhost:8080** to use the embedded Web Console (connect a live 16B binary WebSocket client, send test pushes, and watch the live funnel).
 
-## Production Mode (PostgreSQL 16 + Redis 7)
+## Production & Distributed Mode (PostgreSQL 16 + Redis 7)
 
 ```bash
+# 1. Start PostgreSQL + Redis (or run the full distributed stack via --profile distributed)
 make docker-up
 
+# 2. Apply embedded SQL migrations (required in production)
+NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable" \
+./bin/neopush migrate up
+
+# 3. Bootstrap an initial platform administrator for Admin Dashboard (http://127.0.0.1:9090/admin)
+NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable" \
+./bin/neopush admin create-user --username=admin --password="change-this-strong-password"
+
+# 4. Run in production mode (strict startup checks; admin & /metrics isolated on NEOPUSH_ADMIN_ADDR)
+NEOPUSH_ENV=production \
+NEOPUSH_NODE_ID=1 \
+NEOPUSH_GATEWAY_ID=gw-prod-1 \
+NEOPUSH_DRY_RUN_VENDORS=false \
 NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable" \
 NEOPUSH_REDIS_ADDR="127.0.0.1:6379" \
-NEOPUSH_MASTER_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
-./bin/neopush --mode=all
+NEOPUSH_MASTER_KEY="<64-hex-char-32-byte-aes-256-key>" \
+./bin/neopush --mode=all --http-addr=:8080 --admin-addr=127.0.0.1:9090
 ```
 
-Split roles via `--mode=gateway|logic|dispatcher|scheduler`.
+Split services horizontally via `--mode=logic|gateway|dispatcher|scheduler|admin|portal`, or launch the full multi-container topology with:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile distributed up --build
+```
+
+Kubernetes base manifests are provided in [deploy/k8s/neopush.yaml](deploy/k8s/neopush.yaml), and a multi-stage `Dockerfile` is included at the repository root.
+
+- **Admin Dashboard** (internal listener `NEOPUSH_ADMIN_ADDR`, `/admin` & `/admin/v1/*`): local username/password login (PBKDF2-SHA256 + login throttling), tenant/app/quota management, master-key rotation, audit logs, and Prometheus `/metrics`.
+- **Tenant Portal** (public listener, `/portal` & `/portal/v1/*`): OIDC PKCE SSO (platform default or per-tenant IdP), 1:N tenant-to-apps RBAC (`owner`/`operator`/`viewer`), write-only vendor credentials, dual-secret rotation with grace period, push composer/cancel, and task funnel analytics.
+- **Health Probes**: `/livez` (process liveness) and `/readyz` (storage/Redis connectivity + gateway draining state).
 
 ## Testing & Benchmarking
 

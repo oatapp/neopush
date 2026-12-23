@@ -57,3 +57,25 @@ func TestMemoryBusLaneIsolation(t *testing.T) {
 	cancel()
 	wg.Wait()
 }
+
+func TestMemoryBusConcurrentCloseNoPanicAndGatewayLane(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	if got := GatewayLane("gw-2"); got != Lane("gw:gw-2") {
+		t.Fatalf("GatewayLane = %q, want gw:gw-2", got)
+	}
+
+	b := NewMemoryBus(8)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := range 200 {
+				_ = b.Publish(ctx, GatewayLane("gw-2"), Envelope{Kind: "online_push", MsgID: int64(i)})
+			}
+		})
+	}
+	time.Sleep(time.Millisecond)
+	_ = b.Close()
+	wg.Wait()
+}

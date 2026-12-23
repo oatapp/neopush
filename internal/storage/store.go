@@ -15,20 +15,34 @@ var (
 	ErrConflict = errors.New("storage: conflict")
 )
 
+// Tenant represents an organization that owns one or more push Applications (1:N).
+type Tenant struct {
+	TenantID     int64
+	Slug         string
+	Name         string
+	SSOConfigEnc []byte
+	Status       int16 // 1: active, 0: suspended
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
 // App represents a multi-tenant push application and its encrypted credentials.
 type App struct {
-	AppID            int64
-	AppKey           string
-	AppSecretEnc     []byte
-	Name             string
-	VendorConfigsEnc []byte
-	WebhookURL       string
-	WebhookSecretEnc []byte
-	QPSLimit         int
-	DailyUserCap     int
-	Status           int16
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	AppID                  int64
+	TenantID               int64
+	AppKey                 string
+	AppSecretEnc           []byte
+	AppSecretPrevEnc       []byte
+	AppSecretPrevExpiresAt *time.Time
+	Name                   string
+	VendorConfigsEnc       []byte
+	WebhookURL             string
+	WebhookSecretEnc       []byte
+	QPSLimit               int
+	DailyUserCap           int
+	Status                 int16
+	CreatedAt              time.Time
+	UpdatedAt              time.Time
 }
 
 // Device represents a registered client endpoint on Web, iOS, or Android.
@@ -99,6 +113,10 @@ type PushTask struct {
 	RespectTimezone bool
 	RateLimitQPS    int
 	Status          TaskStatus
+	ClaimedBy       string
+	LeaseUntil      *time.Time
+	CursorLastID    string
+	ActorID         int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -115,13 +133,16 @@ const (
 
 // TaskTimezoneRun tracks a single timezone slice for a respect_timezone scheduled task.
 type TaskTimezoneRun struct {
-	TaskID    int64
-	AppID     int64
-	Timezone  string
-	FireAt    time.Time
-	Status    TimezoneRunStatus
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	TaskID       int64
+	AppID        int64
+	Timezone     string
+	FireAt       time.Time
+	Status       TimezoneRunStatus
+	ClaimedBy    string
+	LeaseUntil   *time.Time
+	CursorLastID string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // InboxMessage represents a persisted QoS 1 message in user_inbox.
@@ -156,6 +177,65 @@ type DeliveryLog struct {
 	CreatedAt time.Time
 }
 
+// WebhookDeadLetter represents a persisted failed webhook delivery after retries are exhausted.
+type WebhookDeadLetter struct {
+	ID        int64
+	AppID     int64
+	TaskID    int64
+	MsgID     int64
+	URL       string
+	Payload   json.RawMessage
+	LastError string
+	FailedAt  time.Time
+}
+
+// AdminUser represents an isolated platform administrator identity for Admin Dashboard login.
+type AdminUser struct {
+	AdminID       int64
+	Username      string
+	Email         string
+	PasswordHash  string
+	TOTPSecretEnc []byte
+	Status        int16
+	LastLoginAt   *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// TenantUser represents a human user signing into the Tenant Portal via OIDC SSO.
+type TenantUser struct {
+	UserID     int64
+	IdPIssuer  string
+	IdPSubject string
+	Email      string
+	Name       string
+	Status     int16
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// TenantMembership binds a TenantUser to a Tenant with a role (owner | operator | viewer).
+type TenantMembership struct {
+	TenantID  int64
+	UserID    int64
+	Role      string
+	CreatedAt time.Time
+}
+
+// AuditLog records control-plane administrative and tenant-portal mutations.
+type AuditLog struct {
+	ID        int64
+	ActorType string // admin | tenant_user
+	ActorID   int64
+	ActorIP   string
+	Action    string
+	TenantID  int64
+	AppID     int64
+	Target    string
+	Diff      json.RawMessage
+	CreatedAt time.Time
+}
+
 // PartitionHealth reports whether either partitioned table has rows in its DEFAULT partition.
 type PartitionHealth struct {
 	InboxDefaultNonEmpty bool
@@ -164,13 +244,28 @@ type PartitionHealth struct {
 
 // Store defines the persistence contract shared by MemoryStore and PostgresStore.
 type Store interface {
+	// Health
+	Ping(ctx context.Context) error
+
+	// Tenants
+	CreateTenant(ctx context.Context, tenant Tenant) (Tenant, error)
+	GetTenant(ctx context.Context, tenantID int64) (Tenant, error)
+	GetTenantBySlug(ctx context.Context, slug string) (Tenant, error)
+	ListTenants(ctx context.Context) ([]Tenant, error)
+	UpdateTenant(ctx context.Context, tenant Tenant) error
+
 	// Apps
 	CreateApp(ctx context.Context, app App) (App, error)
 	GetAppByKey(ctx context.Context, appKey string) (App, error)
 	GetAppByID(ctx context.Context, appID int64) (App, error)
 	ListApps(ctx context.Context) ([]App, error)
+	ListAppsByTenant(ctx context.Context, tenantID int64) ([]App, error)
 	UpdateAppVendorConfigs(ctx context.Context, appID int64, enc []byte) error
 	UpdateAppSecret(ctx context.Context, appID int64, enc []byte) error
+	RotateAppSecret(ctx context.Context, appID int64, newEnc, prevEnc []byte, prevExpiresAt time.Time) error
+	UpdateAppStatus(ctx context.Context, appID int64, status int16) error
+	UpdateAppQuotas(ctx context.Context, appID int64, qpsLimit, dailyUserCap int) error
+	UpdateAppWebhook(ctx context.Context, appID int64, webhookURL string, webhookSecretEnc []byte) error
 
 	// Devices
 	RegisterDevice(ctx context.Context, dev Device) (Device, error)
@@ -198,9 +293,15 @@ type Store interface {
 	GetPushTask(ctx context.Context, appID, taskID int64) (PushTask, error)
 	ListPushTasks(ctx context.Context, appID int64, limit int) ([]PushTask, error)
 	ClaimDueScheduledTasks(ctx context.Context, now time.Time, limit int) ([]PushTask, error)
+	ClaimDueScheduledTasksWithLease(ctx context.Context, now time.Time, claimedBy string, lease time.Duration, limit int) ([]PushTask, error)
+	ReapExpiredTaskLeases(ctx context.Context, now time.Time) (int, error)
+	UpdateTaskCursor(ctx context.Context, taskID int64, cursor string, leaseUntil time.Time) error
+	CancelPushTask(ctx context.Context, appID, taskID int64) (bool, error)
 	UpdatePushTaskStatusCAS(ctx context.Context, taskID int64, expected, next TaskStatus) (bool, error)
 	CreateTaskTimezoneRun(ctx context.Context, run TaskTimezoneRun) error
 	ClaimDueTimezoneRuns(ctx context.Context, now time.Time, limit int) ([]TaskTimezoneRun, error)
+	ClaimDueTimezoneRunsWithLease(ctx context.Context, now time.Time, claimedBy string, lease time.Duration, limit int) ([]TaskTimezoneRun, error)
+	UpdateTimezoneRunCursor(ctx context.Context, taskID int64, tz, cursor string, leaseUntil time.Time) error
 	UpdateTaskTimezoneRunStatusCAS(ctx context.Context, taskID int64, tz string, expected, next TimezoneRunStatus) (bool, error)
 	CountRemainingTimezoneRuns(ctx context.Context, taskID int64) (int64, error)
 
@@ -216,12 +317,30 @@ type Store interface {
 	ListUserTopics(ctx context.Context, appID int64, userID string) ([]string, error)
 	ListTopicUsers(ctx context.Context, appID int64, topic, lastUserID string, limit int) ([]string, error)
 
-	// Analytics & partition maintenance
+	// Analytics, DLQ & partition maintenance
 	InsertDeliveryLog(ctx context.Context, log DeliveryLog) error
+	BatchInsertDeliveryLogs(ctx context.Context, logs []DeliveryLog) error
 	ListMessageTrace(ctx context.Context, appID, msgID int64, since time.Time) ([]DeliveryLog, error)
 	AddTaskFunnelCount(ctx context.Context, appID, taskID int64, eventType string, delta int64) error
 	GetTaskFunnelStats(ctx context.Context, appID, taskID int64) (map[string]int64, error)
+	InsertWebhookDeadLetter(ctx context.Context, dl WebhookDeadLetter) error
+	ListWebhookDeadLetters(ctx context.Context, appID int64, limit int) ([]WebhookDeadLetter, error)
 	EnsurePartitionsAhead(ctx context.Context, daysAhead int) error
 	DropExpiredPartitions(ctx context.Context, retainDays int) (int, error)
 	CheckDefaultPartitionsNonEmpty(ctx context.Context) (PartitionHealth, error)
+
+	// Control plane identities, RBAC & audit logs
+	CreateAdminUser(ctx context.Context, u AdminUser) (AdminUser, error)
+	GetAdminUserByUsername(ctx context.Context, username string) (AdminUser, error)
+	GetAdminUserByID(ctx context.Context, adminID int64) (AdminUser, error)
+	ListAdminUsers(ctx context.Context) ([]AdminUser, error)
+	UpdateAdminLastLogin(ctx context.Context, adminID int64, at time.Time) error
+	UpsertTenantUser(ctx context.Context, u TenantUser) (TenantUser, error)
+	GetTenantUserByID(ctx context.Context, userID int64) (TenantUser, error)
+	UpsertTenantMembership(ctx context.Context, m TenantMembership) error
+	ListUserMemberships(ctx context.Context, userID int64) ([]TenantMembership, error)
+	ListTenantMembers(ctx context.Context, tenantID int64) ([]TenantMembership, error)
+	DeleteTenantMembership(ctx context.Context, tenantID, userID int64) error
+	InsertAuditLog(ctx context.Context, log AuditLog) error
+	ListAuditLogs(ctx context.Context, tenantID int64, limit int) ([]AuditLog, error)
 }

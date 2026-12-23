@@ -23,6 +23,8 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	"github.com/oatapp/neopush/internal/netguard"
 )
 
 // WebPushSubscription mirrors the browser PushSubscription JSON object.
@@ -36,7 +38,8 @@ type WebPushSubscription struct {
 
 // WebPushProvider delivers RFC 8291 encrypted Web Push notifications with VAPID ES256 authentication.
 type WebPushProvider struct {
-	client *http.Client
+	client               *http.Client
+	allowUnsafeEndpoints bool
 }
 
 // NewWebPushProvider creates a WebPushProvider using client.
@@ -56,6 +59,11 @@ func (w *WebPushProvider) Send(ctx context.Context, req Request) (Result, error)
 	if err := json.Unmarshal(req.WebPushSub, &sub); err != nil || sub.Endpoint == "" {
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: w.Name(), Code: "invalid_subscription", Message: "invalid web_push_sub json", Err: err}
 	}
+	if !w.allowUnsafeEndpoints {
+		if _, err := netguard.ValidateHTTPSURL(sub.Endpoint); err != nil {
+			return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: w.Name(), Code: "blocked_endpoint", Message: err.Error(), Err: err}
+		}
+	}
 
 	payloadBytes, err := json.Marshal(map[string]any{
 		"msg_id":       req.MsgID,
@@ -69,6 +77,11 @@ func (w *WebPushProvider) Send(ctx context.Context, req Request) (Result, error)
 	})
 	if err != nil {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: w.Name(), Code: "marshal_failed", Message: err.Error(), Err: err}
+	}
+
+	// RFC 8188 single-record aes128gcm with rs=4096 allows at most 4096 - 1 (delimiter) - 16 (GCM tag) = 4079 plaintext bytes.
+	if len(payloadBytes) > maxRFC8291PlaintextLen {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: w.Name(), Code: "payload_too_large", Message: fmt.Sprintf("webpush payload %d exceeds %d bytes", len(payloadBytes), maxRFC8291PlaintextLen)}
 	}
 
 	encrypted, err := EncryptRFC8291(payloadBytes, sub.Keys.P256dh, sub.Keys.Auth)
@@ -125,8 +138,13 @@ func classifyWebPushStatus(status int, body string) error {
 	}
 }
 
+const maxRFC8291PlaintextLen = 4096 - 1 - 16
+
 // EncryptRFC8291 encrypts plaintext into the RFC 8291 / RFC 8188 aes128gcm content coding format.
 func EncryptRFC8291(plaintext []byte, p256dhB64, authB64 string) ([]byte, error) {
+	if len(plaintext) > maxRFC8291PlaintextLen {
+		return nil, fmt.Errorf("webpush plaintext len %d exceeds single-record limit %d", len(plaintext), maxRFC8291PlaintextLen)
+	}
 	uaPubBytes, err := decodeBase64Flexible(p256dhB64)
 	if err != nil {
 		return nil, fmt.Errorf("decode p256dh: %w", err)

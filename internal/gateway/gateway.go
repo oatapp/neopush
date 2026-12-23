@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,9 +13,28 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/oatapp/neopush/internal/bus"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/pkg/protocol"
 )
+
+const (
+	maxTopicsPerConn   = 128
+	maxFramesPerSecond = 60
+	maxFrameBurst      = 120
+	maxSyncedTracked   = 1000
+)
+
+type multiSecretBackend interface {
+	GetAppSecrets(ctx context.Context, appID int64) ([][]byte, error)
+}
+
+type fallbackJob struct {
+	appID    int64
+	userID   string
+	deviceID string
+	msg      protocol.PushMessage
+}
 
 // Backend is the consumer-side interface gateway uses to interact with logic/analytics without touching PostgreSQL.
 type Backend interface {
@@ -68,6 +88,28 @@ type ClientConn struct {
 
 	inflightMu sync.Mutex
 	inflight   map[int64]*inflightEntry
+
+	syncedMu sync.Mutex
+	synced   map[int64]int64 // msgID -> taskID for SYNC_RESP delivery ACK accounting
+
+	rlTokens float64
+	rlLast   time.Time
+}
+
+func (c *ClientConn) allowFrame(now time.Time) bool {
+	if c.rlLast.IsZero() {
+		c.rlLast = now
+		c.rlTokens = maxFrameBurst - 1
+		return true
+	}
+	elapsed := now.Sub(c.rlLast).Seconds()
+	c.rlLast = now
+	c.rlTokens = min(float64(maxFrameBurst), c.rlTokens+elapsed*maxFramesPerSecond)
+	if c.rlTokens < 1 {
+		return false
+	}
+	c.rlTokens--
+	return true
 }
 
 func (c *ClientConn) nextSeq() uint64 {
@@ -157,18 +199,20 @@ func (c *ClientConn) close(code websocket.StatusCode, reason string) {
 
 // Gateway serves WebSocket Binary long connections, manages QoS 1 inflight retries, and coordinates graceful drain.
 type Gateway struct {
-	opts     Options
-	router   router.Router
-	backend  Backend
-	secrets  *SecretCache
-	manager  *ConnManager
-	connSeq  atomic.Uint64
-	draining atomic.Bool
-	bgCancel context.CancelFunc
-	wg       sync.WaitGroup
+	opts       Options
+	router     router.Router
+	backend    Backend
+	secrets    *SecretCache
+	manager    *ConnManager
+	connSeq    atomic.Uint64
+	draining   atomic.Bool
+	fallbackCh chan fallbackJob
+	started    atomic.Bool
+	bgCancel   context.CancelFunc
+	wg         sync.WaitGroup
 }
 
-// New creates a Gateway bound to rt and backend. Call Start(ctx) to run background heartbeat/retry loops.
+// New creates a Gateway bound to rt and backend. Call Start(ctx) to run background heartbeat/retry/fallback loops.
 func New(opts Options, rt router.Router, backend Backend) *Gateway {
 	if opts.GatewayID == "" {
 		opts.GatewayID = "gw-1"
@@ -190,12 +234,17 @@ func New(opts Options, rt router.Router, backend Backend) *Gateway {
 	}
 
 	g := &Gateway{
-		opts:    opts,
-		router:  rt,
-		backend: backend,
-		manager: NewConnManager(),
+		opts:       opts,
+		router:     rt,
+		backend:    backend,
+		manager:    NewConnManager(),
+		fallbackCh: make(chan fallbackJob, 2048),
 	}
-	g.secrets = NewSecretCache(opts.SecretCacheTTL, backend.GetAppSecret)
+	if msb, ok := backend.(multiSecretBackend); ok {
+		g.secrets = NewMultiSecretCache(opts.SecretCacheTTL, msb.GetAppSecrets)
+	} else {
+		g.secrets = NewSecretCache(opts.SecretCacheTTL, backend.GetAppSecret)
+	}
 	return g
 }
 
@@ -209,10 +258,16 @@ func (g *Gateway) InvalidateAppSecret(appID int64) {
 	g.secrets.Invalidate(appID)
 }
 
-// Start launches the gateway heartbeat loop and QoS 1 inflight retry/idle-eviction scanner.
+// IsDraining reports whether the gateway is draining connections for shutdown.
+func (g *Gateway) IsDraining() bool {
+	return g.draining.Load()
+}
+
+// Start launches the gateway heartbeat loop, inflight retry/eviction scanner, and async fallback workers.
 func (g *Gateway) Start(ctx context.Context) {
 	bgCtx, cancel := context.WithCancel(ctx)
 	g.bgCancel = cancel
+	g.started.Store(true)
 
 	// Initial heartbeat so routes registered immediately see this gateway alive.
 	_ = g.router.HeartbeatGateway(bgCtx, g.opts.GatewayID, g.opts.HeartbeatTimeout)
@@ -223,6 +278,71 @@ func (g *Gateway) Start(ctx context.Context) {
 	g.wg.Go(func() {
 		g.scannerLoop(bgCtx)
 	})
+	for range 4 {
+		g.wg.Go(func() {
+			g.fallbackWorker(bgCtx)
+		})
+	}
+}
+
+// StartBusConsumer subscribes this gateway to bus.GatewayLane(GatewayID) for cross-node online pushes and revocations.
+func (g *Gateway) StartBusConsumer(ctx context.Context, q bus.Queue) {
+	if q == nil {
+		return
+	}
+	lane := bus.GatewayLane(g.opts.GatewayID)
+	group := "gw-" + g.opts.GatewayID
+	g.wg.Go(func() {
+		_ = q.Consume(ctx, lane, group, func(_ context.Context, env bus.Envelope) error {
+			switch env.Kind {
+			case "online_push":
+				var payload struct {
+					QoS     protocol.QoS         `json:"qos"`
+					Message protocol.PushMessage `json:"message"`
+				}
+				if err := json.Unmarshal(env.Payload, &payload); err != nil {
+					slog.Warn("gateway invalid online_push bus payload", "id", env.ID, "error", err)
+					return nil
+				}
+				g.PushToUser(env.AppID, env.UserID, env.DeviceID, payload.QoS, payload.Message)
+			case "revoke":
+				var payload struct {
+					Notice protocol.RevokeNotice `json:"notice"`
+				}
+				if err := json.Unmarshal(env.Payload, &payload); err != nil {
+					slog.Warn("gateway invalid revoke bus payload", "id", env.ID, "error", err)
+					return nil
+				}
+				g.PushRevoke(env.AppID, env.UserID, payload.Notice)
+			}
+			return nil
+		})
+	})
+}
+
+func (g *Gateway) fallbackWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-g.fallbackCh:
+			callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			g.backend.OnOfflineFallback(callCtx, job.appID, job.userID, job.deviceID, job.msg)
+			cancel()
+		}
+	}
+}
+
+func (g *Gateway) enqueueFallback(ctx context.Context, appID int64, userID, deviceID string, msg protocol.PushMessage) {
+	if !g.started.Load() {
+		g.backend.OnOfflineFallback(ctx, appID, userID, deviceID, msg)
+		return
+	}
+	select {
+	case g.fallbackCh <- fallbackJob{appID: appID, userID: userID, deviceID: deviceID, msg: msg}:
+	default:
+		slog.WarnContext(ctx, "gateway fallback queue full, dropping fallback", "app_id", appID, "msg_id", msg.MsgID, "device_id", deviceID)
+	}
 }
 
 func (g *Gateway) heartbeatLoop(ctx context.Context) {
@@ -297,7 +417,7 @@ func (g *Gateway) scanConnections(ctx context.Context) {
 			_ = conn.sendFrame(protocol.CmdPush, protocol.QoS1, true, e.seqID, e.msg)
 		}
 		for _, e := range toFallback {
-			g.backend.OnOfflineFallback(ctx, conn.AppID, conn.UserID, conn.DeviceID, e.msg)
+			g.enqueueFallback(ctx, conn.AppID, conn.UserID, conn.DeviceID, e.msg)
 		}
 	}
 }
@@ -347,26 +467,29 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		return
 	}
 
-	secret, err := g.secrets.Get(connCtx, authReq.AppID)
+	secrets, err := g.secrets.GetAll(connCtx, authReq.AppID)
 	if err != nil {
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unknown app"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "unknown app")
 		return
 	}
-	claims, err := VerifyClientToken(authReq.Token, secret, time.Now())
+	claims, err := VerifyClientTokenAny(authReq.Token, secrets, time.Now())
 	if err != nil || claims.AppID != authReq.AppID {
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unauthorized"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "unauthorized")
 		return
 	}
-	if authReq.DeviceID == "" {
-		authReq.DeviceID = claims.DeviceID
-	}
-	if authReq.DeviceID == "" {
-		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id required"})
-		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id required")
+	if claims.DeviceID == "" {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id claim required"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id claim required")
 		return
 	}
+	if authReq.DeviceID != "" && authReq.DeviceID != claims.DeviceID {
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id mismatch"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id mismatch")
+		return
+	}
+	authReq.DeviceID = claims.DeviceID
 
 	connID := fmt.Sprintf("%s-%d", g.opts.GatewayID, g.connSeq.Add(1))
 	cc := &ClientConn{
@@ -380,8 +503,19 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		sendCh:   make(chan []byte, 256),
 		closed:   make(chan struct{}),
 		inflight: make(map[int64]*inflightEntry),
+		synced:   make(map[int64]int64),
 	}
 	cc.touch()
+
+	// Kick any stale local connection belonging to the exact same (appID, userID, deviceID).
+	if cc.UserID != "" {
+		for _, existing := range g.manager.GetByUser(cc.AppID, cc.UserID) {
+			if existing.DeviceID == cc.DeviceID && existing.ConnID != cc.ConnID {
+				_ = existing.sendFrame(protocol.CmdKick, protocol.QoS0, false, existing.nextSeq(), protocol.KickNotice{Reason: "reconnected_elsewhere"})
+				existing.close(websocket.StatusPolicyViolation, "reconnected_elsewhere")
+			}
+		}
+	}
 
 	// Load user's persisted topics into sharded manager and register route.
 	var topics []string
@@ -469,6 +603,10 @@ func (g *Gateway) readLoop(ctx context.Context, cc *ClientConn) {
 			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: err.Error()})
 			continue
 		}
+		if !cc.allowFrame(time.Now()) {
+			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 429, Message: "rate limit exceeded"})
+			continue
+		}
 		cc.touch()
 		g.dispatchFrame(ctx, cc, frame)
 	}
@@ -497,6 +635,20 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		for _, e := range ackedEntries {
 			g.backend.RecordDelivered(ctx, cc.AppID, e.msg.TaskID, e.msg.MsgID, cc.UserID, cc.DeviceID)
 		}
+		// Also account for deliveries of messages caught up via SYNC_RESP.
+		type syncedAck struct{ msgID, taskID int64 }
+		var syncedAcked []syncedAck
+		cc.syncedMu.Lock()
+		for _, id := range ack.MsgIDs {
+			if taskID, ok := cc.synced[id]; ok {
+				syncedAcked = append(syncedAcked, syncedAck{msgID: id, taskID: taskID})
+				delete(cc.synced, id)
+			}
+		}
+		cc.syncedMu.Unlock()
+		for _, sa := range syncedAcked {
+			g.backend.RecordDelivered(ctx, cc.AppID, sa.taskID, sa.msgID, cc.UserID, cc.DeviceID)
+		}
 		if cc.UserID != "" && ack.MaxInboxSeq > 0 {
 			_, _ = g.router.UpdateDeviceAckSeq(ctx, cc.AppID, cc.UserID, cc.DeviceID, ack.MaxInboxSeq)
 		}
@@ -520,6 +672,14 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 500, Message: "sync failed", RefSeqID: frame.Header.SeqID})
 			return
 		}
+		cc.syncedMu.Lock()
+		for _, m := range msgs {
+			if len(cc.synced) >= maxSyncedTracked {
+				break
+			}
+			cc.synced[m.MsgID] = m.TaskID
+		}
+		cc.syncedMu.Unlock()
 		_ = cc.sendFrame(protocol.CmdSyncResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SyncResp{
 			Messages:       msgs,
 			HasMore:        hasMore,
@@ -538,6 +698,10 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		}
 		switch req.Action {
 		case "subscribe":
+			if len(cc.TopicsSnapshot())+len(req.Topics) > maxTopicsPerConn {
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "topic subscription limit exceeded"})
+				return
+			}
 			if err := g.backend.SubscribeTopics(ctx, cc.AppID, cc.UserID, req.Topics); err != nil {
 				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: err.Error()})
 				return
@@ -662,7 +826,7 @@ func (g *Gateway) flushInflightFallback(ctx context.Context, cc *ClientConn) {
 	cc.inflightMu.Unlock()
 
 	for _, e := range remaining {
-		g.backend.OnOfflineFallback(ctx, cc.AppID, cc.UserID, cc.DeviceID, e.msg)
+		g.enqueueFallback(ctx, cc.AppID, cc.UserID, cc.DeviceID, e.msg)
 	}
 }
 

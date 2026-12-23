@@ -228,3 +228,57 @@ func TestGatewayAuthHeartbeatTopicQoS1AndFallback(t *testing.T) {
 		t.Fatalf("Shutdown failed: %v", err)
 	}
 }
+
+func TestGatewayRejectsDeviceImpersonation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	rt := router.NewMemoryRouter()
+	be := newStubBackend()
+	gw := New(Options{
+		GatewayID:         "gw-impersonate",
+		HeartbeatInterval: 2 * time.Second,
+		HeartbeatTimeout:  6 * time.Second,
+		DrainTimeout:      200 * time.Millisecond,
+	}, rt, be)
+	gw.Start(ctx)
+	defer gw.Shutdown(ctx)
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// Mint token strictly for dev-a, then try to claim dev-b in AUTH_REQ.
+	tok, err := SignClientToken(ClientClaims{
+		AppID: 1, UserID: "u1", DeviceID: "dev-a", Exp: time.Now().Add(time.Hour).Unix(),
+	}, be.secret)
+	if err != nil {
+		t.Fatalf("SignClientToken: %v", err)
+	}
+
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	authBody, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{
+		AppID: 1, Token: tok, DeviceID: "dev-b", Platform: "ios",
+	})
+	authRaw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdAuthReq, SeqID: 1},
+		Body:   authBody,
+	})
+	_ = ws.Write(ctx, websocket.MessageBinary, authRaw)
+
+	_, respRaw, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read auth resp: %v", err)
+	}
+	respFrame, _ := protocol.DecodeFrame(respRaw)
+	var authResp protocol.AuthResp
+	_ = protocol.UnmarshalPayload(respFrame.Header.Codec, respFrame.Body, &authResp)
+	if authResp.OK {
+		t.Fatalf("expected device_id mismatch to be rejected, got OK=true")
+	}
+}

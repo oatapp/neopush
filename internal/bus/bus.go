@@ -18,6 +18,11 @@ const (
 	LaneBatch Lane = "batch"
 )
 
+// GatewayLane returns the dedicated bus lane targeted at a specific gateway instance.
+func GatewayLane(gatewayID string) Lane {
+	return Lane("gw:" + gatewayID)
+}
+
 // Envelope is the transport-agnostic message unit routed across NeoPush modules.
 type Envelope struct {
 	ID        string          `json:"id,omitempty"`
@@ -27,8 +32,11 @@ type Envelope struct {
 	MsgID     int64           `json:"msg_id"`
 	UserID    string          `json:"user_id,omitempty"`
 	DeviceID  string          `json:"device_id,omitempty"`
+	GatewayID string          `json:"gateway_id,omitempty"`
 	Topic     string          `json:"topic,omitempty"`
 	Vendor    string          `json:"vendor,omitempty"`
+	QoS       int16           `json:"qos,omitempty"`
+	Attempt   int             `json:"attempt,omitempty"`
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`
 }

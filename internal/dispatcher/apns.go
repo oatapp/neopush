@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,9 +21,10 @@ type cachedAPNsToken struct {
 
 // APNsProvider delivers iOS push notifications over HTTP/2 using Apple .p8 ES256 provider JWTs.
 type APNsProvider struct {
-	client *http.Client
-	mu     sync.Mutex
-	tokens map[string]cachedAPNsToken
+	client              *http.Client
+	allowCustomEndpoint bool
+	mu                  sync.Mutex
+	tokens              map[string]cachedAPNsToken
 }
 
 // NewAPNsProvider creates an APNsProvider backed by client.
@@ -52,6 +54,9 @@ func (a *APNsProvider) Send(ctx context.Context, req Request) (Result, error) {
 	}
 
 	baseURL := cfg.Endpoint
+	if baseURL != "" && !a.allowCustomEndpoint {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: a.Name(), Code: "custom_endpoint_forbidden", Message: "custom vendor endpoint override is disabled"}
+	}
 	if baseURL == "" {
 		if cfg.Sandbox {
 			baseURL = "https://api.sandbox.push.apple.com"
@@ -59,7 +64,7 @@ func (a *APNsProvider) Send(ctx context.Context, req Request) (Result, error) {
 			baseURL = "https://api.push.apple.com"
 		}
 	}
-	endpoint := strings.TrimRight(baseURL, "/") + "/3/device/" + req.PushToken
+	endpoint := strings.TrimRight(baseURL, "/") + "/3/device/" + url.PathEscape(req.PushToken)
 
 	apsBody := map[string]any{
 		"aps": map[string]any{

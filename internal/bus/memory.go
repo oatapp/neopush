@@ -12,11 +12,12 @@ import (
 
 // MemoryBus is a buffered in-process Queue implementation for single-binary mode and unit tests.
 type MemoryBus struct {
-	mu      sync.RWMutex
-	lanes   map[Lane]chan Envelope
-	closed  atomic.Bool
-	seq     atomic.Uint64
-	bufSize int
+	mu        sync.RWMutex
+	lanes     map[Lane]chan Envelope
+	done      chan struct{}
+	closeOnce sync.Once
+	seq       atomic.Uint64
+	bufSize   int
 }
 
 // NewMemoryBus creates a MemoryBus with per-lane channel capacity bufSize.
@@ -29,6 +30,7 @@ func NewMemoryBus(bufSize int) *MemoryBus {
 			LaneRealtime: make(chan Envelope, bufSize),
 			LaneBatch:    make(chan Envelope, bufSize),
 		},
+		done:    make(chan struct{}),
 		bufSize: bufSize,
 	}
 }
@@ -49,10 +51,12 @@ func (m *MemoryBus) laneChan(lane Lane) chan Envelope {
 	return ch
 }
 
-// Publish enqueues env onto lane, respecting ctx cancellation.
+// Publish enqueues env onto lane, respecting ctx cancellation and Close without panicking.
 func (m *MemoryBus) Publish(ctx context.Context, lane Lane, env Envelope) error {
-	if m.closed.Load() {
+	select {
+	case <-m.done:
 		return errors.New("bus: closed")
+	default:
 	}
 	if env.ID == "" {
 		env.ID = fmt.Sprintf("mem-%d", m.seq.Add(1))
@@ -62,6 +66,8 @@ func (m *MemoryBus) Publish(ctx context.Context, lane Lane, env Envelope) error 
 	}
 	ch := m.laneChan(lane)
 	select {
+	case <-m.done:
+		return errors.New("bus: closed")
 	case ch <- env:
 		return nil
 	case <-ctx.Done():
@@ -76,10 +82,9 @@ func (m *MemoryBus) Consume(ctx context.Context, lane Lane, _ string, handler Ha
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case env, ok := <-ch:
-			if !ok {
-				return nil
-			}
+		case <-m.done:
+			return nil
+		case env := <-ch:
 			if err := handler(ctx, env); err != nil {
 				slog.WarnContext(ctx, "bus memory handler failed", "lane", lane, "kind", env.Kind, "error", err)
 			}
@@ -87,15 +92,10 @@ func (m *MemoryBus) Consume(ctx context.Context, lane Lane, _ string, handler Ha
 	}
 }
 
-// Close stops accepting new publishes and closes all lane channels.
+// Close signals all publishers and consumers to stop without closing active channels.
 func (m *MemoryBus) Close() error {
-	if !m.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	m.mu.Lock()
-	for _, ch := range m.lanes {
-		close(ch)
-	}
-	m.mu.Unlock()
+	m.closeOnce.Do(func() {
+		close(m.done)
+	})
 	return nil
 }

@@ -1,13 +1,14 @@
 package logic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/oatapp/neopush/internal/analytics"
@@ -18,6 +19,13 @@ import (
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/protocol"
 	"github.com/oatapp/neopush/pkg/snowflake"
+)
+
+var (
+	// ErrValidation indicates an invalid client push request or parameter.
+	ErrValidation = errors.New("logic: invalid request")
+	// ErrAppDisabled indicates the referenced application is disabled (status != 1).
+	ErrAppDisabled = errors.New("logic: app is disabled")
 )
 
 // OnlinePusher decouples logic from gateway so gateway can run in-process (mode=all) or remotely via bus.
@@ -68,19 +76,95 @@ type PushResult struct {
 	Status       string `json:"status"`
 }
 
+// MarshalJSON encodes TaskID as a JSON string to preserve 64-bit precision in JS clients.
+func (r PushResult) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		TaskID       string `json:"task_id"`
+		Scheduled    bool   `json:"scheduled"`
+		OnlineSent   int    `json:"online_sent"`
+		OfflineSent  int    `json:"offline_sent"`
+		Suppressed   int    `json:"suppressed"`
+		EffectiveQoS int16  `json:"effective_qos"`
+		Status       string `json:"status"`
+	}
+	return json.Marshal(wire{
+		TaskID:       strconv.FormatInt(r.TaskID, 10),
+		Scheduled:    r.Scheduled,
+		OnlineSent:   r.OnlineSent,
+		OfflineSent:  r.OfflineSent,
+		Suppressed:   r.Suppressed,
+		EffectiveQoS: r.EffectiveQoS,
+		Status:       r.Status,
+	})
+}
+
+// UnmarshalJSON decodes TaskID from either a JSON string or integer.
+func (r *PushResult) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		TaskID       json.RawMessage `json:"task_id"`
+		Scheduled    bool            `json:"scheduled"`
+		OnlineSent   int             `json:"online_sent"`
+		OfflineSent  int             `json:"offline_sent"`
+		Suppressed   int             `json:"suppressed"`
+		EffectiveQoS int16           `json:"effective_qos"`
+		Status       string          `json:"status"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	id, err := parseFlexInt64(w.TaskID)
+	if err != nil {
+		return fmt.Errorf("logic: parse task_id: %w", err)
+	}
+	r.TaskID = id
+	r.Scheduled = w.Scheduled
+	r.OnlineSent = w.OnlineSent
+	r.OfflineSent = w.OfflineSent
+	r.Suppressed = w.Suppressed
+	r.EffectiveQoS = w.EffectiveQoS
+	r.Status = w.Status
+	return nil
+}
+
+func parseFlexInt64(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, err
+		}
+		if s == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(s, 10, 64)
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
 // Engine orchestrates push routing, QoS 1 inbox persistence, offline vendor fallback, and governance rules.
 type Engine struct {
-	store      storage.Store
-	router     router.Router
-	bus        bus.Queue
-	dispatcher *dispatcher.Dispatcher
-	analytics  analytics.Sink
-	keyring    *config.KeyRing
-	idGen      *snowflake.Generator
-	freq       FrequencyLimiter
-	pusher     OnlinePusher
-	maxTTL     time.Duration
-	nowFunc    func() time.Time
+	store               storage.Store
+	router              router.Router
+	bus                 bus.Queue
+	dispatcher          *dispatcher.Dispatcher
+	analytics           analytics.Sink
+	keyring             *config.KeyRing
+	idGen               *snowflake.Generator
+	freq                FrequencyLimiter
+	pusher              OnlinePusher
+	localGatewayID      string
+	asyncBulk           bool
+	asyncVendorDispatch bool
+	maxTTL              time.Duration
+	nowFunc             func() time.Time
 }
 
 // NewEngine constructs a push Engine with its dependencies.
@@ -116,11 +200,14 @@ func (e *Engine) SetOnlinePusher(p OnlinePusher) {
 	e.pusher = p
 }
 
-// GetAppSecret decrypts and returns the plaintext AppSecret for appID (used by gateway JWT cache and HMAC middleware).
+// GetAppSecret decrypts and returns the plaintext AppSecret for an enabled appID.
 func (e *Engine) GetAppSecret(ctx context.Context, appID int64) ([]byte, error) {
 	app, err := e.store.GetAppByID(ctx, appID)
 	if err != nil {
 		return nil, err
+	}
+	if app.Status != 1 {
+		return nil, ErrAppDisabled
 	}
 	return e.keyring.Decrypt(app.AppSecretEnc)
 }
@@ -130,6 +217,9 @@ func (e *Engine) GetAppByKeyWithSecret(ctx context.Context, appKey string) (stor
 	app, err := e.store.GetAppByKey(ctx, appKey)
 	if err != nil {
 		return storage.App{}, nil, err
+	}
+	if app.Status != 1 {
+		return storage.App{}, nil, ErrAppDisabled
 	}
 	sec, err := e.keyring.Decrypt(app.AppSecretEnc)
 	if err != nil {
@@ -261,21 +351,42 @@ func (e *Engine) RecordReceipt(ctx context.Context, appID int64, userID, deviceI
 }
 
 // OnOfflineFallback is called by gateway when a QoS 1 message times out after retry or on graceful drain.
-// It dispatches the message through the device's offline vendor channel and marks fallback_devices to prevent SYNC duplicates.
+// It dispatches the message through the device's offline vendor channel (or bus queue) and marks fallback_devices.
 func (e *Engine) OnOfflineFallback(ctx context.Context, appID int64, userID, deviceID string, msg protocol.PushMessage) {
 	dev, err := e.store.GetDevice(ctx, appID, deviceID)
 	if err != nil || dev.Status != 1 || dev.Vendor == "" || dev.Vendor == "none" {
 		return
 	}
-	app, err := e.store.GetAppByID(ctx, appID)
-	if err != nil {
-		return
-	}
-	creds := e.decryptVendorCreds(app)
 	ttlSec := int(time.Until(time.UnixMilli(msg.ExpireAtMS)).Seconds())
 	if ttlSec <= 0 {
 		ttlSec = 3600
 	}
+	if e.asyncVendorDispatch && e.bus != nil {
+		e.enqueueVendorJob(ctx, bus.LaneRealtime, VendorPushEnvelopePayload{
+			AppID:        appID,
+			TaskID:       msg.TaskID,
+			MsgID:        msg.MsgID,
+			UserID:       userID,
+			DeviceID:     dev.DeviceID,
+			Vendor:       dev.Vendor,
+			PushToken:    dev.PushToken,
+			WebPushSub:   dev.WebPushSub,
+			Title:        msg.Title,
+			Body:         msg.Body,
+			CollapseKey:  msg.CollapseKey,
+			DeepLink:     msg.DeepLink,
+			ImageURL:     msg.ImageURL,
+			TTLSec:       ttlSec,
+			Extra:        msg.Extra,
+			MarkFallback: true,
+		})
+		return
+	}
+	app, err := e.store.GetAppByID(ctx, appID)
+	if err != nil || app.Status != 1 {
+		return
+	}
+	creds := e.decryptVendorCreds(app)
 	if ok := e.sendVendor(ctx, app, creds, dev, msg.TaskID, msg.MsgID, msg.Title, msg.Body, msg.CollapseKey, msg.DeepLink, msg.ImageURL, ttlSec, msg.Extra); ok {
 		since := e.nowFunc().UTC().Add(-e.maxTTL)
 		_ = e.store.MarkInboxFallbackDevice(ctx, appID, msg.MsgID, deviceID, since)
@@ -285,13 +396,26 @@ func (e *Engine) OnOfflineFallback(ctx context.Context, appID int64, userID, dev
 // SubmitPush validates, persists, and either schedules or immediately dispatches a push task.
 func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, error) {
 	if req.AppID <= 0 {
-		return PushResult{}, errors.New("logic: app_id is required")
+		return PushResult{}, fmt.Errorf("%w: app_id is required", ErrValidation)
+	}
+	if req.QoS != nil && (*req.QoS < 0 || *req.QoS > 1) {
+		return PushResult{}, fmt.Errorf("%w: qos must be 0 or 1", ErrValidation)
+	}
+	maxTTLSec := int(e.maxTTL.Seconds())
+	if req.TTLSec < 0 || req.TTLSec > maxTTLSec {
+		return PushResult{}, fmt.Errorf("%w: ttl_sec must be between 1 and %d", ErrValidation, maxTTLSec)
+	}
+	if req.RateLimitQPS < 0 {
+		return PushResult{}, fmt.Errorf("%w: rate_limit_qps must be non-negative", ErrValidation)
 	}
 	app, err := e.store.GetAppByID(ctx, req.AppID)
 	if err != nil {
 		return PushResult{}, fmt.Errorf("logic: lookup app %d: %w", req.AppID, err)
 	}
-	if req.TTLSec <= 0 {
+	if app.Status != 1 {
+		return PushResult{}, ErrAppDisabled
+	}
+	if req.TTLSec == 0 {
 		req.TTLSec = 86400
 	}
 
@@ -313,10 +437,18 @@ func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, e
 	}
 
 	taskID := e.idGen.NextID()
+	now := e.nowFunc().UTC()
 	status := storage.TaskRunning
-	scheduled := req.ScheduleAt != nil && req.ScheduleAt.After(e.nowFunc())
+	scheduled := req.ScheduleAt != nil && req.ScheduleAt.After(now)
+	queuedAsync := false
+	scheduleAt := req.ScheduleAt
 	if scheduled {
 		status = storage.TaskPending
+	} else if e.asyncBulk && (req.TargetType == "topic" || req.TargetType == "tag" || req.TargetType == "broadcast") {
+		// Offload bulk fan-out from the HTTP request goroutine onto the leased scheduler worker pool.
+		status = storage.TaskPending
+		queuedAsync = true
+		scheduleAt = &now
 	}
 
 	task, err := e.store.CreatePushTask(ctx, storage.PushTask{
@@ -330,7 +462,7 @@ func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, e
 		QoS:             qos,
 		CollapseKey:     req.CollapseKey,
 		TTLSec:          req.TTLSec,
-		ScheduleAt:      req.ScheduleAt,
+		ScheduleAt:      scheduleAt,
 		RespectTimezone: req.RespectTimezone,
 		RateLimitQPS:    req.RateLimitQPS,
 		Status:          status,
@@ -347,8 +479,11 @@ func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, e
 		}
 		return PushResult{TaskID: task.TaskID, Scheduled: true, EffectiveQoS: qos, Status: "scheduled"}, nil
 	}
+	if queuedAsync {
+		return PushResult{TaskID: task.TaskID, Scheduled: false, EffectiveQoS: qos, Status: "queued"}, nil
+	}
 
-	res, err := e.executeTask(ctx, app, task, "")
+	res, err := e.executeTask(ctx, app, task, "", "")
 	if err != nil {
 		_, _ = e.store.UpdatePushTaskStatusCAS(ctx, task.TaskID, storage.TaskRunning, storage.TaskFailed)
 		return PushResult{}, err
@@ -365,7 +500,11 @@ func (e *Engine) ExecuteScheduledTask(ctx context.Context, task storage.PushTask
 		_, _ = e.store.UpdatePushTaskStatusCAS(ctx, task.TaskID, storage.TaskRunning, storage.TaskFailed)
 		return err
 	}
-	if _, err := e.executeTask(ctx, app, task, ""); err != nil {
+	if app.Status != 1 {
+		_, _ = e.store.UpdatePushTaskStatusCAS(ctx, task.TaskID, storage.TaskRunning, storage.TaskFailed)
+		return ErrAppDisabled
+	}
+	if _, err := e.executeTask(ctx, app, task, "", task.CursorLastID); err != nil {
 		_, _ = e.store.UpdatePushTaskStatusCAS(ctx, task.TaskID, storage.TaskRunning, storage.TaskFailed)
 		return err
 	}
@@ -385,7 +524,11 @@ func (e *Engine) ExecuteTimezoneRun(ctx context.Context, run storage.TaskTimezon
 		_, _ = e.store.UpdateTaskTimezoneRunStatusCAS(ctx, run.TaskID, run.Timezone, storage.TZRunRunning, storage.TZRunFailed)
 		return err
 	}
-	if _, err := e.executeTask(ctx, app, task, run.Timezone); err != nil {
+	if app.Status != 1 {
+		_, _ = e.store.UpdateTaskTimezoneRunStatusCAS(ctx, run.TaskID, run.Timezone, storage.TZRunRunning, storage.TZRunFailed)
+		return ErrAppDisabled
+	}
+	if _, err := e.executeTask(ctx, app, task, run.Timezone, run.CursorLastID); err != nil {
 		_, _ = e.store.UpdateTaskTimezoneRunStatusCAS(ctx, run.TaskID, run.Timezone, storage.TZRunRunning, storage.TZRunFailed)
 		return err
 	}
@@ -399,7 +542,7 @@ func (e *Engine) ExecuteTimezoneRun(ctx context.Context, run storage.TaskTimezon
 	return nil
 }
 
-// RevokeMessage marks a QoS 1 message revoked in user_inbox and sends an online REVOKE frame.
+// RevokeMessage marks a QoS 1 message revoked in user_inbox and sends online REVOKE frames locally and across gateways.
 func (e *Engine) RevokeMessage(ctx context.Context, appID, msgID int64, userID, reason string) error {
 	since := e.nowFunc().UTC().Add(-e.maxTTL)
 	if err := e.store.RevokeInboxMessage(ctx, appID, msgID, since); err != nil {
@@ -408,6 +551,7 @@ func (e *Engine) RevokeMessage(ctx context.Context, appID, msgID int64, userID, 
 	if e.pusher != nil {
 		e.pusher.PushRevoke(appID, userID, protocol.RevokeNotice{MsgID: msgID, Reason: reason})
 	}
+	e.publishRemoteRevoke(ctx, appID, msgID, userID, reason)
 	if e.analytics != nil {
 		_ = e.analytics.Record(ctx, analytics.Event{
 			AppID:     appID,
@@ -446,7 +590,7 @@ func (e *Engine) planTimezoneRuns(ctx context.Context, task storage.PushTask) er
 	return nil
 }
 
-func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.PushTask, filterTimezone string) (PushResult, error) {
+func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.PushTask, filterTimezone, startCursor string) (PushResult, error) {
 	var payload PushPayload
 	if err := json.Unmarshal(task.Payload, &payload); err != nil {
 		return PushResult{}, fmt.Errorf("logic: unmarshal task payload: %w", err)
@@ -455,6 +599,15 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 	pacer := NewPacer(task.RateLimitQPS)
 
 	res := PushResult{TaskID: task.TaskID, EffectiveQoS: task.QoS}
+
+	checkpoint := func(cursor string) {
+		leaseUntil := e.nowFunc().UTC().Add(taskLeaseExtend)
+		if filterTimezone != "" {
+			_ = e.store.UpdateTimezoneRunCursor(ctx, task.TaskID, filterTimezone, cursor, leaseUntil)
+		} else {
+			_ = e.store.UpdateTaskCursor(ctx, task.TaskID, cursor, leaseUntil)
+		}
+	}
 
 	switch task.TargetType {
 	case "user":
@@ -466,7 +619,10 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 			if err := pacer.Wait(ctx); err != nil {
 				return res, err
 			}
-			on, off, sup := e.deliverToUser(ctx, app, creds, task, payload, uid, "", filterTimezone)
+			on, off, sup, err := e.deliverToUser(ctx, app, creds, task, payload, uid, "", filterTimezone)
+			if err != nil {
+				return res, err
+			}
 			res.OnlineSent += on
 			res.OfflineSent += off
 			res.Suppressed += sup
@@ -479,20 +635,29 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 		}
 		for _, did := range deviceIDs {
 			dev, err := e.store.GetDevice(ctx, app.AppID, did)
-			if err != nil || dev.Status != 1 {
+			if err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					continue
+				}
+				return res, fmt.Errorf("logic: get device %s: %w", did, err)
+			}
+			if dev.Status != 1 {
 				continue
 			}
 			if filterTimezone != "" && dev.Timezone != filterTimezone {
 				continue
 			}
 			if dev.UserID != "" && task.QoS == 1 {
-				on, off, sup := e.deliverToUser(ctx, app, creds, task, payload, dev.UserID, dev.DeviceID, filterTimezone)
+				on, off, sup, err := e.deliverToUser(ctx, app, creds, task, payload, dev.UserID, dev.DeviceID, filterTimezone)
+				if err != nil {
+					return res, err
+				}
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
 			} else {
 				// Anonymous device (user_id == "") or QoS 0 device push bypasses user_inbox.
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev)
+				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneRealtime)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
@@ -504,22 +669,24 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 		if err := json.Unmarshal(task.TargetExpr, &topic); err != nil {
 			return res, fmt.Errorf("logic: unmarshal topic: %w", err)
 		}
-		// Fast path: broadcast QoS 0 directly to online topic subscribers on gateway.
-		if e.pusher != nil && filterTimezone == "" {
-			msg := e.buildPushMessage(ctx, app.AppID, task, payload, "zh-CN", e.idGen.NextID(), 0)
-			res.OnlineSent += e.pusher.PushToTopic(app.AppID, topic, msg)
-		}
-		// Paginate topic subscribers via keyset pagination for offline vendor delivery.
-		lastUID := ""
+		// Paginate topic subscribers via resumable keyset pagination so DND, frequency caps,
+		// locale templates, analytics, and cancellation apply consistently without double delivery.
+		lastUID := startCursor
 		for {
+			if e.isTaskCancelled(ctx, app.AppID, task.TaskID) {
+				return res, nil
+			}
 			uids, err := e.store.ListTopicUsers(ctx, app.AppID, topic, lastUID, 500)
-			if err != nil || len(uids) == 0 {
+			if err != nil {
+				return res, fmt.Errorf("logic: list topic users: %w", err)
+			}
+			if len(uids) == 0 {
 				break
 			}
 			lastUID = uids[len(uids)-1]
 			devs, err := e.store.ListActiveDevicesByUsers(ctx, app.AppID, uids)
 			if err != nil {
-				return res, err
+				return res, fmt.Errorf("logic: list active devices by users: %w", err)
 			}
 			for _, dev := range devs {
 				if filterTimezone != "" && dev.Timezone != filterTimezone {
@@ -528,10 +695,12 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				_, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev)
+				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
+				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
 			}
+			checkpoint(lastUID)
 			if len(uids) < 500 {
 				break
 			}
@@ -542,10 +711,16 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 		if err := json.Unmarshal(task.TargetExpr, &filter); err != nil {
 			return res, fmt.Errorf("logic: unmarshal tag_filter: %w", err)
 		}
-		lastDev := ""
+		lastDev := startCursor
 		for {
+			if e.isTaskCancelled(ctx, app.AppID, task.TaskID) {
+				return res, nil
+			}
 			devs, err := e.store.ListActiveDevicesByTagFilter(ctx, app.AppID, filter, lastDev, 500)
-			if err != nil || len(devs) == 0 {
+			if err != nil {
+				return res, fmt.Errorf("logic: list devices by tag filter: %w", err)
+			}
+			if len(devs) == 0 {
 				break
 			}
 			lastDev = devs[len(devs)-1].DeviceID
@@ -556,23 +731,23 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev)
+				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
 			}
+			checkpoint(lastDev)
 			if len(devs) < 500 {
 				break
 			}
 		}
 
 	case "broadcast":
-		if e.pusher != nil && filterTimezone == "" {
-			msg := e.buildPushMessage(ctx, app.AppID, task, payload, "zh-CN", e.idGen.NextID(), 0)
-			res.OnlineSent += e.pusher.PushToApp(app.AppID, msg)
-		}
-		lastDev := ""
+		lastDev := startCursor
 		for {
+			if e.isTaskCancelled(ctx, app.AppID, task.TaskID) {
+				return res, nil
+			}
 			var (
 				devs []storage.Device
 				err  error
@@ -582,7 +757,10 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 			} else {
 				devs, err = e.store.ListActiveDevicesByApp(ctx, app.AppID, lastDev, 500)
 			}
-			if err != nil || len(devs) == 0 {
+			if err != nil {
+				return res, fmt.Errorf("logic: list broadcast devices: %w", err)
+			}
+			if len(devs) == 0 {
 				break
 			}
 			lastDev = devs[len(devs)-1].DeviceID
@@ -590,17 +768,19 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				_, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev)
+				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
+				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
 			}
+			checkpoint(lastDev)
 			if len(devs) < 500 {
 				break
 			}
 		}
 
 	default:
-		return res, fmt.Errorf("logic: unsupported target_type %q", task.TargetType)
+		return res, fmt.Errorf("%w: unsupported target_type %q", ErrValidation, task.TargetType)
 	}
 
 	return res, nil
@@ -613,31 +793,15 @@ func (e *Engine) deliverToUser(
 	task storage.PushTask,
 	payload PushPayload,
 	userID, targetDeviceID, filterTimezone string,
-) (onlineSent, offlineSent, suppressed int) {
+) (onlineSent, offlineSent, suppressed int, err error) {
 	now := e.nowFunc().UTC()
-	devices, _ := e.store.ListActiveDevicesByUser(ctx, app.AppID, userID)
-
-	// Determine user timezone from primary device (default UTC) for daily cap check.
-	userTZ := "UTC"
-	primaryLocale := "zh-CN"
-	for _, d := range devices {
-		if targetDeviceID == "" || d.DeviceID == targetDeviceID {
-			if d.Timezone != "" {
-				userTZ = d.Timezone
-			}
-			if d.Locale != "" {
-				primaryLocale = d.Locale
-			}
-			break
-		}
+	devices, err := e.store.ListActiveDevicesByUser(ctx, app.AppID, userID)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("logic: list active devices for user %s: %w", userID, err)
 	}
 
-	allowed, err := e.freq.Allow(ctx, app.AppID, userID, userTZ, app.DailyUserCap, now)
-	if err == nil && !allowed {
-		return 0, 0, 1
-	}
-
-	// Filter eligible devices (timezone slice, targetDeviceID, DND).
+	// Filter eligible devices (targetDeviceID, timezone slice, DND) BEFORE consuming frequency quota
+	// or writing user_inbox so suppressed or non-matching timezone slices never emit pushes.
 	var eligible []storage.Device
 	for _, d := range devices {
 		if targetDeviceID != "" && d.DeviceID != targetDeviceID {
@@ -653,6 +817,30 @@ func (e *Engine) deliverToUser(
 		eligible = append(eligible, d)
 	}
 
+	// If a timezone filter is active, or the user has registered devices and none are eligible
+	// (e.g., all in DND or targetDeviceID not matched), skip quota, inbox write, and online push.
+	if len(eligible) == 0 && (filterTimezone != "" || len(devices) > 0) {
+		return 0, 0, suppressed, nil
+	}
+
+	// Determine user timezone and locale from the first eligible device (default UTC / zh-CN).
+	userTZ := "UTC"
+	primaryLocale := "zh-CN"
+	for _, d := range eligible {
+		if d.Timezone != "" {
+			userTZ = d.Timezone
+		}
+		if d.Locale != "" {
+			primaryLocale = d.Locale
+		}
+		break
+	}
+
+	allowed, freqErr := e.freq.Allow(ctx, app.AppID, userID, userTZ, app.DailyUserCap, now)
+	if freqErr == nil && !allowed {
+		return 0, 0, suppressed + 1, nil
+	}
+
 	msgID := e.idGen.NextID()
 	var inboxSeq int64
 	pm := e.buildPushMessage(ctx, app.AppID, task, payload, primaryLocale, msgID, 0)
@@ -661,15 +849,13 @@ func (e *Engine) deliverToUser(
 	if task.QoS == 1 {
 		seq, err := e.store.NextUserInboxSeq(ctx, app.AppID, userID)
 		if err != nil {
-			slog.ErrorContext(ctx, "allocate user inbox seq failed", "app_id", app.AppID, "user_id", userID, "error", err)
-			return 0, 0, suppressed
+			return 0, 0, suppressed, fmt.Errorf("logic: allocate user inbox seq: %w", err)
 		}
 		inboxSeq = seq
 		pm.InboxSeq = inboxSeq
 		encoded, err := protocol.MarshalPayload(protocol.CodecProto, pm)
 		if err != nil {
-			slog.ErrorContext(ctx, "marshal inbox push message failed", "error", err)
-			return 0, 0, suppressed
+			return 0, 0, suppressed, fmt.Errorf("logic: marshal inbox push message: %w", err)
 		}
 		if _, err := e.store.InsertInboxMessage(ctx, storage.InboxMessage{
 			AppID:          app.AppID,
@@ -683,8 +869,7 @@ func (e *Engine) deliverToUser(
 			ExpireAt:       now.Add(time.Duration(task.TTLSec) * time.Second),
 			CreatedAt:      now,
 		}); err != nil {
-			slog.ErrorContext(ctx, "insert user_inbox failed", "app_id", app.AppID, "user_id", userID, "error", err)
-			return 0, 0, suppressed
+			return 0, 0, suppressed, fmt.Errorf("logic: insert user_inbox: %w", err)
 		}
 	}
 
@@ -695,23 +880,13 @@ func (e *Engine) deliverToUser(
 		})
 	}
 
-	// Push to currently online devices via Gateway.
-	var onlineDevices []string
-	if e.pusher != nil {
-		qos := protocol.QoS(task.QoS)
-		onlineDevices = e.pusher.PushToUser(app.AppID, userID, targetDeviceID, qos, pm)
-		onlineSent += len(onlineDevices)
-		for _, devID := range onlineDevices {
-			if e.analytics != nil {
-				_ = e.analytics.Record(ctx, analytics.Event{
-					AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID,
-					UserID: userID, DeviceID: devID, Channel: "ws", EventType: analytics.EventDispatched,
-				})
-			}
-		}
-	}
+	// Push to currently online eligible devices across local and remote gateways via Router + Bus.
+	allowAll := len(devices) == 0 || (len(eligible) == len(devices) && filterTimezone == "" && suppressed == 0)
+	onlineDevices := e.pushOnlineViaRoutes(ctx, app.AppID, userID, targetDeviceID, protocol.QoS(task.QoS), pm, eligible, allowAll)
+	onlineSent += len(onlineDevices)
+	e.recordOnlineDispatched(ctx, app.AppID, task.TaskID, msgID, userID, onlineDevices)
 
-	// Offline devices (not currently connected on gateway) receive vendor offline push.
+	// Offline devices (not currently connected on any live gateway) receive vendor offline push.
 	for _, dev := range eligible {
 		if slices.Contains(onlineDevices, dev.DeviceID) {
 			continue
@@ -720,6 +895,18 @@ func (e *Engine) deliverToUser(
 			continue
 		}
 		devPM := e.buildPushMessage(ctx, app.AppID, task, payload, dev.Locale, msgID, inboxSeq)
+		if e.asyncVendorDispatch && e.bus != nil {
+			if e.enqueueVendorJob(ctx, bus.LaneRealtime, VendorPushEnvelopePayload{
+				AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID, UserID: userID, DeviceID: dev.DeviceID,
+				Vendor: dev.Vendor, PushToken: dev.PushToken, WebPushSub: dev.WebPushSub,
+				Title: devPM.Title, Body: devPM.Body, CollapseKey: task.CollapseKey,
+				DeepLink: devPM.DeepLink, ImageURL: devPM.ImageURL, TTLSec: task.TTLSec, Extra: devPM.Extra,
+				MarkFallback: task.QoS == 1,
+			}) {
+				offlineSent++
+			}
+			continue
+		}
 		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, devPM.Title, devPM.Body, task.CollapseKey, devPM.DeepLink, devPM.ImageURL, task.TTLSec, devPM.Extra) {
 			offlineSent++
 			if task.QoS == 1 {
@@ -728,7 +915,7 @@ func (e *Engine) deliverToUser(
 			}
 		}
 	}
-	return onlineSent, offlineSent, suppressed
+	return onlineSent, offlineSent, suppressed, nil
 }
 
 func (e *Engine) deliverQoS0Device(
@@ -738,6 +925,7 @@ func (e *Engine) deliverQoS0Device(
 	task storage.PushTask,
 	payload PushPayload,
 	dev storage.Device,
+	vendorLane bus.Lane,
 ) (onlineSent, offlineSent, suppressed int) {
 	now := e.nowFunc().UTC()
 	if IsInDND(dev, now) {
@@ -753,12 +941,31 @@ func (e *Engine) deliverQoS0Device(
 	msgID := e.idGen.NextID()
 	pm := e.buildPushMessage(ctx, app.AppID, task, payload, dev.Locale, msgID, 0)
 
-	if e.pusher != nil && dev.UserID != "" {
-		if delivered := e.pusher.PushToUser(app.AppID, dev.UserID, dev.DeviceID, protocol.QoS0, pm); len(delivered) > 0 {
+	if e.analytics != nil {
+		_ = e.analytics.Record(ctx, analytics.Event{
+			AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID,
+			UserID: dev.UserID, DeviceID: dev.DeviceID, Channel: "ws", EventType: analytics.EventAccepted,
+		})
+	}
+
+	if dev.UserID != "" {
+		if delivered := e.pushOnlineViaRoutes(ctx, app.AppID, dev.UserID, dev.DeviceID, protocol.QoS0, pm, []storage.Device{dev}, false); len(delivered) > 0 {
+			e.recordOnlineDispatched(ctx, app.AppID, task.TaskID, msgID, dev.UserID, delivered)
 			return len(delivered), 0, 0
 		}
 	}
 	if dev.Vendor != "" && dev.Vendor != "none" {
+		if e.asyncVendorDispatch && e.bus != nil {
+			if e.enqueueVendorJob(ctx, vendorLane, VendorPushEnvelopePayload{
+				AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID, UserID: dev.UserID, DeviceID: dev.DeviceID,
+				Vendor: dev.Vendor, PushToken: dev.PushToken, WebPushSub: dev.WebPushSub,
+				Title: pm.Title, Body: pm.Body, CollapseKey: task.CollapseKey,
+				DeepLink: pm.DeepLink, ImageURL: pm.ImageURL, TTLSec: task.TTLSec, Extra: pm.Extra,
+			}) {
+				return 0, 1, 0
+			}
+			return 0, 0, 0
+		}
 		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, pm.Title, pm.Body, task.CollapseKey, pm.DeepLink, pm.ImageURL, task.TTLSec, pm.Extra) {
 			return 0, 1, 0
 		}
@@ -868,16 +1075,31 @@ func (e *Engine) decryptVendorCreds(app storage.App) dispatcher.VendorCredential
 func marshalTargetExpr(req PushRequest) (json.RawMessage, error) {
 	switch req.TargetType {
 	case "user":
+		if len(req.UserIDs) == 0 {
+			return nil, fmt.Errorf("%w: user_ids must not be empty", ErrValidation)
+		}
+		if len(req.UserIDs) > maxDirectTargets {
+			return nil, fmt.Errorf("%w: user_ids exceeds max %d", ErrValidation, maxDirectTargets)
+		}
 		return json.Marshal(req.UserIDs)
 	case "device":
+		if len(req.DeviceIDs) == 0 {
+			return nil, fmt.Errorf("%w: device_ids must not be empty", ErrValidation)
+		}
+		if len(req.DeviceIDs) > maxDirectTargets {
+			return nil, fmt.Errorf("%w: device_ids exceeds max %d", ErrValidation, maxDirectTargets)
+		}
 		return json.Marshal(req.DeviceIDs)
 	case "topic":
+		if req.Topic == "" {
+			return nil, fmt.Errorf("%w: topic must not be empty", ErrValidation)
+		}
 		return json.Marshal(req.Topic)
 	case "tag":
 		return json.Marshal(req.TagFilter)
 	case "broadcast":
 		return json.RawMessage(`"*"`), nil
 	default:
-		return nil, fmt.Errorf("logic: invalid target_type %q", req.TargetType)
+		return nil, fmt.Errorf("%w: invalid target_type %q", ErrValidation, req.TargetType)
 	}
 }

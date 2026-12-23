@@ -17,9 +17,27 @@ type PostgresStore struct {
 	pool *pgxpool.Pool
 }
 
-// NewPostgresStore connects to PostgreSQL using dsn and verifies connectivity.
+// NewPostgresStore connects to PostgreSQL using dsn with production pool defaults and verifies connectivity.
 func NewPostgresStore(ctx context.Context, dsn string) (*PostgresStore, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("storage: parse pgxpool config: %w", err)
+	}
+	if cfg.MaxConns == 0 || cfg.MaxConns < 16 {
+		cfg.MaxConns = 32
+	}
+	cfg.MinConns = min(cfg.MaxConns, 4)
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if _, ok := cfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "15000"
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("storage: open pgxpool: %w", err)
 	}
@@ -62,8 +80,27 @@ func nullString(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: true}
 }
 
+const appSelectCols = `
+	app_id, tenant_id, app_key, app_secret_enc, app_secret_prev_enc, app_secret_prev_expires_at,
+	name, vendor_configs_enc, COALESCE(webhook_url, ''), webhook_secret_enc,
+	qps_limit, daily_user_cap, status, created_at, updated_at
+`
+
+func scanApp(row pgx.Row) (App, error) {
+	var out App
+	err := row.Scan(
+		&out.AppID, &out.TenantID, &out.AppKey, &out.AppSecretEnc, &out.AppSecretPrevEnc, &out.AppSecretPrevExpiresAt,
+		&out.Name, &out.VendorConfigsEnc, &out.WebhookURL, &out.WebhookSecretEnc,
+		&out.QPSLimit, &out.DailyUserCap, &out.Status, &out.CreatedAt, &out.UpdatedAt,
+	)
+	return out, err
+}
+
 // CreateApp inserts a new tenant application.
 func (p *PostgresStore) CreateApp(ctx context.Context, app App) (App, error) {
+	if app.TenantID <= 0 {
+		app.TenantID = 1
+	}
 	if app.QPSLimit <= 0 {
 		app.QPSLimit = 5000
 	}
@@ -72,20 +109,16 @@ func (p *PostgresStore) CreateApp(ctx context.Context, app App) (App, error) {
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO apps (
-			app_id, app_key, app_secret_enc, name,
+			app_id, tenant_id, app_key, app_secret_enc, name,
 			vendor_configs_enc, webhook_url, webhook_secret_enc,
 			qps_limit, daily_user_cap
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-		RETURNING app_id, app_key, app_secret_enc, name, vendor_configs_enc,
-		          COALESCE(webhook_url, ''), webhook_secret_enc, qps_limit, daily_user_cap, status, created_at, updated_at
-	`, app.AppID, app.AppKey, app.AppSecretEnc, app.Name,
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING `+appSelectCols,
+		app.AppID, app.TenantID, app.AppKey, app.AppSecretEnc, app.Name,
 		app.VendorConfigsEnc, nullString(app.WebhookURL), app.WebhookSecretEnc,
 		app.QPSLimit, app.DailyUserCap)
 
-	var out App
-	err := row.Scan(&out.AppID, &out.AppKey, &out.AppSecretEnc, &out.Name,
-		&out.VendorConfigsEnc, &out.WebhookURL, &out.WebhookSecretEnc,
-		&out.QPSLimit, &out.DailyUserCap, &out.Status, &out.CreatedAt, &out.UpdatedAt)
+	out, err := scanApp(row)
 	if err != nil {
 		return App{}, mapPGError(err)
 	}
@@ -94,15 +127,9 @@ func (p *PostgresStore) CreateApp(ctx context.Context, app App) (App, error) {
 
 // GetAppByKey returns an enabled app by appKey.
 func (p *PostgresStore) GetAppByKey(ctx context.Context, appKey string) (App, error) {
-	row := p.pool.QueryRow(ctx, `
-		SELECT app_id, app_key, app_secret_enc, name, vendor_configs_enc,
-		       COALESCE(webhook_url, ''), webhook_secret_enc, qps_limit, daily_user_cap, status, created_at, updated_at
-		FROM apps WHERE app_key = $1 AND status = 1 LIMIT 1
-	`, appKey)
-	var out App
-	if err := row.Scan(&out.AppID, &out.AppKey, &out.AppSecretEnc, &out.Name,
-		&out.VendorConfigsEnc, &out.WebhookURL, &out.WebhookSecretEnc,
-		&out.QPSLimit, &out.DailyUserCap, &out.Status, &out.CreatedAt, &out.UpdatedAt); err != nil {
+	row := p.pool.QueryRow(ctx, `SELECT `+appSelectCols+` FROM apps WHERE app_key = $1 AND status = 1 LIMIT 1`, appKey)
+	out, err := scanApp(row)
+	if err != nil {
 		return App{}, mapPGError(err)
 	}
 	return out, nil
@@ -110,15 +137,9 @@ func (p *PostgresStore) GetAppByKey(ctx context.Context, appKey string) (App, er
 
 // GetAppByID returns an app by appID.
 func (p *PostgresStore) GetAppByID(ctx context.Context, appID int64) (App, error) {
-	row := p.pool.QueryRow(ctx, `
-		SELECT app_id, app_key, app_secret_enc, name, vendor_configs_enc,
-		       COALESCE(webhook_url, ''), webhook_secret_enc, qps_limit, daily_user_cap, status, created_at, updated_at
-		FROM apps WHERE app_id = $1 LIMIT 1
-	`, appID)
-	var out App
-	if err := row.Scan(&out.AppID, &out.AppKey, &out.AppSecretEnc, &out.Name,
-		&out.VendorConfigsEnc, &out.WebhookURL, &out.WebhookSecretEnc,
-		&out.QPSLimit, &out.DailyUserCap, &out.Status, &out.CreatedAt, &out.UpdatedAt); err != nil {
+	row := p.pool.QueryRow(ctx, `SELECT `+appSelectCols+` FROM apps WHERE app_id = $1 LIMIT 1`, appID)
+	out, err := scanApp(row)
+	if err != nil {
 		return App{}, mapPGError(err)
 	}
 	return out, nil
@@ -126,11 +147,7 @@ func (p *PostgresStore) GetAppByID(ctx context.Context, appID int64) (App, error
 
 // ListApps returns all apps ordered by app_id.
 func (p *PostgresStore) ListApps(ctx context.Context) ([]App, error) {
-	rows, err := p.pool.Query(ctx, `
-		SELECT app_id, app_key, app_secret_enc, name, vendor_configs_enc,
-		       COALESCE(webhook_url, ''), webhook_secret_enc, qps_limit, daily_user_cap, status, created_at, updated_at
-		FROM apps ORDER BY app_id ASC
-	`)
+	rows, err := p.pool.Query(ctx, `SELECT `+appSelectCols+` FROM apps ORDER BY app_id ASC`)
 	if err != nil {
 		return nil, mapPGError(err)
 	}
@@ -138,10 +155,8 @@ func (p *PostgresStore) ListApps(ctx context.Context) ([]App, error) {
 
 	var out []App
 	for rows.Next() {
-		var a App
-		if err := rows.Scan(&a.AppID, &a.AppKey, &a.AppSecretEnc, &a.Name,
-			&a.VendorConfigsEnc, &a.WebhookURL, &a.WebhookSecretEnc,
-			&a.QPSLimit, &a.DailyUserCap, &a.Status, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		a, err := scanApp(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -172,6 +187,7 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 	if dev.Timezone == "" {
 		dev.Timezone = "UTC"
 	}
+	tagsProvided := dev.Tags != nil
 	if dev.Tags == nil {
 		dev.Tags = []string{}
 	}
@@ -204,6 +220,7 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 			vendor         = EXCLUDED.vendor,
 			push_token     = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.push_token, devices.push_token) END,
 			web_push_sub   = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.web_push_sub, devices.web_push_sub) END,
+			tags           = CASE WHEN $14 THEN EXCLUDED.tags ELSE devices.tags END,
 			locale         = EXCLUDED.locale,
 			timezone       = EXCLUDED.timezone,
 			app_version    = COALESCE(EXCLUDED.app_version, devices.app_version),
@@ -217,7 +234,7 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 		          status, last_active_at, created_at, updated_at
 	`, dev.AppID, dev.DeviceID, nullString(dev.UserID), dev.Platform, dev.Vendor,
 		nullString(dev.PushToken), nullableJSON(dev.WebPushSub), dev.Tags, dev.Locale, dev.Timezone,
-		nullString(dev.AppVersion), dev.DNDStartMin, dev.DNDEndMin)
+		nullString(dev.AppVersion), dev.DNDStartMin, dev.DNDEndMin, tagsProvided)
 
 	out, err := scanDevice(row)
 	if err != nil {
@@ -369,8 +386,14 @@ func (p *PostgresStore) UpdateDeviceTags(ctx context.Context, appID int64, devic
 	if tags == nil {
 		tags = []string{}
 	}
-	_, err := p.pool.Exec(ctx, `UPDATE devices SET tags = $3, updated_at = NOW() WHERE app_id = $1 AND device_id = $2`, appID, deviceID, tags)
-	return mapPGError(err)
+	tag, err := p.pool.Exec(ctx, `UPDATE devices SET tags = $3, updated_at = NOW() WHERE app_id = $1 AND device_id = $2`, appID, deviceID, tags)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ListActiveDevicesByTagFilter queries active devices matching all/any/not tag conditions with keyset pagination.
@@ -474,7 +497,9 @@ func (p *PostgresStore) GetTemplate(ctx context.Context, appID int64, code, loca
 const taskSelectCols = `
 	task_id, app_id, COALESCE(biz_msg_id,''), target_type, target_expr,
 	COALESCE(template_code,''), payload, qos, COALESCE(collapse_key,''), ttl_sec,
-	schedule_at, respect_timezone, rate_limit_qps, status, created_at, updated_at
+	schedule_at, respect_timezone, rate_limit_qps, status,
+	COALESCE(claimed_by,''), lease_until, COALESCE(cursor_last_id,''), COALESCE(actor_id,0),
+	created_at, updated_at
 `
 
 func scanTask(row pgx.Row) (PushTask, error) {
@@ -482,7 +507,9 @@ func scanTask(row pgx.Row) (PushTask, error) {
 	err := row.Scan(
 		&t.TaskID, &t.AppID, &t.BizMsgID, &t.TargetType, &t.TargetExpr,
 		&t.TemplateCode, &t.Payload, &t.QoS, &t.CollapseKey, &t.TTLSec,
-		&t.ScheduleAt, &t.RespectTimezone, &t.RateLimitQPS, &t.Status, &t.CreatedAt, &t.UpdatedAt,
+		&t.ScheduleAt, &t.RespectTimezone, &t.RateLimitQPS, &t.Status,
+		&t.ClaimedBy, &t.LeaseUntil, &t.CursorLastID, &t.ActorID,
+		&t.CreatedAt, &t.UpdatedAt,
 	)
 	return t, err
 }
@@ -492,16 +519,20 @@ func (p *PostgresStore) CreatePushTask(ctx context.Context, task PushTask) (Push
 	if task.TTLSec <= 0 {
 		task.TTLSec = 86400
 	}
+	var actorID any
+	if task.ActorID > 0 {
+		actorID = task.ActorID
+	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO push_tasks (
 			task_id, app_id, biz_msg_id, target_type, target_expr,
 			template_code, payload, qos, collapse_key, ttl_sec,
-			schedule_at, respect_timezone, rate_limit_qps, status
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			schedule_at, respect_timezone, rate_limit_qps, status, actor_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING `+taskSelectCols,
 		task.TaskID, task.AppID, nullString(task.BizMsgID), task.TargetType, task.TargetExpr,
 		nullString(task.TemplateCode), task.Payload, task.QoS, nullString(task.CollapseKey), task.TTLSec,
-		task.ScheduleAt, task.RespectTimezone, task.RateLimitQPS, int16(task.Status),
+		task.ScheduleAt, task.RespectTimezone, task.RateLimitQPS, int16(task.Status), actorID,
 	)
 	out, err := scanTask(row)
 	return out, mapPGError(err)

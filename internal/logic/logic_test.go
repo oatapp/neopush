@@ -165,13 +165,125 @@ func TestEndToEndQoS1OnlineReconnectSyncAndGovernance(t *testing.T) {
 		t.Fatalf("expected 14:00 UTC outside overnight DND 22:00-08:00")
 	}
 
-	// 6. Broadcast defaults to QoS 0 (no user_inbox write amplification).
+	// 6. Broadcast defaults to QoS 0 (no user_inbox write amplification) and delivers ONCE to online device.
 	resBC, err := engine.SubmitPush(ctx, PushRequest{
 		AppID:      1,
 		TargetType: "broadcast",
 		Payload:    PushPayload{Title: "Announcement", Body: "QoS0"},
 	})
-	if err != nil || resBC.EffectiveQoS != 0 {
-		t.Fatalf("broadcast should default to QoS 0, got %+v err=%v", resBC, err)
+	if err != nil || resBC.EffectiveQoS != 0 || resBC.OnlineSent != 1 {
+		t.Fatalf("broadcast should default to QoS 0 and send once online, got %+v err=%v", resBC, err)
+	}
+	// Verify online dev-web receives exactly one broadcast frame (no duplicate).
+	readCtx1, cancel1 := context.WithTimeout(ctx, time.Second)
+	_, bcRaw, err := ws.Read(readCtx1)
+	cancel1()
+	if err != nil {
+		t.Fatalf("expected 1 broadcast frame, got err=%v", err)
+	}
+	bcFrame, _ := protocol.DecodeFrame(bcRaw)
+	if bcFrame.Header.Cmd != protocol.CmdPush {
+		t.Fatalf("expected CmdPush, got 0x%02x", bcFrame.Header.Cmd)
+	}
+	readCtx2, cancel2 := context.WithTimeout(ctx, 100*time.Millisecond)
+	_, _, dupErr := ws.Read(readCtx2)
+	cancel2()
+	if dupErr == nil {
+		t.Fatalf("received duplicate broadcast frame on online connection")
+	}
+	// Verify online broadcast delivery was recorded in analytics funnel.
+	bcFunnel, err := sink.TaskFunnel(ctx, 1, resBC.TaskID)
+	if err != nil || bcFunnel[analytics.EventDispatched] < 1 {
+		t.Fatalf("expected broadcast dispatched funnel >= 1, got %+v err=%v", bcFunnel, err)
+	}
+}
+
+type recordingPusher struct {
+	pushes []string // "userID:deviceID"
+}
+
+func (p *recordingPusher) PushToUser(_ int64, userID, targetDeviceID string, _ protocol.QoS, _ protocol.PushMessage) []string {
+	p.pushes = append(p.pushes, userID+":"+targetDeviceID)
+	if targetDeviceID != "" {
+		return []string{targetDeviceID}
+	}
+	return []string{"*"}
+}
+func (p *recordingPusher) PushToTopic(_ int64, _ string, _ protocol.PushMessage) int { return 0 }
+func (p *recordingPusher) PushToApp(_ int64, _ protocol.PushMessage) int             { return 0 }
+func (p *recordingPusher) PushRevoke(_ int64, _ string, _ protocol.RevokeNotice) int { return 0 }
+
+func TestDeliverToUserRespectsDNDAndTimezoneOnOnlineDevices(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("bb", 32)})
+	idGen, _ := snowflake.New(3)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(32)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+
+	secEnc, _ := ring.Encrypt([]byte("secret-dnd-tz-test-0123456789abc"))
+	_, _ = st.CreateApp(ctx, storage.App{
+		AppID: 1, AppKey: "k-dnd", AppSecretEnc: secEnc, Name: "DND", DailyUserCap: 10, Status: 1,
+	})
+
+	// User u1 has a device in Asia/Shanghai with DND 22:00-08:00 local time.
+	sMin, eMin := int16(22*60), int16(8*60)
+	_, _ = st.RegisterDevice(ctx, storage.Device{
+		AppID: 1, DeviceID: "dev-sh", UserID: "u1", Platform: "ios", Vendor: "apns",
+		PushToken: "tok-sh", Timezone: "Asia/Shanghai", DNDStartMin: &sMin, DNDEndMin: &eMin,
+	})
+
+	engine := NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+	pusher := &recordingPusher{}
+	engine.SetOnlinePusher(pusher)
+
+	// 1. At 15:00 UTC (= 23:00 Asia/Shanghai), device is in DND -> must NOT push online, write inbox, or burn freq cap.
+	engine.nowFunc = func() time.Time { return time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC) }
+	resDND, err := engine.SubmitPush(ctx, PushRequest{
+		AppID: 1, TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Quiet", Body: "Suppressed"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPush DND failed: %v", err)
+	}
+	if resDND.OnlineSent != 0 || resDND.OfflineSent != 0 || resDND.Suppressed != 1 {
+		t.Fatalf("expected DND suppression, got %+v", resDND)
+	}
+	if len(pusher.pushes) != 0 {
+		t.Fatalf("expected zero online pushes during DND, got %v", pusher.pushes)
+	}
+	seq, _ := st.GetUserLatestInboxSeq(ctx, 1, "u1")
+	if seq != 0 {
+		t.Fatalf("expected inbox seq 0 during DND suppression, got %d", seq)
+	}
+
+	// 2. Timezone slice for UTC (user is in Asia/Shanghai) at 04:00 UTC (= 12:00 Shanghai, outside DND):
+	// UTC slice must NOT deliver to Asia/Shanghai user!
+	engine.nowFunc = func() time.Time { return time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC) }
+	task, _ := st.CreatePushTask(ctx, storage.PushTask{
+		TaskID: 999, AppID: 1, TargetType: "user", TargetExpr: []byte(`["u1"]`),
+		Payload: []byte(`{"title":"TZ","body":"Slice"}`), QoS: 1, TTLSec: 3600,
+		RespectTimezone: true, Status: storage.TaskPending,
+	})
+	_ = st.CreateTaskTimezoneRun(ctx, storage.TaskTimezoneRun{TaskID: task.TaskID, AppID: 1, Timezone: "UTC", FireAt: engine.nowFunc()})
+	_ = st.CreateTaskTimezoneRun(ctx, storage.TaskTimezoneRun{TaskID: task.TaskID, AppID: 1, Timezone: "Asia/Shanghai", FireAt: engine.nowFunc()})
+
+	if err := engine.ExecuteTimezoneRun(ctx, storage.TaskTimezoneRun{TaskID: task.TaskID, AppID: 1, Timezone: "UTC"}); err != nil {
+		t.Fatalf("ExecuteTimezoneRun(UTC) failed: %v", err)
+	}
+	if len(pusher.pushes) != 0 {
+		t.Fatalf("UTC slice must not push to Asia/Shanghai device, got %v", pusher.pushes)
+	}
+
+	if err := engine.ExecuteTimezoneRun(ctx, storage.TaskTimezoneRun{TaskID: task.TaskID, AppID: 1, Timezone: "Asia/Shanghai"}); err != nil {
+		t.Fatalf("ExecuteTimezoneRun(Asia/Shanghai) failed: %v", err)
+	}
+	if len(pusher.pushes) != 1 || pusher.pushes[0] != "u1:dev-sh" {
+		t.Fatalf("Asia/Shanghai slice should push once to u1:dev-sh, got %v", pusher.pushes)
 	}
 }

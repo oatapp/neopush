@@ -92,3 +92,50 @@ func TestConfigLoadAndParseKeySpec(t *testing.T) {
 		t.Fatalf("ActiveVersion = %q, want v2", ring.ActiveVersion())
 	}
 }
+
+func TestConfigProductionGuardsAndStrictParsing(t *testing.T) {
+	t.Run("malformed env fails fast", func(t *testing.T) {
+		t.Setenv("NEOPUSH_NODE_ID", "not-a-number")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected parse error for malformed NEOPUSH_NODE_ID")
+		}
+	})
+
+	t.Run("production rejects missing required settings", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production config without required vars to fail")
+		}
+	})
+
+	t.Run("production rejects dev fallback master key", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		t.Setenv("NEOPUSH_NODE_ID", "2")
+		t.Setenv("NEOPUSH_GATEWAY_ID", "gw-prod-2")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://user:pass@pg:5432/neopush")
+		t.Setenv("NEOPUSH_REDIS_ADDR", "redis:6379")
+		t.Setenv("NEOPUSH_MASTER_KEY", devFallbackMasterKey)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject dev fallback master key")
+		}
+	})
+
+	t.Run("production accepts full explicit config", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		t.Setenv("NEOPUSH_NODE_ID", "2")
+		t.Setenv("NEOPUSH_GATEWAY_ID", "gw-prod-2")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://user:pass@pg:5432/neopush")
+		t.Setenv("NEOPUSH_REDIS_ADDR", "redis:6379")
+		t.Setenv("NEOPUSH_MASTER_KEY", strings.Repeat("ab", 32))
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("expected valid production config, got %v", err)
+		}
+		if cfg.DryRunVendors {
+			t.Fatalf("production DryRunVendors must default to false")
+		}
+		if cfg.BootstrapAppKey != "" || cfg.BootstrapSecret != "" {
+			t.Fatalf("production must not set bootstrap demo credentials")
+		}
+	})
+}

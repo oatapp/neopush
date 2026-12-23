@@ -1,9 +1,15 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,25 +18,56 @@ import (
 	"github.com/oatapp/neopush/internal/config"
 	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/protocol"
 	"github.com/oatapp/neopush/pkg/snowflake"
 )
 
-// Server wires NeoPush's /v1 REST API, WebSocket gateway, metrics, and optional Web Console UI.
-type Server struct {
-	store     storage.Store
-	engine    *logic.Engine
-	gateway   *gateway.Gateway
-	analytics *analytics.Service
-	keyring   *config.KeyRing
-	idGen     *snowflake.Generator
-	nonces    *NonceCache
-	uiHandler http.Handler
-	mux       *http.ServeMux
+var errBodyTooLarge = errors.New("server: request body exceeds limit")
+
+// ReadinessCheck validates an external dependency (e.g. PostgreSQL or Redis) for /readyz.
+type ReadinessCheck struct {
+	Name  string
+	Check func(ctx context.Context) error
 }
 
-// New creates a configured Server with all /v1 routes mounted.
+// Options configures optional server hardening, role isolation, rate limits, and readiness checks.
+type Options struct {
+	AdminToken            string
+	NonceStore            NonceStore
+	QPSLimiter            QPSLimiter
+	APIReadTimeout        time.Duration
+	APIWriteTimeout       time.Duration
+	AllowUnsafeWebhookURL bool
+	DisablePublicAPI      bool
+	DisableWS             bool
+	ReadinessChecks       []ReadinessCheck
+}
+
+// Server wires NeoPush's /v1 REST API, WebSocket gateway, internal admin/metrics listener, and optional Web Console UI.
+type Server struct {
+	store                 storage.Store
+	engine                *logic.Engine
+	gateway               *gateway.Gateway
+	analytics             *analytics.Service
+	keyring               *config.KeyRing
+	idGen                 *snowflake.Generator
+	nonces                NonceStore
+	qpsLimiter            QPSLimiter
+	adminToken            string
+	apiReadTimeout        time.Duration
+	apiWriteTimeout       time.Duration
+	allowUnsafeWebhookURL bool
+	disablePublicAPI      bool
+	disableWS             bool
+	readinessChecks       []ReadinessCheck
+	uiHandler             http.Handler
+	mux                   *http.ServeMux
+	adminMux              *http.ServeMux
+}
+
+// New creates a configured Server with default options.
 func New(
 	store storage.Store,
 	engine *logic.Engine,
@@ -40,87 +77,392 @@ func New(
 	idGen *snowflake.Generator,
 	uiHandler http.Handler,
 ) *Server {
+	return NewWithOptions(store, engine, gw, sink, keyring, idGen, uiHandler, Options{})
+}
+
+// NewWithOptions creates a configured Server with explicit hardening options.
+func NewWithOptions(
+	store storage.Store,
+	engine *logic.Engine,
+	gw *gateway.Gateway,
+	sink *analytics.Service,
+	keyring *config.KeyRing,
+	idGen *snowflake.Generator,
+	uiHandler http.Handler,
+	opts Options,
+) *Server {
+	nonces := opts.NonceStore
+	if nonces == nil {
+		nonces = NewNonceCache(5 * time.Minute)
+	}
+	qpsLimiter := opts.QPSLimiter
+	if qpsLimiter == nil {
+		qpsLimiter = NewMemoryQPSLimiter()
+	}
+	readTimeout := opts.APIReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = 15 * time.Second
+	}
+	writeTimeout := opts.APIWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 30 * time.Second
+	}
 	s := &Server{
-		store:     store,
-		engine:    engine,
-		gateway:   gw,
-		analytics: sink,
-		keyring:   keyring,
-		idGen:     idGen,
-		nonces:    NewNonceCache(5 * time.Minute),
-		uiHandler: uiHandler,
-		mux:       http.NewServeMux(),
+		store:                 store,
+		engine:                engine,
+		gateway:               gw,
+		analytics:             sink,
+		keyring:               keyring,
+		idGen:                 idGen,
+		nonces:                nonces,
+		qpsLimiter:            qpsLimiter,
+		adminToken:            opts.AdminToken,
+		apiReadTimeout:        readTimeout,
+		apiWriteTimeout:       writeTimeout,
+		allowUnsafeWebhookURL: opts.AllowUnsafeWebhookURL,
+		disablePublicAPI:      opts.DisablePublicAPI,
+		disableWS:             opts.DisableWS,
+		readinessChecks:       opts.ReadinessChecks,
+		uiHandler:             uiHandler,
+		mux:                   http.NewServeMux(),
+		adminMux:              http.NewServeMux(),
 	}
 	s.registerRoutes()
+	s.registerAdminRoutes()
 	return s
 }
 
-// Handler returns the root http.Handler.
+// Handler returns the public http.Handler (/v1 S2S API, /ws gateway, /livez, /readyz, /healthz, optional console UI).
+// Admin tenant-management routes and Prometheus /metrics are served exclusively on AdminHandler().
 func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
-func (s *Server) registerRoutes() {
-	// Health, metrics & WebSocket long-connection endpoint.
-	s.mux.HandleFunc("GET /healthz", s.handleHealth)
-	if s.analytics != nil {
-		s.mux.Handle("GET /metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if s.gateway != nil {
-				s.analytics.Metrics().ActiveConnections.Store(s.gateway.Manager().Count())
-			}
-			s.analytics.Metrics().ServeHTTP(w, r)
-		}))
+// AdminHandler returns the internal http.Handler serving /metrics, /livez, /readyz, and token-protected admin routes.
+func (s *Server) AdminHandler() http.Handler {
+	return s.adminMux
+}
+
+// MountPublicHandler mounts an additional handler (such as Tenant Portal) on the public mux.
+func (s *Server) MountPublicHandler(pattern string, h http.Handler) {
+	s.mux.Handle(pattern, h)
+}
+
+// MountAdminHandler mounts an additional handler (such as Admin Dashboard) on the internal admin mux.
+func (s *Server) MountAdminHandler(pattern string, h http.Handler) {
+	s.adminMux.Handle(pattern, h)
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func newRequestID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (s *Server) withAPIDeadlines(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		reqID := r.Header.Get("X-Request-ID")
+		if reqID == "" {
+			reqID = newRequestID()
+		}
+		w.Header().Set("X-Request-ID", reqID)
+
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(start.Add(s.apiReadTimeout))
+		_ = rc.SetWriteDeadline(start.Add(s.apiWriteTimeout))
+
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		next(sw, r)
+
+		dur := time.Since(start)
+		if s.analytics != nil {
+			s.analytics.Metrics().ObserveHTTP(sw.status, dur)
+		}
+		if sw.status >= 400 {
+			slog.WarnContext(r.Context(), "http api request",
+				"req_id", reqID, "method", r.Method, "path", r.URL.Path, "status", sw.status, "dur_ms", dur.Milliseconds())
+		}
 	}
-	if s.gateway != nil {
+}
+
+func (s *Server) registerRoutes() {
+	// Liveness & readiness probes + WebSocket long-connection endpoint (no write deadline on /ws hijack).
+	s.mux.HandleFunc("GET /livez", s.handleLivez)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /healthz", s.handleReadyz)
+	if s.gateway != nil && !s.disableWS {
 		s.mux.Handle("GET /ws", s.gateway)
 	}
 
-	// Admin/console endpoints (v1 minimal console bootstrap & inspection).
-	s.mux.HandleFunc("GET /v1/apps", s.handleListApps)
-	s.mux.HandleFunc("POST /v1/apps", s.handleCreateApp)
-	s.mux.HandleFunc("GET /v1/console/overview", s.handleConsoleOverview)
+	if !s.disablePublicAPI {
+		// S2S HMAC-authenticated /v1 API endpoints.
+		s.mux.HandleFunc("POST /v1/auth/token", s.withAPIDeadlines(s.requireHMACAuth(s.handleMintClientToken)))
+		s.mux.HandleFunc("POST /v1/push", s.withAPIDeadlines(s.requireHMACAuth(s.handleSubmitPush)))
+		s.mux.HandleFunc("POST /v1/push/revoke", s.withAPIDeadlines(s.requireHMACAuth(s.handleRevokePush)))
 
-	// S2S HMAC-authenticated /v1 API endpoints.
-	s.mux.HandleFunc("POST /v1/auth/token", s.requireHMACAuth(s.handleMintClientToken))
-	s.mux.HandleFunc("POST /v1/push", s.requireHMACAuth(s.handleSubmitPush))
-	s.mux.HandleFunc("POST /v1/push/revoke", s.requireHMACAuth(s.handleRevokePush))
+		s.mux.HandleFunc("POST /v1/devices", s.withAPIDeadlines(s.requireHMACAuth(s.handleRegisterDevice)))
+		s.mux.HandleFunc("GET /v1/devices", s.withAPIDeadlines(s.requireHMACAuth(s.handleListDevices)))
+		s.mux.HandleFunc("POST /v1/devices/{device_id}/bind", s.withAPIDeadlines(s.requireHMACAuth(s.handleBindDevice)))
+		s.mux.HandleFunc("POST /v1/devices/{device_id}/unbind", s.withAPIDeadlines(s.requireHMACAuth(s.handleUnbindDevice)))
+		s.mux.HandleFunc("PUT /v1/devices/{device_id}/tags", s.withAPIDeadlines(s.requireHMACAuth(s.handleUpdateTags)))
+		s.mux.HandleFunc("DELETE /v1/devices/{device_id}", s.withAPIDeadlines(s.requireHMACAuth(s.handleDeleteDevice)))
+		s.mux.HandleFunc("DELETE /v1/users/{user_id}", s.withAPIDeadlines(s.requireHMACAuth(s.handleDeleteUser)))
 
-	s.mux.HandleFunc("POST /v1/devices", s.requireHMACAuth(s.handleRegisterDevice))
-	s.mux.HandleFunc("GET /v1/devices", s.requireHMACAuth(s.handleListDevices))
-	s.mux.HandleFunc("POST /v1/devices/{device_id}/bind", s.requireHMACAuth(s.handleBindDevice))
-	s.mux.HandleFunc("POST /v1/devices/{device_id}/unbind", s.requireHMACAuth(s.handleUnbindDevice))
-	s.mux.HandleFunc("PUT /v1/devices/{device_id}/tags", s.requireHMACAuth(s.handleUpdateTags))
-	s.mux.HandleFunc("DELETE /v1/devices/{device_id}", s.requireHMACAuth(s.handleDeleteDevice))
-	s.mux.HandleFunc("DELETE /v1/users/{user_id}", s.requireHMACAuth(s.handleDeleteUser))
+		s.mux.HandleFunc("POST /v1/topics/subscribe", s.withAPIDeadlines(s.requireHMACAuth(s.handleSubscribeTopics)))
+		s.mux.HandleFunc("POST /v1/topics/unsubscribe", s.withAPIDeadlines(s.requireHMACAuth(s.handleUnsubscribeTopics)))
+		s.mux.HandleFunc("POST /v1/templates", s.withAPIDeadlines(s.requireHMACAuth(s.handleUpsertTemplate)))
+		s.mux.HandleFunc("POST /v1/receipts", s.withAPIDeadlines(s.requireHMACAuth(s.handleReportReceipt)))
 
-	s.mux.HandleFunc("POST /v1/topics/subscribe", s.requireHMACAuth(s.handleSubscribeTopics))
-	s.mux.HandleFunc("POST /v1/topics/unsubscribe", s.requireHMACAuth(s.handleUnsubscribeTopics))
-	s.mux.HandleFunc("POST /v1/templates", s.requireHMACAuth(s.handleUpsertTemplate))
-	s.mux.HandleFunc("POST /v1/receipts", s.requireHMACAuth(s.handleReportReceipt))
-
-	s.mux.HandleFunc("GET /v1/tasks", s.requireHMACAuth(s.handleListTasks))
-	s.mux.HandleFunc("GET /v1/tasks/{task_id}/stats", s.requireHMACAuth(s.handleTaskStats))
-	s.mux.HandleFunc("GET /v1/messages/{msg_id}/trace", s.requireHMACAuth(s.handleMessageTrace))
+		s.mux.HandleFunc("GET /v1/tasks", s.withAPIDeadlines(s.requireHMACAuth(s.handleListTasks)))
+		s.mux.HandleFunc("POST /v1/tasks/{task_id}/cancel", s.withAPIDeadlines(s.requireHMACAuth(s.handleCancelTask)))
+		s.mux.HandleFunc("GET /v1/tasks/{task_id}/stats", s.withAPIDeadlines(s.requireHMACAuth(s.handleTaskStats)))
+		s.mux.HandleFunc("GET /v1/messages/{msg_id}/trace", s.withAPIDeadlines(s.requireHMACAuth(s.handleMessageTrace)))
+	}
 
 	if s.uiHandler != nil {
 		s.mux.Handle("GET /", s.uiHandler)
 	}
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) registerAdminRoutes() {
+	s.adminMux.HandleFunc("GET /livez", s.handleLivez)
+	s.adminMux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.adminMux.HandleFunc("GET /healthz", s.handleReadyz)
+	if s.analytics != nil {
+		s.adminMux.Handle("GET /metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if s.gateway != nil {
+				s.analytics.Metrics().ActiveConnections.Store(s.gateway.Manager().Count())
+			}
+			s.analytics.Metrics().ServeHTTP(w, r)
+		}))
+	}
+
+	// Register interim bearer-token admin endpoints only when an admin token is configured.
+	if s.adminToken != "" {
+		s.adminMux.HandleFunc("GET /v1/apps", s.withAPIDeadlines(s.requireAdminAuth(s.handleListApps)))
+		s.adminMux.HandleFunc("POST /v1/apps", s.withAPIDeadlines(s.requireAdminAuth(s.handleCreateApp)))
+		s.adminMux.HandleFunc("GET /v1/console/overview", s.withAPIDeadlines(s.requireAdminAuth(s.handleConsoleOverview)))
+	}
+}
+
+func (s *Server) handleLivez(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":    "alive",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	var conns int64
 	if s.gateway != nil {
+		if s.gateway.IsDraining() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status": "draining",
+			})
+			return
+		}
 		conns = s.gateway.Manager().Count()
 	}
+
+	checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	checks := make(map[string]string, len(s.readinessChecks)+1)
+	if s.store != nil {
+		if err := s.store.Ping(checkCtx); err != nil {
+			checks["storage"] = "error"
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status": "not_ready",
+				"checks": checks,
+			})
+			return
+		}
+		checks["storage"] = "ok"
+	}
+	for _, rc := range s.readinessChecks {
+		if rc.Check == nil {
+			continue
+		}
+		if err := rc.Check(checkCtx); err != nil {
+			checks[rc.Name] = "error"
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status": "not_ready",
+				"checks": checks,
+			})
+			return
+		}
+		checks[rc.Name] = "ok"
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":             "ok",
 		"active_connections": conns,
+		"checks":             checks,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
+type taskView struct {
+	TaskID          string             `json:"task_id"`
+	AppID           string             `json:"app_id"`
+	BizMsgID        string             `json:"biz_msg_id,omitempty"`
+	TargetType      string             `json:"target_type"`
+	TargetExpr      json.RawMessage    `json:"target_expr"`
+	TemplateCode    string             `json:"template_code,omitempty"`
+	Payload         json.RawMessage    `json:"payload"`
+	QoS             int16              `json:"qos"`
+	CollapseKey     string             `json:"collapse_key,omitempty"`
+	TTLSec          int                `json:"ttl_sec"`
+	ScheduleAt      *time.Time         `json:"schedule_at,omitempty"`
+	RespectTimezone bool               `json:"respect_timezone"`
+	RateLimitQPS    int                `json:"rate_limit_qps"`
+	Status          storage.TaskStatus `json:"status"`
+	CreatedAt       time.Time          `json:"created_at"`
+	UpdatedAt       time.Time          `json:"updated_at"`
+}
+
+func toTaskView(t storage.PushTask) taskView {
+	return taskView{
+		TaskID:          strconv.FormatInt(t.TaskID, 10),
+		AppID:           strconv.FormatInt(t.AppID, 10),
+		BizMsgID:        t.BizMsgID,
+		TargetType:      t.TargetType,
+		TargetExpr:      t.TargetExpr,
+		TemplateCode:    t.TemplateCode,
+		Payload:         t.Payload,
+		QoS:             t.QoS,
+		CollapseKey:     t.CollapseKey,
+		TTLSec:          t.TTLSec,
+		ScheduleAt:      t.ScheduleAt,
+		RespectTimezone: t.RespectTimezone,
+		RateLimitQPS:    t.RateLimitQPS,
+		Status:          t.Status,
+		CreatedAt:       t.CreatedAt,
+		UpdatedAt:       t.UpdatedAt,
+	}
+}
+
+type deviceView struct {
+	AppID        string          `json:"app_id"`
+	DeviceID     string          `json:"device_id"`
+	UserID       string          `json:"user_id,omitempty"`
+	Platform     string          `json:"platform"`
+	Vendor       string          `json:"vendor"`
+	PushToken    string          `json:"push_token,omitempty"`
+	WebPushSub   json.RawMessage `json:"web_push_sub,omitempty"`
+	Tags         []string        `json:"tags"`
+	Locale       string          `json:"locale"`
+	Timezone     string          `json:"timezone"`
+	AppVersion   string          `json:"app_version,omitempty"`
+	DNDStartMin  *int16          `json:"dnd_start_min,omitempty"`
+	DNDEndMin    *int16          `json:"dnd_end_min,omitempty"`
+	Status       int16           `json:"status"`
+	LastActiveAt time.Time       `json:"last_active_at"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+}
+
+func toDeviceView(d storage.Device) deviceView {
+	return deviceView{
+		AppID:        strconv.FormatInt(d.AppID, 10),
+		DeviceID:     d.DeviceID,
+		UserID:       d.UserID,
+		Platform:     d.Platform,
+		Vendor:       d.Vendor,
+		PushToken:    d.PushToken,
+		WebPushSub:   d.WebPushSub,
+		Tags:         d.Tags,
+		Locale:       d.Locale,
+		Timezone:     d.Timezone,
+		AppVersion:   d.AppVersion,
+		DNDStartMin:  d.DNDStartMin,
+		DNDEndMin:    d.DNDEndMin,
+		Status:       d.Status,
+		LastActiveAt: d.LastActiveAt,
+		CreatedAt:    d.CreatedAt,
+		UpdatedAt:    d.UpdatedAt,
+	}
+}
+
+type deliveryLogView struct {
+	ID        string    `json:"id"`
+	AppID     string    `json:"app_id"`
+	TaskID    string    `json:"task_id"`
+	MsgID     string    `json:"msg_id"`
+	UserID    string    `json:"user_id,omitempty"`
+	DeviceID  string    `json:"device_id"`
+	Channel   string    `json:"channel"`
+	EventType string    `json:"event_type"`
+	ErrorCode string    `json:"error_code,omitempty"`
+	ErrorMsg  string    `json:"error_msg,omitempty"`
+	LatencyMS int       `json:"latency_ms,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func toDeliveryLogView(l storage.DeliveryLog) deliveryLogView {
+	return deliveryLogView{
+		ID:        strconv.FormatInt(l.ID, 10),
+		AppID:     strconv.FormatInt(l.AppID, 10),
+		TaskID:    strconv.FormatInt(l.TaskID, 10),
+		MsgID:     strconv.FormatInt(l.MsgID, 10),
+		UserID:    l.UserID,
+		DeviceID:  l.DeviceID,
+		Channel:   l.Channel,
+		EventType: l.EventType,
+		ErrorCode: l.ErrorCode,
+		ErrorMsg:  l.ErrorMsg,
+		LatencyMS: l.LatencyMS,
+		CreatedAt: l.CreatedAt,
+	}
+}
+
+type templateView struct {
+	AppID        string          `json:"app_id"`
+	TemplateCode string          `json:"template_code"`
+	Locale       string          `json:"locale"`
+	TitleTpl     string          `json:"title_tpl"`
+	BodyTpl      string          `json:"body_tpl"`
+	ExtraTpl     json.RawMessage `json:"extra_tpl,omitempty"`
+	Version      int             `json:"version"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+}
+
+func toTemplateView(t storage.Template) templateView {
+	return templateView{
+		AppID:        strconv.FormatInt(t.AppID, 10),
+		TemplateCode: t.TemplateCode,
+		Locale:       t.Locale,
+		TitleTpl:     t.TitleTpl,
+		BodyTpl:      t.BodyTpl,
+		ExtraTpl:     t.ExtraTpl,
+		Version:      t.Version,
+		CreatedAt:    t.CreatedAt,
+		UpdatedAt:    t.UpdatedAt,
+	}
+}
+
 func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
-	apps, _ := s.store.ListApps(r.Context())
+	apps, err := s.store.ListApps(r.Context())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
 	var conns int64
 	if s.gateway != nil {
 		conns = s.gateway.Manager().Count()
@@ -128,13 +470,17 @@ func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
 	appSummaries := make([]map[string]any, 0, len(apps))
 	for _, a := range apps {
 		tasks, _ := s.store.ListPushTasks(r.Context(), a.AppID, 20)
+		taskViews := make([]taskView, 0, len(tasks))
+		for _, t := range tasks {
+			taskViews = append(taskViews, toTaskView(t))
+		}
 		devs, _ := s.store.ListActiveDevicesByApp(r.Context(), a.AppID, "", 50)
 		appSummaries = append(appSummaries, map[string]any{
-			"app_id":       a.AppID,
+			"app_id":       strconv.FormatInt(a.AppID, 10),
 			"app_key":      a.AppKey,
 			"name":         a.Name,
 			"device_count": len(devs),
-			"recent_tasks": tasks,
+			"recent_tasks": taskViews,
 		})
 	}
 	metrics := map[string]int64{}
@@ -160,11 +506,11 @@ func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := s.store.ListApps(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	type appView struct {
-		AppID        int64     `json:"app_id"`
+		AppID        string    `json:"app_id"`
 		AppKey       string    `json:"app_key"`
 		Name         string    `json:"name"`
 		QPSLimit     int       `json:"qps_limit"`
@@ -175,7 +521,7 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
 	out := make([]appView, 0, len(apps))
 	for _, a := range apps {
 		out = append(out, appView{
-			AppID: a.AppID, AppKey: a.AppKey, Name: a.Name,
+			AppID: strconv.FormatInt(a.AppID, 10), AppKey: a.AppKey, Name: a.Name,
 			QPSLimit: a.QPSLimit, DailyUserCap: a.DailyUserCap, Status: a.Status, CreatedAt: a.CreatedAt,
 		})
 	}
@@ -194,31 +540,37 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		DailyUserCap  int             `json:"daily_user_cap,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
 	if req.AppKey == "" || req.AppSecret == "" || req.Name == "" {
 		writeJSONError(w, http.StatusBadRequest, "app_key, app_secret, and name are required")
 		return
 	}
+	if req.WebhookURL != "" && !s.allowUnsafeWebhookURL {
+		if _, err := netguard.ValidateHTTPSURL(req.WebhookURL); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed webhook_url")
+			return
+		}
+	}
 
 	secEnc, err := s.keyring.Encrypt([]byte(req.AppSecret))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "encrypt app_secret failed")
+		s.writeDomainError(w, r, fmt.Errorf("encrypt app_secret: %w", err))
 		return
 	}
 	var vendorEnc, whEnc []byte
 	if len(req.VendorConfigs) > 0 {
 		vendorEnc, err = s.keyring.Encrypt(req.VendorConfigs)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "encrypt vendor_configs failed")
+			s.writeDomainError(w, r, fmt.Errorf("encrypt vendor_configs: %w", err))
 			return
 		}
 	}
 	if req.WebhookSecret != "" {
 		whEnc, err = s.keyring.Encrypt([]byte(req.WebhookSecret))
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "encrypt webhook_secret failed")
+			s.writeDomainError(w, r, fmt.Errorf("encrypt webhook_secret: %w", err))
 			return
 		}
 	}
@@ -236,15 +588,11 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		Status:           1,
 	})
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, storage.ErrConflict) {
-			status = http.StatusConflict
-		}
-		writeJSONError(w, status, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"app_id":  app.AppID,
+		"app_id":  strconv.FormatInt(app.AppID, 10),
 		"app_key": app.AppKey,
 		"name":    app.Name,
 	})
@@ -258,7 +606,7 @@ func (s *Server) handleMintClientToken(w http.ResponseWriter, r *http.Request) {
 		TTLSec   int64  `json:"ttl_sec,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
 	if req.DeviceID == "" {
@@ -271,7 +619,7 @@ func (s *Server) handleMintClientToken(w http.ResponseWriter, r *http.Request) {
 	}
 	secret, err := s.engine.GetAppSecret(r.Context(), app.AppID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "resolve app secret failed")
+		s.writeDomainError(w, r, err)
 		return
 	}
 	now := time.Now().Unix()
@@ -284,7 +632,7 @@ func (s *Server) handleMintClientToken(w http.ResponseWriter, r *http.Request) {
 		KeyID:    s.keyring.ActiveVersion(),
 	}, secret)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": now + ttl})
@@ -294,17 +642,13 @@ func (s *Server) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	var req logic.PushRequest
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
 	req.AppID = app.AppID
 	res, err := s.engine.SubmitPush(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, storage.ErrConflict) {
-			writeJSONError(w, http.StatusConflict, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, res)
@@ -313,23 +657,24 @@ func (s *Server) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokePush(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	var req struct {
-		MsgID  int64  `json:"msg_id"`
-		UserID string `json:"user_id,omitempty"`
-		Reason string `json:"reason,omitempty"`
+		MsgID  flexInt64 `json:"msg_id"`
+		UserID string    `json:"user_id,omitempty"`
+		Reason string    `json:"reason,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
-	if req.MsgID <= 0 {
+	msgID := int64(req.MsgID)
+	if msgID <= 0 {
 		writeJSONError(w, http.StatusBadRequest, "msg_id is required")
 		return
 	}
-	if err := s.engine.RevokeMessage(r.Context(), app.AppID, req.MsgID, req.UserID, req.Reason); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	if err := s.engine.RevokeMessage(r.Context(), app.AppID, msgID, req.UserID, req.Reason); err != nil {
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "msg_id": req.MsgID})
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "msg_id": strconv.FormatInt(msgID, 10)})
 }
 
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
@@ -349,11 +694,23 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		DNDEndMin   *int16          `json:"dnd_end_min,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
 	if req.DeviceID == "" || req.Platform == "" {
 		writeJSONError(w, http.StatusBadRequest, "device_id and platform are required")
+		return
+	}
+	if req.Platform != "web" && req.Platform != "ios" && req.Platform != "android" {
+		writeJSONError(w, http.StatusBadRequest, "platform must be web, ios, or android")
+		return
+	}
+	if req.DNDStartMin != nil && (*req.DNDStartMin < 0 || *req.DNDStartMin > 1439) {
+		writeJSONError(w, http.StatusBadRequest, "dnd_start_min must be in [0, 1439]")
+		return
+	}
+	if req.DNDEndMin != nil && (*req.DNDEndMin < 0 || *req.DNDEndMin > 1439) {
+		writeJSONError(w, http.StatusBadRequest, "dnd_end_min must be in [0, 1439]")
 		return
 	}
 	dev, err := s.store.RegisterDevice(r.Context(), storage.Device{
@@ -372,31 +729,34 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		DNDEndMin:   req.DNDEndMin,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, dev)
+	writeJSON(w, http.StatusOK, toDeviceView(dev))
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	userID := r.URL.Query().Get("user_id")
+	var (
+		devs []storage.Device
+		err  error
+	)
 	if userID != "" {
-		devs, err := s.store.ListActiveDevicesByUser(r.Context(), app.AppID, userID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
-		return
+		devs, err = s.store.ListActiveDevicesByUser(r.Context(), app.AppID, userID)
+	} else {
+		lastID := r.URL.Query().Get("after")
+		devs, err = s.store.ListActiveDevicesByApp(r.Context(), app.AppID, lastID, 100)
 	}
-	lastID := r.URL.Query().Get("after")
-	devs, err := s.store.ListActiveDevicesByApp(r.Context(), app.AppID, lastID, 100)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
+	views := make([]deviceView, 0, len(devs))
+	for _, d := range devs {
+		views = append(views, toDeviceView(d))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": views})
 }
 
 func (s *Server) handleBindDevice(w http.ResponseWriter, r *http.Request) {
@@ -405,16 +765,16 @@ func (s *Server) handleBindDevice(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserID string `json:"user_id"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.UserID == "" {
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDecodeError(w, err)
+		return
+	}
+	if req.UserID == "" {
 		writeJSONError(w, http.StatusBadRequest, "user_id is required")
 		return
 	}
 	if err := s.store.BindDeviceUser(r.Context(), app.AppID, devID, req.UserID); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "device not found")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -424,11 +784,7 @@ func (s *Server) handleUnbindDevice(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	devID := r.PathValue("device_id")
 	if err := s.store.UnbindDeviceUser(r.Context(), app.AppID, devID); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "device not found")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -441,15 +797,11 @@ func (s *Server) handleUpdateTags(w http.ResponseWriter, r *http.Request) {
 		Tags []string `json:"tags"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeDecodeError(w, err)
 		return
 	}
 	if err := s.store.UpdateDeviceTags(r.Context(), app.AppID, devID, req.Tags); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, "device not found")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -459,7 +811,7 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	devID := r.PathValue("device_id")
 	if err := s.store.DeleteDevice(r.Context(), app.AppID, devID); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
@@ -470,7 +822,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	userID := r.PathValue("user_id")
 	since := time.Now().UTC().Add(-90 * 24 * time.Hour)
 	if err := s.store.DeleteUserData(r.Context(), app.AppID, userID, since); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
@@ -482,12 +834,16 @@ func (s *Server) handleSubscribeTopics(w http.ResponseWriter, r *http.Request) {
 		UserID string   `json:"user_id"`
 		Topics []string `json:"topics"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.UserID == "" || len(req.Topics) == 0 {
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDecodeError(w, err)
+		return
+	}
+	if req.UserID == "" || len(req.Topics) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "user_id and topics are required")
 		return
 	}
 	if err := s.engine.SubscribeTopics(r.Context(), app.AppID, req.UserID, req.Topics); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -499,12 +855,16 @@ func (s *Server) handleUnsubscribeTopics(w http.ResponseWriter, r *http.Request)
 		UserID string   `json:"user_id"`
 		Topics []string `json:"topics"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.UserID == "" || len(req.Topics) == 0 {
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDecodeError(w, err)
+		return
+	}
+	if req.UserID == "" || len(req.Topics) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "user_id and topics are required")
 		return
 	}
 	if err := s.engine.UnsubscribeTopics(r.Context(), app.AppID, req.UserID, req.Topics); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -519,7 +879,11 @@ func (s *Server) handleUpsertTemplate(w http.ResponseWriter, r *http.Request) {
 		BodyTpl      string          `json:"body_tpl"`
 		ExtraTpl     json.RawMessage `json:"extra_tpl,omitempty"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.TemplateCode == "" {
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDecodeError(w, err)
+		return
+	}
+	if req.TemplateCode == "" {
 		writeJSONError(w, http.StatusBadRequest, "template_code is required")
 		return
 	}
@@ -532,28 +896,36 @@ func (s *Server) handleUpsertTemplate(w http.ResponseWriter, r *http.Request) {
 		ExtraTpl:     req.ExtraTpl,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tpl)
+	writeJSON(w, http.StatusOK, toTemplateView(tpl))
 }
 
 func (s *Server) handleReportReceipt(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	var req struct {
-		MsgID     int64  `json:"msg_id"`
-		TaskID    int64  `json:"task_id"`
-		UserID    string `json:"user_id,omitempty"`
-		DeviceID  string `json:"device_id"`
-		EventType string `json:"event_type"` // displayed | clicked
+		MsgID     flexInt64 `json:"msg_id"`
+		TaskID    flexInt64 `json:"task_id"`
+		UserID    string    `json:"user_id,omitempty"`
+		DeviceID  string    `json:"device_id"`
+		EventType string    `json:"event_type"` // displayed | clicked
 	}
-	if err := decodeJSON(r, &req); err != nil || req.MsgID <= 0 || req.DeviceID == "" {
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDecodeError(w, err)
+		return
+	}
+	if int64(req.MsgID) <= 0 || req.DeviceID == "" {
 		writeJSONError(w, http.StatusBadRequest, "msg_id and device_id are required")
 		return
 	}
+	if req.EventType != analytics.EventDisplayed && req.EventType != analytics.EventClicked {
+		writeJSONError(w, http.StatusBadRequest, "event_type must be displayed or clicked")
+		return
+	}
 	s.engine.RecordReceipt(r.Context(), app.AppID, req.UserID, req.DeviceID, protocol.ReceiptReport{
-		MsgID:       req.MsgID,
-		TaskID:      req.TaskID,
+		MsgID:       int64(req.MsgID),
+		TaskID:      int64(req.TaskID),
 		EventType:   req.EventType,
 		TimestampMS: time.Now().UnixMilli(),
 	})
@@ -564,10 +936,29 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 50)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+	views := make([]taskView, 0, len(tasks))
+	for _, t := range tasks {
+		views = append(views, toTaskView(t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": views})
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	app, _ := AppFromContext(r.Context())
+	taskID, err := strconv.ParseInt(r.PathValue("task_id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid task_id")
+		return
+	}
+	cancelled, err := s.engine.CancelTask(r.Context(), app.AppID, taskID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task_id": strconv.FormatInt(taskID, 10), "cancelled": cancelled})
 }
 
 func (s *Server) handleTaskStats(w http.ResponseWriter, r *http.Request) {
@@ -579,10 +970,10 @@ func (s *Server) handleTaskStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats, err := s.analytics.TaskFunnel(r.Context(), app.AppID, taskID)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"task_id": taskID, "funnel": stats})
+	writeJSON(w, http.StatusOK, map[string]any{"task_id": strconv.FormatInt(taskID, 10), "funnel": stats})
 }
 
 func (s *Server) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
@@ -595,16 +986,79 @@ func (s *Server) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
 	since := time.Now().UTC().Add(-30 * 24 * time.Hour)
 	logs, err := s.analytics.MessageTrace(r.Context(), app.AppID, msgID, since)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"msg_id": msgID, "events": logs})
+	views := make([]deliveryLogView, 0, len(logs))
+	for _, l := range logs {
+		views = append(views, toDeliveryLogView(l))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"msg_id": strconv.FormatInt(msgID, 10), "events": views})
+}
+
+func (s *Server) writeDecodeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBodyTooLarge) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 1 MiB limit")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, "invalid json request body")
+}
+
+func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, logic.ErrValidation):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, logic.ErrAppDisabled):
+		writeJSONError(w, http.StatusForbidden, "application is disabled")
+	case errors.Is(err, storage.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "resource not found")
+	case errors.Is(err, storage.ErrConflict):
+		writeJSONError(w, http.StatusConflict, "resource already exists")
+	default:
+		slog.ErrorContext(r.Context(), "http request failed", "method", r.Method, "path", r.URL.Path, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(v)
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexInt64(v)
+	return nil
 }
 
 func decodeJSON(r *http.Request, dst any) error {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
 		return err
+	}
+	if len(raw) > maxRequestBodyBytes {
+		return errBodyTooLarge
 	}
 	if len(raw) == 0 {
 		return nil

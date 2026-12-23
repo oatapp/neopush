@@ -52,16 +52,39 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 	gw := gateway.New(gateway.Options{GatewayID: "gw-api"}, rt, eng)
 	eng.SetOnlinePusher(gw)
 
-	srv := New(st, eng, gw, sink, ring, idGen, nil)
+	const adminToken = "test-admin-secret-token"
+	srv := NewWithOptions(st, eng, gw, sink, ring, idGen, nil, Options{AdminToken: adminToken})
 	h := srv.Handler()
+	adminH := srv.AdminHandler()
 
-	// 1. Create app via POST /v1/apps.
+	// 0. Public listener must NOT expose admin routes or /metrics.
+	for _, path := range []string{"/v1/apps", "/v1/console/overview", "/metrics"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("public %s status = %d, want 404", path, rec.Code)
+		}
+	}
+
+	// 1. Admin listener requires valid Bearer token for /v1/apps.
 	appSecret := "secret_api_test_0123456789abcdef"
 	createBody, _ := json.Marshal(map[string]any{"app_key": "k_api", "app_secret": appSecret, "name": "API Demo"})
+
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/apps", bytes.NewReader(createBody)))
+	adminH.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/apps", bytes.NewReader(createBody)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin POST /v1/apps status = %d, want 401", rec.Code)
+	}
+
+	adminReq := httptest.NewRequest(http.MethodPost, "/v1/apps", bytes.NewReader(createBody))
+	adminReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rec = httptest.NewRecorder()
+	adminH.ServeHTTP(rec, adminReq)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /v1/apps status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"app_id":"`) {
+		t.Fatalf("expected stringified app_id in POST /v1/apps response, got %s", rec.Body.String())
 	}
 
 	// 2. Register device with HMAC auth.
@@ -72,6 +95,37 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 	h.ServeHTTP(rec, regReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/devices status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2b. Tampering with query string on signed GET must fail HMAC verification!
+	tamperedQueryReq := signedRequest(http.MethodGet, "/v1/devices?user_id=u1", "k_api", []byte(appSecret), "nonce-q1", nil)
+	tamperedQueryReq.URL.RawQuery = "user_id=u2"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, tamperedQueryReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered query string status = %d, want 401", rec.Code)
+	}
+
+	// 2c. Valid signed GET with query string succeeds.
+	validQueryReq := signedRequest(http.MethodGet, "/v1/devices?user_id=u1", "k_api", []byte(appSecret), "nonce-q2", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, validQueryReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("signed GET /v1/devices?user_id=u1 status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2d. Oversized request body (> 1 MiB) returns 413 Request Entity Too Large.
+	bigBody := bytes.Repeat([]byte("a"), maxRequestBodyBytes+10)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	bigReq := httptest.NewRequest(http.MethodPost, "/v1/push", bytes.NewReader(bigBody))
+	bigReq.Header.Set("X-App-Key", "k_api")
+	bigReq.Header.Set("X-Timestamp", ts)
+	bigReq.Header.Set("X-Nonce", "nonce-big")
+	bigReq.Header.Set("X-Signature", ComputeHMACSignature([]byte(appSecret), http.MethodPost, "/v1/push", ts, "nonce-big", bigBody))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, bigReq)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", rec.Code)
 	}
 
 	// 3. Reusing the exact same nonce MUST be rejected as replay!
@@ -94,7 +148,7 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 		t.Fatalf("POST /v1/auth/token = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Submit push and inspect funnel stats.
+	// 5. Submit push and inspect stringified task_id + funnel stats.
 	pushReq := signedRequest(http.MethodPost, "/v1/push", "k_api", []byte(appSecret), "nonce-3", map[string]any{
 		"target_type": "user",
 		"user_ids":    []string{"u1"},
@@ -105,8 +159,13 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST /v1/push = %d %s", rec.Code, rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"task_id":"`) {
+		t.Fatalf("expected stringified task_id in POST /v1/push response, got %s", rec.Body.String())
+	}
 	var pushResp logic.PushResult
-	_ = json.Unmarshal(rec.Body.Bytes(), &pushResp)
+	if err := json.Unmarshal(rec.Body.Bytes(), &pushResp); err != nil {
+		t.Fatalf("unmarshal pushResp: %v", err)
+	}
 	if pushResp.TaskID == 0 || pushResp.OfflineSent != 1 {
 		t.Fatalf("unexpected pushResp: %+v", pushResp)
 	}
@@ -119,7 +178,7 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 		t.Fatalf("GET stats = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Explicit unbind & GDPR deletion.
+	// 6. Explicit unbind & deletion.
 	unbindReq := signedRequest(http.MethodPost, "/v1/devices/d1/unbind", "k_api", []byte(appSecret), "nonce-5", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, unbindReq)
@@ -131,6 +190,33 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 	h.ServeHTTP(rec, delReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete device status = %d", rec.Code)
+	}
+
+	// 7. Liveness & readiness probes succeed on both public and admin listeners.
+	for _, path := range []string{"/livez", "/readyz"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, rec.Code)
+		}
+	}
+
+	// 8. Per-app QPS rate limit returns 429 Too Many Requests when exceeded.
+	limitedEnc, _ := ring.Encrypt([]byte("limited-secret-0123456789abcdef0"))
+	_, _ = st.CreateApp(ctx, storage.App{
+		AppID: idGen.NextID(), TenantID: 1, AppKey: "k_limited", AppSecretEnc: limitedEnc, Name: "Limited", QPSLimit: 1, Status: 1,
+	})
+	r1 := signedRequest(http.MethodGet, "/v1/tasks", "k_limited", []byte("limited-secret-0123456789abcdef0"), "qps-1", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, r1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first QPS request = %d, want 200", rec.Code)
+	}
+	r2 := signedRequest(http.MethodGet, "/v1/tasks", "k_limited", []byte("limited-secret-0123456789abcdef0"), "qps-2", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, r2)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second QPS request = %d, want 429", rec.Code)
 	}
 	_ = ctx
 }

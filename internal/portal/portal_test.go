@@ -1,0 +1,116 @@
+package portal
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/oatapp/neopush/internal/analytics"
+	"github.com/oatapp/neopush/internal/authn"
+	"github.com/oatapp/neopush/internal/authz"
+	"github.com/oatapp/neopush/internal/bus"
+	"github.com/oatapp/neopush/internal/config"
+	"github.com/oatapp/neopush/internal/dispatcher"
+	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/router"
+	"github.com/oatapp/neopush/internal/storage"
+	"github.com/oatapp/neopush/pkg/snowflake"
+)
+
+func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(64)
+	defer q.Close()
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("dd", 32)})
+	idGen, _ := snowflake.New(11)
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := logic.NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+	sessions := authn.NewMemorySessionStore()
+
+	// Seed two separate tenants and one app in each.
+	t1, _ := st.CreateTenant(ctx, storage.Tenant{TenantID: 10, Slug: "acme", Name: "Acme", Status: 1})
+	t2, _ := st.CreateTenant(ctx, storage.Tenant{TenantID: 20, Slug: "other", Name: "Other", Status: 1})
+	sec1Enc, _ := ring.Encrypt([]byte("initial-secret-t1-0123456789abcd"))
+	sec2Enc, _ := ring.Encrypt([]byte("initial-secret-t2-0123456789abcd"))
+	app1, _ := st.CreateApp(ctx, storage.App{AppID: 101, TenantID: t1.TenantID, AppKey: "acme_app", AppSecretEnc: sec1Enc, Name: "Acme App", Status: 1})
+	app2, _ := st.CreateApp(ctx, storage.App{AppID: 201, TenantID: t2.TenantID, AppKey: "other_app", AppSecretEnc: sec2Enc, Name: "Other App", Status: 1})
+
+	// Create portal user with RoleOwner in tenant 10 ONLY.
+	u, _ := st.UpsertTenantUser(ctx, storage.TenantUser{
+		UserID: 500, IdPIssuer: "https://idp.acme.test", IdPSubject: "sub-1", Email: "owner@acme.test", Status: 1,
+	})
+	_ = st.UpsertTenantMembership(ctx, storage.TenantMembership{TenantID: t1.TenantID, UserID: u.UserID, Role: authz.RoleOwner})
+	sess, _ := sessions.Create(ctx, authn.Session{Namespace: authn.NamespacePortal, SubjectID: u.UserID, Email: u.Email}, time.Hour, 4*time.Hour)
+	cookie := &http.Cookie{Name: authn.PortalCookieName, Value: sess.ID}
+
+	var invalidatedApp int64
+	svc := New(st, eng, sink, sessions, ring, idGen, nil, Options{
+		OnInvalidateSecret: func(appID int64) { invalidatedApp = appID },
+	})
+	h := svc.Handler()
+
+	// 1. Cross-tenant access to tenant 20 MUST fail with 403.
+	reqCrossTenant := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/20/apps", nil)
+	reqCrossTenant.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, reqCrossTenant)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant GET apps = %d, want 403", rec.Code)
+	}
+
+	// 2. Cross-tenant IDOR (tenant 10 URL + tenant 20's app_id 201) MUST return 404.
+	reqIDOR := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/"+strconv.FormatInt(app2.AppID, 10)+"/tasks", nil)
+	reqIDOR.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqIDOR)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("IDOR app access = %d, want 404", rec.Code)
+	}
+
+	// 3. Rotate app1 secret with grace period -> dual secrets both active + cache invalidated.
+	reqRotate := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/"+strconv.FormatInt(app1.AppID, 10)+"/secret/rotate", bytes.NewBufferString(`{"grace_period_sec":3600}`))
+	reqRotate.AddCookie(cookie)
+	reqRotate.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqRotate)
+	if rec.Code != http.StatusOK || invalidatedApp != app1.AppID {
+		t.Fatalf("rotate secret = %d body=%s invalidated=%d", rec.Code, rec.Body.String(), invalidatedApp)
+	}
+	secrets, err := eng.GetAppSecrets(ctx, app1.AppID)
+	if err != nil || len(secrets) != 2 {
+		t.Fatalf("expected 2 active secrets during rotation grace window, got %d err=%v", len(secrets), err)
+	}
+
+	// 4. Submit scheduled push via portal and cancel it.
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	pushBody := `{"target_type":"broadcast","schedule_at":"` + future + `","payload":{"title":"Portal","body":"Hello"}}`
+	reqPush := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/push", strings.NewReader(pushBody))
+	reqPush.AddCookie(cookie)
+	reqPush.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqPush)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("portal submit push = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var pushResp logic.PushResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &pushResp)
+
+	reqCancel := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/tasks/"+strconv.FormatInt(pushResp.TaskID, 10)+"/cancel", nil)
+	reqCancel.AddCookie(cookie)
+	reqCancel.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqCancel)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"cancelled":true`) {
+		t.Fatalf("portal cancel task = %d body=%s", rec.Code, rec.Body.String())
+	}
+}

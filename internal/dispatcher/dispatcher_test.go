@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -69,7 +70,11 @@ func TestWebPushVAPIDAndRFC8291MockHTTP(t *testing.T) {
 		},
 	})
 
-	d := NewDispatcher(false, Hooks{})
+	d := NewDispatcherWithOptions(Options{
+		DryRun:               false,
+		AllowCustomEndpoints: true,
+		HTTPClient:           srv.Client(),
+	})
 	res, err := d.Dispatch(ctx, Request{
 		AppID: 1, MsgID: 10, Vendor: "webpush", WebPushSub: subJSON,
 		Title: "Hi", Body: "Encrypted RFC 8291",
@@ -106,9 +111,14 @@ func TestAPNsInvalidTokenCleanupAndFCMRetry(t *testing.T) {
 	defer apnsSrv.Close()
 
 	var cleanedToken atomic.Value
-	d := NewDispatcher(false, Hooks{
-		OnInvalidToken: func(_ context.Context, _ int64, vendor, token string) {
-			cleanedToken.Store(vendor + ":" + token)
+	d := NewDispatcherWithOptions(Options{
+		DryRun:               false,
+		AllowCustomEndpoints: true,
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second},
+		Hooks: Hooks{
+			OnInvalidToken: func(_ context.Context, _ int64, vendor, token string) {
+				cleanedToken.Store(vendor + ":" + token)
+			},
 		},
 	})
 	d.baseBackoff = 5 * time.Millisecond
@@ -169,7 +179,11 @@ func TestHMSXiaomiAndDryRun(t *testing.T) {
 	}))
 	defer miSrv.Close()
 
-	d := NewDispatcher(true, Hooks{})
+	d := NewDispatcherWithOptions(Options{
+		DryRun:               true,
+		AllowCustomEndpoints: true,
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second},
+	})
 	resHMS, err := d.Dispatch(ctx, Request{
 		AppID: 1, MsgID: 13, Vendor: "hms", PushToken: "hms-tok", Title: "HMS", Body: "Ok",
 		Creds: VendorCredentials{HMS: &HMSConfig{AppID: "100", AccessToken: "t", Endpoint: hmsSrv.URL}},
@@ -190,5 +204,176 @@ func TestHMSXiaomiAndDryRun(t *testing.T) {
 	resDry, err := d.Dispatch(ctx, Request{AppID: 1, MsgID: 15, Vendor: "apns", PushToken: "tok", Title: "Dry", Body: "Run"})
 	if err != nil || !resDry.DryRun {
 		t.Fatalf("DryRun = (%+v, %v), want DryRun=true", resDry, err)
+	}
+}
+
+func TestDispatcherBlocksCustomEndpointsAndSSRFByDefault(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	p8PEM, vapidPub, vapidPriv := generateTestP256PEM(t)
+	uaKey, _ := ecdh.P256().GenerateKey(rand.Reader)
+	authSecret := make([]byte, 16)
+	_, _ = rand.Read(authSecret)
+
+	d := NewDispatcher(false, Hooks{})
+
+	if _, err := d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 20, Vendor: "apns", PushToken: "tok", Title: "T", Body: "B",
+		Creds: VendorCredentials{
+			APNs: &APNsConfig{
+				KeyID: "K", TeamID: "T", BundleID: "B", PrivateKey: p8PEM,
+				Endpoint: "http://169.254.169.254/latest/meta-data",
+			},
+		},
+	}); !IsFatal(err) {
+		t.Fatalf("expected Fatal error for custom APNs endpoint by default, got %v", err)
+	}
+
+	if _, err := d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 21, Vendor: "fcm", PushToken: "tok", Title: "T", Body: "B",
+		Creds: VendorCredentials{
+			FCM: &FCMConfig{
+				ProjectID: "p1", AccessToken: "tok",
+				Endpoint: "http://127.0.0.1:8080/internal",
+			},
+		},
+	}); !IsFatal(err) {
+		t.Fatalf("expected Fatal error for custom FCM endpoint by default, got %v", err)
+	}
+
+	subJSON, _ := json.Marshal(map[string]any{
+		"endpoint": "https://169.254.169.254/push/sub",
+		"keys": map[string]string{
+			"p256dh": base64.RawURLEncoding.EncodeToString(uaKey.PublicKey().Bytes()),
+			"auth":   base64.RawURLEncoding.EncodeToString(authSecret),
+		},
+	})
+	if _, err := d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 22, Vendor: "webpush", WebPushSub: subJSON, Title: "T", Body: "B",
+		Creds: VendorCredentials{
+			WebPush: &WebPushConfig{
+				Subject: "mailto:ops@neopush.dev", VAPIDPublicKey: vapidPub, VAPIDPrivateKey: vapidPriv,
+			},
+		},
+	}); !IsInvalidToken(err) {
+		t.Fatalf("expected InvalidToken error for SSRF webpush endpoint, got %v", err)
+	}
+}
+
+func TestFCMAndHMSOAuth2RefreshAndWebPushDeviceCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. FCM OAuth2 RS256 service account mint + 401 token-expired refresh retry.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	rsaPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+
+	var fcmTokenCalls atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fcmTokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok-` + string(rune('0'+n)) + `","expires_in":3600}`))
+	}))
+	defer oauthSrv.Close()
+
+	var fcmSendCalls atomic.Int32
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fcmSendCalls.Add(1) == 1 {
+			// Simulate expired access token on first call.
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"status":"UNAUTHENTICATED"}}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok-2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/p1/messages/refreshed"}`))
+	}))
+	defer fcmSrv.Close()
+
+	// 2. HMS OAuth2 client_credentials mint + 80200003 refresh retry.
+	var hmsTokenCalls atomic.Int32
+	hmsOAuthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hmsTokenCalls.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"hms-tok-` + string(rune('0'+n)) + `","expires_in":3600}`))
+	}))
+	defer hmsOAuthSrv.Close()
+
+	var hmsSendCalls atomic.Int32
+	hmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hmsSendCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":"80200003","msg":"OAuth Token Expired"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":"80000000","msg":"Success","requestId":"hms-ok"}`))
+	}))
+	defer hmsSrv.Close()
+
+	// 3. Web Push 410 Gone triggers OnInvalidDevice even when PushToken is empty.
+	wpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer wpSrv.Close()
+
+	var cleanedDevice atomic.Value
+	d := NewDispatcherWithOptions(Options{
+		DryRun:               false,
+		AllowCustomEndpoints: true,
+		HTTPClient:           &http.Client{Timeout: 5 * time.Second},
+		Hooks: Hooks{
+			OnInvalidDevice: func(_ context.Context, _ int64, deviceID, vendor string) {
+				cleanedDevice.Store(vendor + ":" + deviceID)
+			},
+		},
+	})
+	d.baseBackoff = 5 * time.Millisecond
+
+	saJSON, _ := json.Marshal(map[string]string{
+		"project_id":   "p1",
+		"client_email": "fcm@p1.iam.gserviceaccount.com",
+		"private_key":  rsaPEM,
+		"token_uri":    oauthSrv.URL,
+	})
+	resFCM, err := d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 30, DeviceID: "d-fcm", Vendor: "fcm", PushToken: "tok", Title: "OAuth", Body: "Refresh",
+		Creds: VendorCredentials{FCM: &FCMConfig{ServiceAccountJSON: string(saJSON), Endpoint: fcmSrv.URL}},
+	})
+	if err != nil || resFCM.VendorMsgID != "projects/p1/messages/refreshed" || fcmTokenCalls.Load() != 2 {
+		t.Fatalf("FCM OAuth refresh = (%+v, %v), tokenCalls=%d", resFCM, err, fcmTokenCalls.Load())
+	}
+
+	resHMS, err := d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 31, DeviceID: "d-hms", Vendor: "hms", PushToken: "tok", Title: "HMS", Body: "Refresh",
+		Creds: VendorCredentials{HMS: &HMSConfig{AppID: "100", ClientID: "cid", ClientSecret: "csec", TokenURL: hmsOAuthSrv.URL, Endpoint: hmsSrv.URL}},
+	})
+	if err != nil || resHMS.VendorMsgID != "hms-ok" || hmsTokenCalls.Load() != 2 {
+		t.Fatalf("HMS OAuth refresh = (%+v, %v), tokenCalls=%d", resHMS, err, hmsTokenCalls.Load())
+	}
+
+	_, vapidPub, vapidPriv := generateTestP256PEM(t)
+	uaKey, _ := ecdh.P256().GenerateKey(rand.Reader)
+	authSecret := make([]byte, 16)
+	_, _ = rand.Read(authSecret)
+	subJSON, _ := json.Marshal(map[string]any{
+		"endpoint": wpSrv.URL + "/sub",
+		"keys": map[string]string{
+			"p256dh": base64.RawURLEncoding.EncodeToString(uaKey.PublicKey().Bytes()),
+			"auth":   base64.RawURLEncoding.EncodeToString(authSecret),
+		},
+	})
+	_, err = d.Dispatch(ctx, Request{
+		AppID: 1, MsgID: 32, DeviceID: "dev-wp-1", Vendor: "webpush", WebPushSub: subJSON, Title: "Gone", Body: "Sub",
+		Creds: VendorCredentials{WebPush: &WebPushConfig{Subject: "mailto:ops@neopush.dev", VAPIDPublicKey: vapidPub, VAPIDPrivateKey: vapidPriv}},
+	})
+	if !IsInvalidToken(err) || cleanedDevice.Load() != "webpush:dev-wp-1" {
+		t.Fatalf("WebPush 410 cleanup failed: err=%v cleaned=%v", err, cleanedDevice.Load())
 	}
 }

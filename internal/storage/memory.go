@@ -48,37 +48,90 @@ type funnelKey struct {
 
 // MemoryStore is a thread-safe in-memory Store implementation for unit tests and zero-dependency development.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	appsByID     map[int64]App
-	appsByKey    map[string]int64
-	devices      map[appDeviceKey]Device
-	templates    map[templateKey]Template
-	tasks        map[int64]PushTask
-	tasksByBiz   map[appBizKey]int64
-	tzRuns       map[tzRunKey]TaskTimezoneRun
-	topics       map[topicKey]map[string]struct{}
-	userSeq      map[appUserKey]int64
-	inbox        map[appUserKey][]InboxMessage
-	logs         []DeliveryLog
-	nextLogID    int64
-	funnelCounts map[funnelKey]int64
+	mu               sync.RWMutex
+	tenantsByID      map[int64]Tenant
+	tenantsBySlug    map[string]int64
+	appsByID         map[int64]App
+	appsByKey        map[string]int64
+	devices          map[appDeviceKey]Device
+	templates        map[templateKey]Template
+	tasks            map[int64]PushTask
+	tasksByBiz       map[appBizKey]int64
+	tzRuns           map[tzRunKey]TaskTimezoneRun
+	topics           map[topicKey]map[string]struct{}
+	userSeq          map[appUserKey]int64
+	inbox            map[appUserKey][]InboxMessage
+	logs             []DeliveryLog
+	nextLogID        int64
+	funnelCounts     map[funnelKey]int64
+	webhookDLQ       []WebhookDeadLetter
+	nextDLQID        int64
+	adminsByID       map[int64]AdminUser
+	adminsByUsername map[string]int64
+	tenantUsersByID  map[int64]TenantUser
+	tenantUsersBySub map[tenantUserIssuerKey]int64
+	tenantMembers    map[tenantMemberKey]TenantMembership
+	auditLogs        []AuditLog
+	nextAuditID      int64
 }
 
-// NewMemoryStore initializes an empty MemoryStore.
+// NewMemoryStore initializes an empty MemoryStore seeded with default tenant 1.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		appsByID:     make(map[int64]App),
-		appsByKey:    make(map[string]int64),
-		devices:      make(map[appDeviceKey]Device),
-		templates:    make(map[templateKey]Template),
-		tasks:        make(map[int64]PushTask),
-		tasksByBiz:   make(map[appBizKey]int64),
-		tzRuns:       make(map[tzRunKey]TaskTimezoneRun),
-		topics:       make(map[topicKey]map[string]struct{}),
-		userSeq:      make(map[appUserKey]int64),
-		inbox:        make(map[appUserKey][]InboxMessage),
-		funnelCounts: make(map[funnelKey]int64),
+	now := time.Now().UTC()
+	defaultTenant := Tenant{
+		TenantID:  1,
+		Slug:      "default",
+		Name:      "Default Tenant",
+		Status:    1,
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
+	return &MemoryStore{
+		tenantsByID:      map[int64]Tenant{1: defaultTenant},
+		tenantsBySlug:    map[string]int64{"default": 1},
+		appsByID:         make(map[int64]App),
+		appsByKey:        make(map[string]int64),
+		devices:          make(map[appDeviceKey]Device),
+		templates:        make(map[templateKey]Template),
+		tasks:            make(map[int64]PushTask),
+		tasksByBiz:       make(map[appBizKey]int64),
+		tzRuns:           make(map[tzRunKey]TaskTimezoneRun),
+		topics:           make(map[topicKey]map[string]struct{}),
+		userSeq:          make(map[appUserKey]int64),
+		inbox:            make(map[appUserKey][]InboxMessage),
+		funnelCounts:     make(map[funnelKey]int64),
+		adminsByID:       make(map[int64]AdminUser),
+		adminsByUsername: make(map[string]int64),
+		tenantUsersByID:  make(map[int64]TenantUser),
+		tenantUsersBySub: make(map[tenantUserIssuerKey]int64),
+		tenantMembers:    make(map[tenantMemberKey]TenantMembership),
+	}
+}
+
+func cloneApp(a App) App {
+	a.AppSecretEnc = cloneBytes(a.AppSecretEnc)
+	a.AppSecretPrevEnc = cloneBytes(a.AppSecretPrevEnc)
+	a.VendorConfigsEnc = cloneBytes(a.VendorConfigsEnc)
+	a.WebhookSecretEnc = cloneBytes(a.WebhookSecretEnc)
+	if a.AppSecretPrevExpiresAt != nil {
+		ts := *a.AppSecretPrevExpiresAt
+		a.AppSecretPrevExpiresAt = &ts
+	}
+	return a
+}
+
+func cloneTask(t PushTask) PushTask {
+	t.TargetExpr = cloneBytes(t.TargetExpr)
+	t.Payload = cloneBytes(t.Payload)
+	if t.ScheduleAt != nil {
+		ts := *t.ScheduleAt
+		t.ScheduleAt = &ts
+	}
+	if t.LeaseUntil != nil {
+		ts := *t.LeaseUntil
+		t.LeaseUntil = &ts
+	}
+	return t
 }
 
 func cloneBytes(b []byte) []byte {
@@ -114,6 +167,9 @@ func (m *MemoryStore) CreateApp(_ context.Context, app App) (App, error) {
 		return App{}, fmt.Errorf("%w: duplicate app_key %q", ErrConflict, app.AppKey)
 	}
 	now := time.Now().UTC()
+	if app.TenantID <= 0 {
+		app.TenantID = 1
+	}
 	if app.QPSLimit <= 0 {
 		app.QPSLimit = 5000
 	}
@@ -122,13 +178,11 @@ func (m *MemoryStore) CreateApp(_ context.Context, app App) (App, error) {
 	}
 	app.CreatedAt = now
 	app.UpdatedAt = now
-	app.AppSecretEnc = cloneBytes(app.AppSecretEnc)
-	app.VendorConfigsEnc = cloneBytes(app.VendorConfigsEnc)
-	app.WebhookSecretEnc = cloneBytes(app.WebhookSecretEnc)
+	stored := cloneApp(app)
 
-	m.appsByID[app.AppID] = app
+	m.appsByID[app.AppID] = stored
 	m.appsByKey[app.AppKey] = app.AppID
-	return app, nil
+	return cloneApp(stored), nil
 }
 
 // GetAppByKey returns an enabled app matching appKey.
