@@ -24,8 +24,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-          go-version-file-latest-patch: true
+          go-version: '1.26.12'
           cache: true
 
       - name: Verify go.mod and formatting
@@ -103,8 +102,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-          go-version-file-latest-patch: true
+          go-version: '1.26.12'
           cache: true
 
       - name: Run integration tests
