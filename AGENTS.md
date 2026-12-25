@@ -44,7 +44,8 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 make test              # 运行全部单元测试（-race -shuffle=on）
 make test-integration  # 在真实 PostgreSQL/Redis 上运行 integration 测试
 make vet               # 静态检查
-make build             # 编译 bin/neopush 与 bin/neopush-bench
+make build             # 编译 bin/neopush
+make build-bench       # 编译 bin/neopush-bench
 make docker-up         # 启动本地 PostgreSQL + Redis
 make sqlc              # 按 sqlc.yaml 重新生成 internal/storage/db 代码
 ```

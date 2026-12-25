@@ -13,6 +13,30 @@ let seq = 1;
 let lastInboxSeq = 0;
 let firstAppId = "";
 
+function initTheme() {
+  const saved = localStorage.getItem("neopush-theme");
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const theme = saved || (prefersDark ? "dark" : "light");
+  document.documentElement.dataset.theme = theme;
+  const btn = document.getElementById("btn-theme");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("neopush-theme", next);
+    });
+  }
+}
+
+function setStatusBadge(online) {
+  const badge = document.getElementById("status-badge");
+  badge.className = `badge ${online ? "badge-success" : "badge-destructive"}`;
+  const dot = document.createElement("span");
+  dot.className = "status-dot";
+  const text = document.createTextNode(online ? "Online" : "Disconnected");
+  badge.replaceChildren(dot, text);
+}
+
 function logTo(id, msg) {
   const el = document.getElementById(id);
   const ts = new Date().toISOString().slice(11, 23);
@@ -85,62 +109,84 @@ async function refreshOverview() {
     const resp = await fetch("/healthz");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    document.getElementById("status-badge").textContent = "Online";
+    setStatusBadge(true);
     document.getElementById("m-conns").textContent = data.active_connections ?? 0;
 
     const tbody = document.getElementById("apps-body");
     tbody.replaceChildren();
-    for (const a of data.apps || []) {
+    const apps = data.apps || [];
+    if (apps.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.className = "empty-cell";
+      td.textContent = "No applications reported.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const a of apps) {
       const appIdStr = String(a.app_id ?? "");
       if (!firstAppId && appIdStr) firstAppId = appIdStr;
       const tr = document.createElement("tr");
-      for (const val of [appIdStr, String(a.app_key ?? ""), String(a.name ?? ""), String(a.device_count ?? 0)]) {
+      const cols = [
+        { val: appIdStr, mono: true },
+        { val: String(a.app_key ?? ""), mono: true },
+        { val: String(a.name ?? ""), mono: false },
+        { val: String(a.device_count ?? 0), mono: false },
+      ];
+      for (const col of cols) {
         const td = document.createElement("td");
-        td.textContent = val;
+        if (col.mono) td.className = "mono";
+        td.textContent = col.val;
         tr.appendChild(td);
       }
       tbody.appendChild(tr);
     }
   } catch (err) {
-    document.getElementById("status-badge").textContent = "Disconnected";
+    setStatusBadge(false);
   }
 }
 
 document.getElementById("btn-connect").addEventListener("click", async () => {
-  const userId = document.getElementById("ws-user").value.trim();
-  const deviceId = document.getElementById("ws-device").value.trim();
-  await signedFetch("POST", "/v1/devices", { device_id: deviceId, user_id: userId, platform: "web", vendor: "none" });
-  const tokRes = await signedFetch("POST", "/v1/auth/token", { user_id: userId, device_id: deviceId });
-  if (!tokRes.token) {
-    logTo("ws-log", `Token mint failed: ${JSON.stringify(tokRes)}`);
-    return;
-  }
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  if (ws) ws.close();
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.binaryType = "arraybuffer";
-  ws.onopen = () => {
-    const appId = document.getElementById("app-id").value.trim() || firstAppId;
-    logTo("ws-log", "WS opened, sending AUTH_REQ...");
-    ws.send(encodeFrame(CMD.AUTH_REQ, {
-      app_id: String(appId),
-      token: tokRes.token,
-      device_id: deviceId,
-      platform: "web",
-      last_inbox_seq: lastInboxSeq,
-    }));
-  };
-  ws.onmessage = (ev) => {
-    const f = decodeFrame(ev.data);
-    logTo("ws-log", `RECV cmd=0x${f.cmd.toString(16)} ${JSON.stringify(f.body)}`);
-    if (f.cmd === CMD.PUSH && f.body) {
-      if (f.body.inbox_seq > lastInboxSeq) lastInboxSeq = f.body.inbox_seq;
-      ws.send(encodeFrame(CMD.PUSH_ACK, { msg_ids: [String(f.body.msg_id)], max_inbox_seq: lastInboxSeq }));
-      ws.send(encodeFrame(CMD.RECEIPT, { msg_id: String(f.body.msg_id), task_id: String(f.body.task_id), event_type: "displayed", timestamp_ms: Date.now() }));
-      refreshOverview();
+  try {
+    const userId = document.getElementById("ws-user").value.trim();
+    const deviceId = document.getElementById("ws-device").value.trim();
+    await signedFetch("POST", "/v1/devices", { device_id: deviceId, user_id: userId, platform: "web", vendor: "none" });
+    const tokRes = await signedFetch("POST", "/v1/auth/token", { user_id: userId, device_id: deviceId });
+    if (!tokRes.token) {
+      logTo("ws-log", `Token mint failed: ${JSON.stringify(tokRes)}`);
+      return;
     }
-  };
-  ws.onclose = () => logTo("ws-log", "WS closed.");
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    if (ws) ws.close();
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      const appId = document.getElementById("app-id").value.trim() || firstAppId;
+      logTo("ws-log", "WS opened, sending AUTH_REQ...");
+      ws.send(encodeFrame(CMD.AUTH_REQ, {
+        app_id: String(appId),
+        token: tokRes.token,
+        device_id: deviceId,
+        platform: "web",
+        last_inbox_seq: lastInboxSeq,
+      }));
+    };
+    ws.onmessage = (ev) => {
+      const f = decodeFrame(ev.data);
+      logTo("ws-log", `RECV cmd=0x${f.cmd.toString(16)} ${JSON.stringify(f.body)}`);
+      if (f.cmd === CMD.PUSH && f.body) {
+        if (f.body.inbox_seq > lastInboxSeq) lastInboxSeq = f.body.inbox_seq;
+        ws.send(encodeFrame(CMD.PUSH_ACK, { msg_ids: [String(f.body.msg_id)], max_inbox_seq: lastInboxSeq }));
+        ws.send(encodeFrame(CMD.RECEIPT, { msg_id: String(f.body.msg_id), task_id: String(f.body.task_id), event_type: "displayed", timestamp_ms: Date.now() }));
+        refreshOverview();
+      }
+    };
+    ws.onclose = () => logTo("ws-log", "WS closed.");
+  } catch (err) {
+    logTo("ws-log", `Error: ${err.message}`);
+  }
 });
 
 document.getElementById("btn-sync").addEventListener("click", () => {
@@ -152,19 +198,24 @@ document.getElementById("btn-sync").addEventListener("click", () => {
 });
 
 document.getElementById("btn-send").addEventListener("click", async () => {
-  const targetType = document.getElementById("push-target-type").value;
-  const target = document.getElementById("push-target").value.trim();
-  const payload = {
-    title: document.getElementById("push-title").value,
-    body: document.getElementById("push-body").value,
-  };
-  const body = { target_type: targetType, payload };
-  if (targetType === "user") body.user_ids = [target];
-  if (targetType === "topic") body.topic = target;
-  const res = await signedFetch("POST", "/v1/push", body);
-  logTo("api-log", JSON.stringify(res));
-  refreshOverview();
+  try {
+    const targetType = document.getElementById("push-target-type").value;
+    const target = document.getElementById("push-target").value.trim();
+    const payload = {
+      title: document.getElementById("push-title").value,
+      body: document.getElementById("push-body").value,
+    };
+    const body = { target_type: targetType, payload };
+    if (targetType === "user") body.user_ids = [target];
+    if (targetType === "topic") body.topic = target;
+    const res = await signedFetch("POST", "/v1/push", body);
+    logTo("api-log", JSON.stringify(res));
+    refreshOverview();
+  } catch (err) {
+    logTo("api-log", `Error: ${err.message}`);
+  }
 });
 
+initTheme();
 refreshOverview();
 setInterval(refreshOverview, 3000);

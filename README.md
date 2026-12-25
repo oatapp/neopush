@@ -14,7 +14,7 @@ NeoPush is a modular Go multi-platform push notification service supporting **We
 ## Quick Start (Single Binary, Zero External Dependencies)
 
 ```bash
-# Build server and benchmark CLI
+# Build server
 make build
 
 # Run in all-in-one mode with in-memory storage/router and built-in demo app
@@ -67,7 +67,8 @@ make test              # Unit tests with -race -shuffle=on
 make vet               # Static checks
 make test-integration  # Integration tests against real PG/Redis (set NEOPUSH_TEST_POSTGRES_DSN & NEOPUSH_TEST_REDIS_ADDR)
 
-# Run built-in load benchmark against a running server
+# Build and run built-in load benchmark against a running server
+make build-bench
 ./bin/neopush-bench --url=http://127.0.0.1:8080 --conns=100 --pushes=200
 ```
 

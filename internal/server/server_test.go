@@ -220,3 +220,81 @@ func TestServerHMACReplayDevicesPushAndStats(t *testing.T) {
 	}
 	_ = ctx
 }
+
+func TestServerMountPublicAndAdminWithUI(t *testing.T) {
+	t.Parallel()
+
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("dd", 32)})
+	idGen, _ := snowflake.New(3)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(16)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := logic.NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+
+	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("dev-ui:" + r.URL.Path))
+	})
+	portalMux := http.NewServeMux()
+	portalMux.HandleFunc("GET /portal", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/portal/", http.StatusFound)
+	})
+	portalMux.HandleFunc("GET /portal/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("portal-ui"))
+	})
+	portalMux.HandleFunc("POST /portal/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("POST /admin/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := New(st, eng, nil, sink, ring, idGen, ui)
+	// Must not panic when mounting methodless subtrees alongside UI handler on "/".
+	srv.MountPublicHandler("/portal/", portalMux)
+	srv.MountPublicHandler("/portal", portalMux)
+	srv.MountAdminHandler("/admin/", adminMux)
+	srv.MountAdminHandler("/admin", adminMux)
+
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "dev-ui:/" {
+		t.Fatalf("GET / = %d %q, want 200 dev-ui:/", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST / = %d Allow=%q, want 405 GET, HEAD", rec.Code, rec.Header().Get("Allow"))
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/portal", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/portal/" {
+		t.Fatalf("GET /portal = %d loc=%q, want 302 /portal/", rec.Code, rec.Header().Get("Location"))
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/portal/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "portal-ui" {
+		t.Fatalf("GET /portal/ = %d %q, want 200 portal-ui", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/portal/v1/auth/logout", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /portal/v1/auth/logout = %d, want 204", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/v1/auth/login", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/v1/auth/login = %d, want 200", rec.Code)
+	}
+}

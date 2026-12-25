@@ -2,6 +2,35 @@ let csrfToken = "";
 let currentTenantId = "";
 let currentAppId = "";
 
+function initTheme() {
+  const saved = localStorage.getItem("neopush-theme");
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  document.documentElement.dataset.theme = saved || (prefersDark ? "dark" : "light");
+  const btn = document.getElementById("btn-theme");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("neopush-theme", next);
+    });
+  }
+}
+
+function makeBadge(text, variant) {
+  const span = document.createElement("span");
+  span.className = `badge ${variant}`;
+  span.textContent = text;
+  return span;
+}
+
+function taskStatusVariant(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "completed" || s === "done" || s === "sent") return "badge-success";
+  if (s === "failed" || s === "canceled" || s === "cancelled") return "badge-destructive";
+  if (s === "pending" || s === "running" || s === "scheduled") return "badge-warn";
+  return "badge-outline";
+}
+
 async function api(method, path, body) {
   const headers = { "Content-Type": "application/json" };
   if (csrfToken && method !== "GET") headers["X-CSRF-Token"] = csrfToken;
@@ -32,13 +61,43 @@ async function loadTasks() {
   const data = await api("GET", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/tasks`);
   const tbody = document.getElementById("tasks-body");
   tbody.replaceChildren();
-  for (const t of data.tasks || []) {
+  const tasks = data.tasks || [];
+  if (tasks.length === 0) {
     const tr = document.createElement("tr");
-    for (const val of [t.task_id, t.target_type, t.qos, t.status, t.created_at]) {
-      const td = document.createElement("td");
-      td.textContent = String(val ?? "");
-      tr.appendChild(td);
-    }
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "empty-cell";
+    td.textContent = "No push tasks yet.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const t of tasks) {
+    const tr = document.createElement("tr");
+
+    const tdId = document.createElement("td");
+    tdId.className = "mono";
+    tdId.textContent = String(t.task_id ?? "");
+    tr.appendChild(tdId);
+
+    const tdTarget = document.createElement("td");
+    tdTarget.textContent = String(t.target_type ?? "");
+    tr.appendChild(tdTarget);
+
+    const tdQos = document.createElement("td");
+    tdQos.appendChild(makeBadge(`QoS ${t.qos ?? 0}`, "badge-outline"));
+    tr.appendChild(tdQos);
+
+    const tdStatus = document.createElement("td");
+    const statusText = String(t.status ?? "");
+    tdStatus.appendChild(makeBadge(statusText, taskStatusVariant(statusText)));
+    tr.appendChild(tdStatus);
+
+    const tdCreated = document.createElement("td");
+    tdCreated.className = "mono";
+    tdCreated.textContent = String(t.created_at ?? "");
+    tr.appendChild(tdCreated);
+
     tbody.appendChild(tr);
   }
 }
@@ -58,13 +117,15 @@ async function initPortal() {
   document.getElementById("portal-user").textContent = me.email || me.name || me.user_id;
   document.getElementById("sso-card").classList.add("hidden");
   document.getElementById("portal-main").classList.remove("hidden");
+  document.getElementById("btn-logout").classList.remove("hidden");
   const tenants = me.tenants || [];
   setOptions("sel-tenant", tenants, t => t.tenant_id, t => `${t.name} [${t.role}]`);
   currentTenantId = tenants[0]?.tenant_id || "";
   await loadApps();
 }
 
-document.getElementById("btn-sso").addEventListener("click", () => {
+document.getElementById("sso-form").addEventListener("submit", (e) => {
+  e.preventDefault();
   const slug = document.getElementById("sso-tenant").value.trim();
   const q = slug ? `?tenant=${encodeURIComponent(slug)}` : "";
   location.href = `/portal/v1/auth/login${q}`;
@@ -81,34 +142,46 @@ document.getElementById("sel-app").addEventListener("change", async (e) => {
 });
 
 document.getElementById("btn-push").addEventListener("click", async () => {
-  const targetType = document.getElementById("p-type").value;
-  const target = document.getElementById("p-target").value.trim();
-  const body = {
-    target_type: targetType,
-    payload: {
-      title: document.getElementById("p-title").value,
-      body: document.getElementById("p-body").value,
-    },
-  };
-  if (targetType === "user") body.user_ids = [target];
-  if (targetType === "topic") body.topic = target;
-  const res = await api("POST", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/push`, body);
-  document.getElementById("push-out").textContent = JSON.stringify(res, null, 2);
-  await loadTasks();
+  try {
+    const targetType = document.getElementById("p-type").value;
+    const target = document.getElementById("p-target").value.trim();
+    const body = {
+      target_type: targetType,
+      payload: {
+        title: document.getElementById("p-title").value,
+        body: document.getElementById("p-body").value,
+      },
+    };
+    if (targetType === "user") body.user_ids = [target];
+    if (targetType === "topic") body.topic = target;
+    const res = await api("POST", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/push`, body);
+    document.getElementById("push-out").textContent = JSON.stringify(res, null, 2);
+    await loadTasks();
+  } catch (err) {
+    document.getElementById("push-out").textContent = `Send failed: ${err.message}`;
+  }
 });
 
 document.getElementById("btn-wh").addEventListener("click", async () => {
-  const res = await api("PUT", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/webhook`, {
-    webhook_url: document.getElementById("wh-url").value.trim(),
-    webhook_secret: document.getElementById("wh-secret").value,
-  });
-  document.getElementById("wh-secret").value = "";
-  document.getElementById("sec-out").textContent = JSON.stringify(res, null, 2);
+  try {
+    const res = await api("PUT", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/webhook`, {
+      webhook_url: document.getElementById("wh-url").value.trim(),
+      webhook_secret: document.getElementById("wh-secret").value,
+    });
+    document.getElementById("wh-secret").value = "";
+    document.getElementById("sec-out").textContent = JSON.stringify(res, null, 2);
+  } catch (err) {
+    document.getElementById("sec-out").textContent = `Save webhook failed: ${err.message}`;
+  }
 });
 
 document.getElementById("btn-rot-secret").addEventListener("click", async () => {
-  const res = await api("POST", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/secret/rotate`, { grace_period_sec: 86400 });
-  document.getElementById("sec-out").textContent = `New Secret (copy once): ${res.app_secret}\nPrevious expires: ${res.prev_expires_at}`;
+  try {
+    const res = await api("POST", `/portal/v1/tenants/${currentTenantId}/apps/${currentAppId}/secret/rotate`, { grace_period_sec: 86400 });
+    document.getElementById("sec-out").textContent = `New Secret (copy once): ${res.app_secret}\nPrevious expires: ${res.prev_expires_at}`;
+  } catch (err) {
+    document.getElementById("sec-out").textContent = `Rotate secret failed: ${err.message}`;
+  }
 });
 
 document.getElementById("btn-logout").addEventListener("click", async () => {
@@ -116,4 +189,5 @@ document.getElementById("btn-logout").addEventListener("click", async () => {
   location.reload();
 });
 
+initTheme();
 initPortal().catch(() => {});

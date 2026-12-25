@@ -1,4 +1,4 @@
-.PHONY: test test-integration vet fmt build tidy docker-up docker-down sqlc bench
+.PHONY: test test-integration vet fmt build build-bench tidy docker-up docker-down sqlc
 
 BINARY := bin/neopush
 BENCH_BINARY := bin/neopush-bench
@@ -22,6 +22,9 @@ tidy:
 build:
 	mkdir -p bin
 	go build -o $(BINARY) ./cmd/neopush
+
+build-bench:
+	mkdir -p bin
 	go build -o $(BENCH_BINARY) ./cmd/bench
 
 docker-up:

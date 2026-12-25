@@ -235,7 +235,16 @@ func (s *Server) registerRoutes() {
 	}
 
 	if s.uiHandler != nil {
-		s.mux.Handle("GET /", s.uiHandler)
+		// Register on methodless "/" so methodless sub-mux mounts like "/portal/"
+		// do not conflict under Go 1.22+ ServeMux precedence rules.
+		s.mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+				return
+			}
+			s.uiHandler.ServeHTTP(w, r)
+		}))
 	}
 }
 

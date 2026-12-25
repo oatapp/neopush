@@ -8,59 +8,179 @@
 </head>
 <body>
   <header class="topbar">
-    <h1>NeoPush Admin Dashboard</h1>
-    <div id="admin-user">Not signed in</div>
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+          </svg>
+        </span>
+        <h1>NeoPush</h1>
+        <span class="badge badge-outline">Admin</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="admin-user" class="user-pill">Not signed in</span>
+        <button id="btn-logout" type="button" class="secondary btn-sm hidden">Sign Out</button>
+        <button id="btn-theme" type="button" class="btn-icon" aria-label="Toggle color theme" title="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+        </button>
+      </div>
+    </div>
   </header>
+
   <main class="container">
-    <section id="login-card" class="card">
-      <h2>Platform Operator Sign In</h2>
-      <label>Username <input id="username" autocomplete="username" /></label>
-      <label>Password <input id="password" type="password" autocomplete="current-password" /></label>
-      <button id="btn-login">Sign In</button>
-      <p id="login-err" class="err"></p>
+    <section id="login-card" class="card auth-wrap">
+      <div class="card-header">
+        <h2 class="card-title">Platform Operator Sign In</h2>
+        <p class="card-description">Enter your operator credentials to manage tenants, applications, and master keys.</p>
+      </div>
+      <form id="login-form" class="field-stack">
+        <label>Username
+          <input id="username" autocomplete="username" placeholder="admin" required />
+        </label>
+        <label>Password
+          <input id="password" type="password" autocomplete="current-password" placeholder="Enter password" required />
+        </label>
+        <div class="actions">
+          <button id="btn-login" type="submit" class="btn-full">Sign In</button>
+        </div>
+      </form>
+      <p id="login-err" class="err" role="alert"></p>
     </section>
 
-    <section id="dash" class="hidden">
+    <section id="dash" class="dash-stack hidden">
+      <div class="page-header">
+        <div>
+          <h2 class="page-title">Platform Overview</h2>
+          <p class="page-description">Monitor cluster usage, provision tenants and applications, and rotate encryption keys.</p>
+        </div>
+      </div>
+
       <div class="grid">
-        <div class="card"><div class="label">Tenants</div><div class="val" id="stat-tenants">0</div></div>
-        <div class="card"><div class="label">Apps</div><div class="val" id="stat-apps">0</div></div>
-        <div class="card"><div class="label">Active WS</div><div class="val" id="stat-conns">0</div></div>
-        <div class="card"><div class="label">Webhook DLQ</div><div class="val" id="stat-dlq">0</div></div>
+        <div class="card stat-card">
+          <div class="label">Tenants</div>
+          <div class="val" id="stat-tenants">0</div>
+        </div>
+        <div class="card stat-card">
+          <div class="label">Applications</div>
+          <div class="val" id="stat-apps">0</div>
+        </div>
+        <div class="card stat-card">
+          <div class="label">Active WebSockets</div>
+          <div class="val" id="stat-conns">0</div>
+        </div>
+        <div class="card stat-card">
+          <div class="label">Webhook DLQ</div>
+          <div class="val" id="stat-dlq">0</div>
+        </div>
       </div>
 
       <div class="two-col">
         <section class="card">
-          <h2>Create Tenant</h2>
-          <label>Slug <input id="t-slug" placeholder="acme" /></label>
-          <label>Name <input id="t-name" placeholder="Acme Corp" /></label>
-          <button id="btn-create-tenant">Create Tenant</button>
+          <div class="card-header">
+            <h3 class="card-title">Create Tenant</h3>
+            <p class="card-description">Provision an isolated tenant namespace for multi-app management.</p>
+          </div>
+          <div class="field-stack">
+            <label>Slug
+              <input id="t-slug" placeholder="acme" />
+            </label>
+            <label>Name
+              <input id="t-name" placeholder="Acme Corp" />
+            </label>
+          </div>
+          <div class="actions">
+            <button id="btn-create-tenant" type="button">Create Tenant</button>
+          </div>
         </section>
+
         <section class="card">
-          <h2>Create App</h2>
-          <label>Tenant ID <input id="a-tenant" value="1" /></label>
-          <label>App Key <input id="a-key" placeholder="acme_prod" /></label>
-          <label>Name <input id="a-name" placeholder="Acme Prod" /></label>
-          <button id="btn-create-app">Create App</button>
+          <div class="card-header">
+            <h3 class="card-title">Create Application</h3>
+            <p class="card-description">Generate a new app key and one-time HMAC app secret under a tenant.</p>
+          </div>
+          <div class="field-stack">
+            <label>Tenant ID
+              <input id="a-tenant" value="1" />
+            </label>
+            <label>App Key
+              <input id="a-key" placeholder="acme_prod" />
+            </label>
+            <label>Name
+              <input id="a-name" placeholder="Acme Prod" />
+            </label>
+          </div>
+          <div class="actions">
+            <button id="btn-create-app" type="button">Create App</button>
+          </div>
+          <div class="log-label">Generated Credentials</div>
           <pre id="app-secret-out" class="log"></pre>
         </section>
       </div>
 
       <section class="card">
-        <h2>Tenants</h2>
-        <table><thead><tr><th>Tenant ID</th><th>Slug</th><th>Name</th><th>SSO</th><th>Status</th></tr></thead><tbody id="tenants-body"></tbody></table>
+        <div class="card-header">
+          <h3 class="card-title">Tenants</h3>
+          <p class="card-description">Registered platform tenants and SSO configuration status.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tenant ID</th>
+                <th>Slug</th>
+                <th>Name</th>
+                <th>SSO</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="tenants-body"></tbody>
+          </table>
+        </div>
       </section>
+
       <section class="card">
-        <h2>Applications</h2>
-        <table><thead><tr><th>App ID</th><th>Tenant ID</th><th>App Key</th><th>Name</th><th>QPS</th><th>Status</th></tr></thead><tbody id="apps-body"></tbody></table>
+        <div class="card-header">
+          <h3 class="card-title">Applications</h3>
+          <p class="card-description">Applications across all tenants with QPS limits and status.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>App ID</th>
+                <th>Tenant ID</th>
+                <th>App Key</th>
+                <th>Name</th>
+                <th>QPS</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="apps-body"></tbody>
+          </table>
+        </div>
       </section>
+
       <section class="card">
-        <h2>Operations</h2>
-        <button id="btn-rotate">Rotate Master Key Ciphertexts</button>
-        <button id="btn-logout" class="secondary">Sign Out</button>
+        <div class="card-header">
+          <h3 class="card-title">Security Operations</h3>
+          <p class="card-description">Re-encrypt stored vendor secrets, app secrets, and webhook keys with the active master key version.</p>
+        </div>
+        <div class="actions">
+          <button id="btn-rotate" type="button">Rotate Master Key Ciphertexts</button>
+        </div>
+        <div class="log-label">Operation Output</div>
         <pre id="ops-log" class="log"></pre>
       </section>
     </section>
   </main>
+
   <script src="app.js"></script>
 </body>
 </html>
