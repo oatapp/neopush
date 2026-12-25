@@ -1,22 +1,43 @@
 // Package web embeds NeoPush's static management UI bundles (Admin Dashboard, Tenant Portal, and local Dev Console)
-// with strict Content-Security-Policy headers.
+// with a shared design-system kit and strict Content-Security-Policy headers.
 package web
 
 import (
 	"embed"
+	"errors"
 	"io/fs"
 	"net/http"
 )
 
-//go:embed static/* admin/* portal/*
+//go:embed shared/* static/* admin/* portal/*
 var embeddedAssets embed.FS
 
+type layeredFS struct {
+	primary  fs.FS
+	fallback fs.FS
+}
+
+func (l layeredFS) Open(name string) (fs.File, error) {
+	f, err := l.primary.Open(name)
+	if err == nil {
+		return f, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return l.fallback.Open(name)
+	}
+	return nil, err
+}
+
 func subHandler(dir string) http.Handler {
-	sub, err := fs.Sub(embeddedAssets, dir)
+	primary, err := fs.Sub(embeddedAssets, dir)
 	if err != nil {
 		panic("web: embed subfs " + dir + ": " + err.Error())
 	}
-	fileServer := http.FileServer(http.FS(sub))
+	shared, err := fs.Sub(embeddedAssets, "shared")
+	if err != nil {
+		panic("web: embed subfs shared: " + err.Error())
+	}
+	fileServer := http.FileServer(http.FS(layeredFS{primary: primary, fallback: shared}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

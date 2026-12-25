@@ -108,6 +108,12 @@ func (s *Service) registerRoutes() {
 	s.mux.HandleFunc("PUT /portal/v1/tenants/{tenant_id}/apps/{app_id}/webhook", s.requireTenantRole(authz.RoleOperator, s.handleUpdateWebhook))
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/templates", s.requireTenantRole(authz.RoleOperator, s.handleUpsertTemplate))
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/push", s.requireTenantRole(authz.RoleOperator, s.handleSubmitPush))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/overview", s.requireTenantRole(authz.RoleViewer, s.handleAppOverview))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices", s.requireTenantRole(authz.RoleViewer, s.handleListDevices))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices", s.requireTenantRole(authz.RoleOperator, s.handleRegisterDevice))
+	s.mux.HandleFunc("DELETE /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices/{device_id}", s.requireTenantRole(authz.RoleOperator, s.handleDeleteDevice))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/topics/subscribe", s.requireTenantRole(authz.RoleOperator, s.handleSubscribeTopics))
+	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/topics/unsubscribe", s.requireTenantRole(authz.RoleOperator, s.handleUnsubscribeTopics))
 	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks", s.requireTenantRole(authz.RoleViewer, s.handleListTasks))
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks/{task_id}/cancel", s.requireTenantRole(authz.RoleOperator, s.handleCancelTask))
 	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/tasks/{task_id}/stats", s.requireTenantRole(authz.RoleViewer, s.handleTaskStats))
@@ -648,15 +654,264 @@ func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		out = append(out, map[string]any{
 			"task_id":          strconv.FormatInt(t.TaskID, 10),
 			"app_id":           strconv.FormatInt(t.AppID, 10),
+			"biz_msg_id":       t.BizMsgID,
 			"target_type":      t.TargetType,
+			"target_expr":      t.TargetExpr,
+			"template_code":    t.TemplateCode,
+			"payload":          t.Payload,
 			"qos":              t.QoS,
+			"collapse_key":     t.CollapseKey,
+			"ttl_sec":          t.TTLSec,
+			"rate_limit_qps":   t.RateLimitQPS,
 			"status":           t.Status,
 			"schedule_at":      t.ScheduleAt,
 			"respect_timezone": t.RespectTimezone,
 			"created_at":       t.CreatedAt,
+			"updated_at":       t.UpdatedAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
+}
+
+func toPortalDeviceMap(d storage.Device) map[string]any {
+	return map[string]any{
+		"app_id":         strconv.FormatInt(d.AppID, 10),
+		"device_id":      d.DeviceID,
+		"user_id":        d.UserID,
+		"platform":       d.Platform,
+		"vendor":         d.Vendor,
+		"push_token":     d.PushToken,
+		"web_push_sub":   d.WebPushSub,
+		"tags":           d.Tags,
+		"locale":         d.Locale,
+		"timezone":       d.Timezone,
+		"app_version":    d.AppVersion,
+		"dnd_start_min":  d.DNDStartMin,
+		"dnd_end_min":    d.DNDEndMin,
+		"status":         d.Status,
+		"last_active_at": d.LastActiveAt,
+		"created_at":     d.CreatedAt,
+		"updated_at":     d.UpdatedAt,
+	}
+}
+
+func (s *Service) handleAppOverview(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 20)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	devs, err := s.store.ListActiveDevicesByApp(r.Context(), app.AppID, "", 100)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	funnelTotals := map[string]int64{
+		"accepted":   0,
+		"dispatched": 0,
+		"delivered":  0,
+		"displayed":  0,
+		"clicked":    0,
+		"failed":     0,
+		"revoked":    0,
+	}
+	recentTasks := make([]map[string]any, 0, len(tasks))
+	for _, t := range tasks {
+		if s.analytics != nil {
+			if st, err := s.analytics.TaskFunnel(r.Context(), app.AppID, t.TaskID); err == nil {
+				for _, k := range []string{"accepted", "dispatched", "delivered", "displayed", "clicked", "failed", "revoked"} {
+					funnelTotals[k] += st[k]
+				}
+			}
+		}
+		recentTasks = append(recentTasks, map[string]any{
+			"task_id":          strconv.FormatInt(t.TaskID, 10),
+			"app_id":           strconv.FormatInt(t.AppID, 10),
+			"biz_msg_id":       t.BizMsgID,
+			"target_type":      t.TargetType,
+			"target_expr":      t.TargetExpr,
+			"template_code":    t.TemplateCode,
+			"payload":          t.Payload,
+			"qos":              t.QoS,
+			"collapse_key":     t.CollapseKey,
+			"ttl_sec":          t.TTLSec,
+			"rate_limit_qps":   t.RateLimitQPS,
+			"status":           t.Status,
+			"schedule_at":      t.ScheduleAt,
+			"respect_timezone": t.RespectTimezone,
+			"created_at":       t.CreatedAt,
+			"updated_at":       t.UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_count":  len(devs),
+		"task_count":    len(tasks),
+		"funnel_totals": funnelTotals,
+		"recent_tasks":  recentTasks,
+	})
+}
+
+func (s *Service) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	userID := r.URL.Query().Get("user_id")
+	var (
+		devs []storage.Device
+		err  error
+	)
+	if userID != "" {
+		devs, err = s.store.ListActiveDevicesByUser(r.Context(), app.AppID, userID)
+	} else {
+		lastID := r.URL.Query().Get("after")
+		devs, err = s.store.ListActiveDevicesByApp(r.Context(), app.AppID, lastID, 100)
+	}
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(devs))
+	for _, d := range devs {
+		out = append(out, toPortalDeviceMap(d))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+}
+
+func (s *Service) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		DeviceID    string          `json:"device_id"`
+		UserID      string          `json:"user_id,omitempty"`
+		Platform    string          `json:"platform"`
+		Vendor      string          `json:"vendor,omitempty"`
+		PushToken   string          `json:"push_token,omitempty"`
+		WebPushSub  json.RawMessage `json:"web_push_sub,omitempty"`
+		Tags        []string        `json:"tags,omitempty"`
+		Locale      string          `json:"locale,omitempty"`
+		Timezone    string          `json:"timezone,omitempty"`
+		AppVersion  string          `json:"app_version,omitempty"`
+		DNDStartMin *int16          `json:"dnd_start_min,omitempty"`
+		DNDEndMin   *int16          `json:"dnd_end_min,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.DeviceID == "" || req.Platform == "" {
+		writeJSONError(w, http.StatusBadRequest, "device_id and platform are required")
+		return
+	}
+	if req.Platform != "web" && req.Platform != "ios" && req.Platform != "android" {
+		writeJSONError(w, http.StatusBadRequest, "platform must be web, ios, or android")
+		return
+	}
+	dev, err := s.store.RegisterDevice(r.Context(), storage.Device{
+		AppID:       app.AppID,
+		DeviceID:    req.DeviceID,
+		UserID:      req.UserID,
+		Platform:    req.Platform,
+		Vendor:      req.Vendor,
+		PushToken:   req.PushToken,
+		WebPushSub:  req.WebPushSub,
+		Tags:        req.Tags,
+		Locale:      req.Locale,
+		Timezone:    req.Timezone,
+		AppVersion:  req.AppVersion,
+		DNDStartMin: req.DNDStartMin,
+		DNDEndMin:   req.DNDEndMin,
+	})
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.device.register", tenantID, app.AppID, dev.DeviceID, map[string]any{"platform": dev.Platform})
+	writeJSON(w, http.StatusOK, toPortalDeviceMap(dev))
+}
+
+func (s *Service) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	devID := r.PathValue("device_id")
+	if devID == "" {
+		writeJSONError(w, http.StatusBadRequest, "device_id is required")
+		return
+	}
+	if err := s.store.DeleteDevice(r.Context(), app.AppID, devID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.device.delete", tenantID, app.AppID, devID, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handleSubscribeTopics(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		UserID string   `json:"user_id"`
+		Topics []string `json:"topics"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.UserID == "" || len(req.Topics) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "user_id and topics are required")
+		return
+	}
+	if err := s.engine.SubscribeTopics(r.Context(), app.AppID, req.UserID, req.Topics); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.topics.subscribe", tenantID, app.AppID, req.UserID, map[string]any{"topics": req.Topics})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleUnsubscribeTopics(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.TenantFromContext(r.Context())
+	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	var req struct {
+		UserID string   `json:"user_id"`
+		Topics []string `json:"topics"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.UserID == "" || len(req.Topics) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "user_id and topics are required")
+		return
+	}
+	if err := s.engine.UnsubscribeTopics(r.Context(), app.AppID, req.UserID, req.Topics); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.recordAudit(r, p.UserID, "portal.topics.unsubscribe", tenantID, app.AppID, req.UserID, map[string]any{"topics": req.Topics})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Service) handleCancelTask(w http.ResponseWriter, r *http.Request) {

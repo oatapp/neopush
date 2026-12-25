@@ -113,4 +113,104 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"cancelled":true`) {
 		t.Fatalf("portal cancel task = %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 5. Enriched task list includes payload and target_expr.
+	reqTasks := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks", nil)
+	reqTasks.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTasks)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"payload"`) || !strings.Contains(rec.Body.String(), `"target_expr"`) {
+		t.Fatalf("portal list tasks = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Register, list, and delete device.
+	reqRegDev := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/devices", strings.NewReader(`{"device_id":"dev-p1","user_id":"user-p1","platform":"ios","vendor":"apns","push_token":"apns-tok-1","tags":["vip"]}`))
+	reqRegDev.AddCookie(cookie)
+	reqRegDev.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqRegDev)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"app_id":"101"`) {
+		t.Fatalf("portal register device = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	reqListDevs := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/devices", nil)
+	reqListDevs.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqListDevs)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dev-p1"`) {
+		t.Fatalf("portal list devices = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Cross-tenant device access returns 403 / 404.
+	reqCrossDev := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/20/apps/201/devices", nil)
+	reqCrossDev.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqCrossDev)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-tenant GET devices = %d, want 403", rec.Code)
+	}
+	reqIDORDev := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/201/devices", nil)
+	reqIDORDev.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqIDORDev)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("IDOR GET devices = %d, want 404", rec.Code)
+	}
+
+	// 7. Subscribe & unsubscribe topics.
+	reqSub := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/topics/subscribe", strings.NewReader(`{"user_id":"user-p1","topics":["orders","news"]}`))
+	reqSub.AddCookie(cookie)
+	reqSub.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqSub)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("portal subscribe topics = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqUnsub := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/topics/unsubscribe", strings.NewReader(`{"user_id":"user-p1","topics":["news"]}`))
+	reqUnsub.AddCookie(cookie)
+	reqUnsub.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqUnsub)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("portal unsubscribe topics = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8. Overview aggregates device_count, task_count, funnel_totals, and recent_tasks.
+	reqOv := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/overview", nil)
+	reqOv.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqOv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("portal overview = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var ov struct {
+		DeviceCount int              `json:"device_count"`
+		TaskCount   int              `json:"task_count"`
+		Funnel      map[string]int64 `json:"funnel_totals"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.DeviceCount != 1 || ov.TaskCount != 1 || ov.Funnel == nil {
+		t.Fatalf("unexpected overview payload: %+v", ov)
+	}
+
+	// Cross-tenant overview isolation.
+	reqIDOROv := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/201/overview", nil)
+	reqIDOROv.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqIDOROv)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("IDOR GET overview = %d, want 404", rec.Code)
+	}
+
+	// 9. Delete device.
+	reqDelDev := httptest.NewRequest(http.MethodDelete, "/portal/v1/tenants/10/apps/101/devices/dev-p1", nil)
+	reqDelDev.AddCookie(cookie)
+	reqDelDev.Header.Set("X-CSRF-Token", sess.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqDelDev)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":true`) {
+		t.Fatalf("portal delete device = %d body=%s", rec.Code, rec.Body.String())
+	}
 }

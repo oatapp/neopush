@@ -1,173 +1,561 @@
-let csrfToken = "";
+(function () {
+  "use strict";
 
-function initTheme() {
-  const saved = localStorage.getItem("neopush-theme");
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  document.documentElement.dataset.theme = saved || (prefersDark ? "dark" : "light");
-  const btn = document.getElementById("btn-theme");
-  if (btn) {
-    btn.addEventListener("click", () => {
-      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = next;
-      localStorage.setItem("neopush-theme", next);
+  const UI = window.NeoUI;
+  const esc = UI.escapeHtml;
+  const fmt = UI.formatNumber;
+  const icon = UI.icon;
+
+  const state = {
+    authenticated: false,
+    csrfToken: "",
+    adminUser: null,
+    activeView: "overview",
+    overview: { tenant_count: 0, app_count: 0, active_connections: 0, recent_dlq_count: 0, funnel_totals: {}, partition_health: {} },
+    tenants: [],
+    apps: [],
+    admins: [],
+    auditLogs: [],
+    tenantSearch: "",
+    appSearch: "",
+    auditSearch: "",
+    lastRotateResult: null,
+  };
+
+  async function api(method, path, body) {
+    const headers = { "Content-Type": "application/json" };
+    if (state.csrfToken && method !== "GET") headers["X-CSRF-Token"] = state.csrfToken;
+    const resp = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    return data;
   }
-}
 
-function makeBadge(text, variant) {
-  const span = document.createElement("span");
-  span.className = `badge ${variant}`;
-  span.textContent = text;
-  return span;
-}
-
-function setTableRows(tbodyId, colCount, emptyText, rows) {
-  const tbody = document.getElementById(tbodyId);
-  tbody.replaceChildren();
-  if (!rows.length) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = colCount;
-    td.className = "empty-cell";
-    td.textContent = emptyText;
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-    return;
-  }
-  for (const cols of rows) {
-    const tr = document.createElement("tr");
-    for (const col of cols) {
-      const td = document.createElement("td");
-      if (col && typeof col === "object" && col.badge) {
-        td.appendChild(makeBadge(col.badge, col.variant || "badge-outline"));
-      } else if (col && typeof col === "object" && "text" in col) {
-        if (col.mono) td.className = "mono";
-        td.textContent = String(col.text ?? "");
-      } else {
-        td.textContent = String(col ?? "");
-      }
-      tr.appendChild(td);
+  async function loadAll() {
+    try {
+      const me = await api("GET", "/admin/v1/me");
+      state.authenticated = true;
+      state.csrfToken = me.csrf_token || "";
+      state.adminUser = me;
+    } catch (_) {
+      state.authenticated = false;
+      renderAll();
+      return;
     }
-    tbody.appendChild(tr);
+    const [ov, tRes, aRes, adRes, auRes] = await Promise.all([
+      api("GET", "/admin/v1/overview").catch(() => state.overview),
+      api("GET", "/admin/v1/tenants").catch(() => ({ tenants: [] })),
+      api("GET", "/admin/v1/apps").catch(() => ({ apps: [] })),
+      api("GET", "/admin/v1/admins").catch(() => ({ admins: [] })),
+      api("GET", "/admin/v1/audit-logs").catch(() => ({ audit_logs: [] })),
+    ]);
+    state.overview = ov || state.overview;
+    state.tenants = tRes.tenants || [];
+    state.apps = aRes.apps || [];
+    state.admins = adRes.admins || [];
+    state.auditLogs = auRes.audit_logs || [];
+    renderAll();
   }
-}
 
-async function api(method, path, body) {
-  const headers = { "Content-Type": "application/json" };
-  if (csrfToken && method !== "GET") headers["X-CSRF-Token"] = csrfToken;
-  const resp = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-  return data;
-}
+  function renderAuthView() {
+    const label = UI.getTheme() === "dark" ? "Dark" : "Light";
+    document.getElementById("app").innerHTML =
+      '<div class="auth-shell">' +
+      '<div class="auth-theme-corner">' +
+      `<button type="button" id="auth-theme-btn" class="shadcn-btn-outline btn-xs">${icon("sun-moon", "ui-icon-xs")}<span class="theme-label">${label}</span></button>` +
+      "</div>" +
+      '<div class="shadcn-card auth-card">' +
+      '<div class="auth-brand">' +
+      `<div class="brand-mark">${icon("shield")}</div>` +
+      '<div><div class="brand-title">NeoPush</div><div class="brand-sub">Platform Admin Console</div></div>' +
+      "</div>" +
+      '<h1 class="page-title mb-1">Operator Sign In</h1>' +
+      '<p class="text-xs text-muted mb-4">Manage tenants, applications, quotas, master key rotation, and platform audit logs.</p>' +
+      '<form id="login-form" class="stack-md">' +
+      '<div><label class="field-label">Username</label><input id="login-user" class="shadcn-input" autocomplete="username" placeholder="admin" required /></div>' +
+      '<div><label class="field-label">Password</label><input id="login-pass" type="password" class="shadcn-input" autocomplete="current-password" placeholder="Enter password" required /></div>' +
+      '<button type="submit" class="shadcn-btn-primary w-full">Sign In</button>' +
+      '<p id="login-err" class="auth-error" role="alert"></p>' +
+      "</form></div></div>";
 
-async function loadDashboard() {
-  const me = await api("GET", "/admin/v1/me");
-  csrfToken = me.csrf_token || "";
-  document.getElementById("admin-user").textContent = `Signed in as ${me.username}`;
-  document.getElementById("login-card").classList.add("hidden");
-  document.getElementById("dash").classList.remove("hidden");
-  document.getElementById("btn-logout").classList.remove("hidden");
-
-  const [ov, tenants, apps] = await Promise.all([
-    api("GET", "/admin/v1/overview"),
-    api("GET", "/admin/v1/tenants"),
-    api("GET", "/admin/v1/apps"),
-  ]);
-  document.getElementById("stat-tenants").textContent = String(ov.tenant_count ?? 0);
-  document.getElementById("stat-apps").textContent = String(ov.app_count ?? 0);
-  document.getElementById("stat-conns").textContent = String(ov.active_connections ?? 0);
-  document.getElementById("stat-dlq").textContent = String(ov.recent_dlq_count ?? 0);
-
-  setTableRows(
-    "tenants-body",
-    5,
-    "No tenants found.",
-    (tenants.tenants || []).map(t => [
-      { text: t.tenant_id, mono: true },
-      { text: t.slug, mono: true },
-      t.name,
-      { badge: t.has_sso_config ? "Configured" : "Default", variant: t.has_sso_config ? "badge-success" : "badge-outline" },
-      { badge: t.status === 1 ? "Active" : "Suspended", variant: t.status === 1 ? "badge-success" : "badge-destructive" },
-    ])
-  );
-  setTableRows(
-    "apps-body",
-    6,
-    "No applications found.",
-    (apps.apps || []).map(a => [
-      { text: a.app_id, mono: true },
-      { text: a.tenant_id, mono: true },
-      { text: a.app_key, mono: true },
-      a.name,
-      a.qps_limit,
-      { badge: a.status === 1 ? "Active" : "Disabled", variant: a.status === 1 ? "badge-success" : "badge-destructive" },
-    ])
-  );
-}
-
-document.getElementById("login-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const errEl = document.getElementById("login-err");
-  errEl.textContent = "";
-  try {
-    await api("POST", "/admin/v1/auth/login", {
-      username: document.getElementById("username").value.trim(),
-      password: document.getElementById("password").value,
+    document.getElementById("auth-theme-btn").addEventListener("click", UI.toggleTheme);
+    document.getElementById("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById("login-err");
+      errEl.textContent = "";
+      try {
+        await api("POST", "/admin/v1/auth/login", {
+          username: document.getElementById("login-user").value.trim(),
+          password: document.getElementById("login-pass").value,
+        });
+        document.getElementById("login-pass").value = "";
+        await loadAll();
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
     });
-    document.getElementById("password").value = "";
-    await loadDashboard();
-  } catch (err) {
-    errEl.textContent = err.message;
   }
-});
 
-document.getElementById("btn-create-tenant").addEventListener("click", async () => {
-  try {
-    await api("POST", "/admin/v1/tenants", {
-      slug: document.getElementById("t-slug").value.trim(),
-      name: document.getElementById("t-name").value.trim(),
+  const NAV_ITEMS = [
+    { id: "overview", label: "Overview", icon: "layout-grid" },
+    { id: "tenants", label: "Tenants", icon: "building" },
+    { id: "apps", label: "Applications", icon: "layers" },
+    { id: "admins", label: "Administrators", icon: "users" },
+    { id: "security", label: "Security & Keys", icon: "key" },
+    {
+      id: "audit",
+      label: "Audit Logs",
+      icon: "file-text",
+      badge: () => (state.overview.recent_dlq_count > 0 ? String(state.overview.recent_dlq_count) : ""),
+    },
+  ];
+
+  function renderOverview() {
+    const ov = state.overview;
+    const ph = ov.partition_health || {};
+    const phOk = !ph.inbox_default_non_empty && !ph.logs_default_non_empty;
+    const recentAud = state.auditLogs.slice(0, 5);
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Platform Overview</h1><p class="page-subtitle">Cluster-wide tenant usage, delivery funnel metrics, and partition health.</p></div>' +
+      `<button type="button" id="btn-rf-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}Refresh</button>` +
+      "</div>" +
+      '<div class="kpi-grid">' +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">Tenants</div><div class="kpi-value-row"><span class="kpi-value">${fmt(ov.tenant_count)}</span></div><p class="kpi-foot">Isolated namespaces</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">Applications</div><div class="kpi-value-row"><span class="kpi-value">${fmt(ov.app_count)}</span></div><p class="kpi-foot">Across all tenants</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">Active WebSockets</div><div class="kpi-value-row"><span class="kpi-value">${fmt(ov.active_connections)}</span><span class="kpi-chip kpi-chip-emerald">live</span></div><p class="kpi-foot">Gateway binary sessions</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">Webhook DLQ</div><div class="kpi-value-row"><span class="kpi-value">${fmt(ov.recent_dlq_count)}</span><span class="kpi-chip ${ov.recent_dlq_count > 0 ? "kpi-chip-red" : "kpi-chip-emerald"}">${ov.recent_dlq_count > 0 ? "attention" : "clear"}</span></div><p class="kpi-foot">Recent dead-letter events</p></div>` +
+      "</div>" +
+      '<div class="overview-grid">' +
+      '<div class="shadcn-card card-pad">' +
+      '<div class="card-head"><div><h2 class="card-title">Global Delivery Funnel</h2><p class="card-sub">Live process-wide funnel counters</p></div><a href="/metrics" class="shadcn-btn-ghost btn-xs">' + icon("external-link", "ui-icon-xs") + "/metrics</a></div>" +
+      '<div class="chart-wrap"><canvas id="admin-funnel-chart" class="chart-canvas"></canvas></div>' +
+      "</div>" +
+      '<div class="stack-lg">' +
+      '<div class="shadcn-card card-pad stack-sm">' +
+      `<div class="row-between"><h2 class="card-title">Partition Health</h2>${UI.statusBadge(phOk ? "Healthy" : "Warning")}</div>` +
+      `<div class="cred-kv"><span class="cred-kv-label">user_inbox DEFAULT</span><span>${ph.inbox_default_non_empty ? "non-empty" : "empty"}</span></div>` +
+      `<div class="cred-kv"><span class="cred-kv-label">delivery_logs DEFAULT</span><span>${ph.logs_default_non_empty ? "non-empty" : "empty"}</span></div>` +
+      "</div>" +
+      '<div class="shadcn-card card-pad stack-sm">' +
+      '<div class="row-between"><h2 class="card-title">Recent Audit Events</h2><button type="button" class="shadcn-btn-ghost btn-xs" data-jump="audit">View all</button></div>' +
+      (recentAud.length
+        ? recentAud.map((l) => (
+            '<div class="issue-item">' +
+            `<div class="row-between"><span class="mono font-medium">${esc(l.action)}</span><span class="text-10 text-muted">${esc(UI.formatTime(l.created_at).slice(11))}</span></div>` +
+            `<div class="text-11 text-muted truncate">${esc(l.target || "—")}</div></div>`
+          )).join("")
+        : '<div class="text-xs text-muted">No audit logs yet.</div>') +
+      "</div></div></div>"
+    );
+  }
+
+  function renderTenants() {
+    const q = state.tenantSearch.toLowerCase();
+    const filtered = state.tenants.filter((t) =>
+      !q || t.slug.toLowerCase().includes(q) || t.name.toLowerCase().includes(q) || String(t.tenant_id).includes(q)
+    );
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Tenants</h1><p class="page-subtitle">Provision isolated tenant namespaces, configure SSO, and assign tenant RBAC members.</p></div>' +
+      `<button type="button" id="btn-new-tenant" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}New Tenant</button>` +
+      "</div>" +
+      '<div class="shadcn-card">' +
+      `<div class="table-toolbar"><input id="inp-t-search" class="shadcn-input input-max-xs" value="${esc(state.tenantSearch)}" placeholder="Search tenant slug, name, ID..." /></div>` +
+      '<div class="table-wrap"><table><thead><tr><th>Tenant ID</th><th>Slug</th><th>Name</th><th>SSO</th><th>Status</th><th class="text-right">Actions</th></tr></thead><tbody>' +
+      (filtered.length
+        ? filtered.map((t) => (
+            "<tr>" +
+            `<td class="mono">${esc(t.tenant_id)}</td>` +
+            `<td class="mono font-medium">${esc(t.slug)}</td>` +
+            `<td>${esc(t.name)}</td>` +
+            `<td>${UI.statusBadge(t.has_sso_config ? "Configured" : "Default")}</td>` +
+            `<td>${UI.statusBadge(t.status === 1 ? "Active" : "Suspended")}</td>` +
+            '<td class="text-right whitespace-nowrap">' +
+            `<button type="button" class="shadcn-btn-outline btn-xs" data-assign-member="${esc(t.tenant_id)}">Assign Member</button>` +
+            `<button type="button" class="shadcn-btn-ghost btn-xs" data-toggle-tenant="${esc(t.tenant_id)}" data-cur-status="${esc(t.status)}">${t.status === 1 ? "Suspend" : "Activate"}</button>` +
+            "</td></tr>"
+          )).join("")
+        : '<tr><td colspan="6" class="td-empty">No tenants registered.</td></tr>') +
+      "</tbody></table></div></div>"
+    );
+  }
+
+  function renderApps() {
+    const q = state.appSearch.toLowerCase();
+    const filtered = state.apps.filter((a) =>
+      !q || a.app_key.toLowerCase().includes(q) || a.name.toLowerCase().includes(q) || String(a.app_id).includes(q)
+    );
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Applications</h1><p class="page-subtitle">Manage applications across all tenants, QPS limits, daily user caps, and status.</p></div>' +
+      `<button type="button" id="btn-new-app" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}New Application</button>` +
+      "</div>" +
+      '<div class="shadcn-card">' +
+      `<div class="table-toolbar"><input id="inp-a-search" class="shadcn-input input-max-xs" value="${esc(state.appSearch)}" placeholder="Search app key, name, ID..." /></div>` +
+      '<div class="table-wrap"><table><thead><tr><th>App ID</th><th>Tenant</th><th>App Key</th><th>Name</th><th class="text-right">QPS</th><th class="text-right">Daily Cap</th><th>Status</th><th class="text-right">Actions</th></tr></thead><tbody>' +
+      (filtered.length
+        ? filtered.map((a) => (
+            "<tr>" +
+            `<td class="mono text-11">${esc(a.app_id)}</td>` +
+            `<td class="mono text-11 text-muted">${esc(a.tenant_id)}</td>` +
+            `<td class="mono font-medium">${esc(a.app_key)}</td>` +
+            `<td>${esc(a.name)}</td>` +
+            `<td class="text-right mono tabular-nums">${fmt(a.qps_limit)}</td>` +
+            `<td class="text-right mono tabular-nums">${fmt(a.daily_user_cap)}</td>` +
+            `<td>${UI.statusBadge(a.status === 1 ? "Active" : "Disabled")}</td>` +
+            `<td class="text-right"><button type="button" class="shadcn-btn-outline btn-xs" data-edit-app="${esc(a.app_id)}">Edit</button></td></tr>`
+          )).join("")
+        : '<tr><td colspan="8" class="td-empty">No applications found.</td></tr>') +
+      "</tbody></table></div></div>"
+    );
+  }
+
+  function renderAdmins() {
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Administrators</h1><p class="page-subtitle">Isolated platform operator accounts with PBKDF2-SHA256 password hashing and login throttling.</p></div>' +
+      `<button type="button" id="btn-new-admin" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}New Administrator</button>` +
+      "</div>" +
+      '<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>Admin ID</th><th>Username</th><th>Email</th><th>Status</th><th>Last Login</th><th>Created</th></tr></thead><tbody>' +
+      (state.admins.length
+        ? state.admins.map((a) => (
+            "<tr>" +
+            `<td class="mono text-11">${esc(a.admin_id)}</td>` +
+            `<td class="font-medium">${esc(a.username)}</td>` +
+            `<td class="text-muted">${esc(a.email || "—")}</td>` +
+            `<td>${UI.statusBadge(a.status === 1 ? "Active" : "Disabled")}</td>` +
+            `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(a.last_login_at))}</td>` +
+            `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(a.created_at))}</td></tr>`
+          )).join("")
+        : '<tr><td colspan="6" class="td-empty">No administrators found.</td></tr>') +
+      "</tbody></table></div></div>"
+    );
+  }
+
+  function renderSecurity() {
+    const ph = state.overview.partition_health || {};
+    const phOk = !ph.inbox_default_non_empty && !ph.logs_default_non_empty;
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Security &amp; Keys</h1><p class="page-subtitle">Master encryption key rotation, storage partition checks, and Prometheus telemetry.</p></div>' +
+      "</div>" +
+      '<div class="card-grid-2">' +
+      '<div class="shadcn-card card-pad stack-md">' +
+      '<h2 class="card-title">Master Key Ciphertext Rotation</h2>' +
+      '<p class="text-xs text-muted">Re-encrypts stored <code>app_secret_enc</code>, <code>vendor_configs_enc</code>, <code>webhook_secret_enc</code>, and tenant SSO secrets to the active AES-256-GCM key version.</p>' +
+      '<div><button type="button" id="btn-rotate-keys" class="shadcn-btn-primary btn-xs">' + icon("refresh-cw", "ui-icon-xs") + "Rotate Master Key Ciphertexts</button></div>" +
+      (state.lastRotateResult ? `<pre class="code-block code-block-soft">${esc(JSON.stringify(state.lastRotateResult, null, 2))}</pre>` : "") +
+      "</div>" +
+      '<div class="shadcn-card card-pad stack-md">' +
+      `<div class="row-between"><h2 class="card-title">Storage &amp; Telemetry</h2>${UI.statusBadge(phOk ? "Healthy" : "Warning")}</div>` +
+      '<div class="inset-box stack-sm">' +
+      `<div class="cred-kv"><span class="cred-kv-label">user_inbox DEFAULT</span><span>${ph.inbox_default_non_empty ? "non-empty" : "empty"}</span></div>` +
+      `<div class="cred-kv"><span class="cred-kv-label">delivery_logs DEFAULT</span><span>${ph.logs_default_non_empty ? "non-empty" : "empty"}</span></div>` +
+      `<div class="cred-kv"><span class="cred-kv-label">recent_dlq_count</span><span>${fmt(state.overview.recent_dlq_count)}</span></div>` +
+      "</div>" +
+      '<div class="row-wrap">' +
+      '<a href="/metrics" class="shadcn-btn-outline btn-xs">' + icon("external-link", "ui-icon-xs") + "Open Prometheus /metrics</a>" +
+      '<button type="button" id="btn-recheck-health" class="shadcn-btn-ghost btn-xs">Re-check</button>' +
+      "</div></div></div>"
+    );
+  }
+
+  function renderAudit() {
+    const q = state.auditSearch.toLowerCase();
+    const filtered = state.auditLogs.filter((l) =>
+      !q || (l.action || "").toLowerCase().includes(q) || (l.target || "").toLowerCase().includes(q) || String(l.actor_id).includes(q)
+    );
+    return (
+      '<div class="page-header">' +
+      '<div><h1 class="page-title">Audit Logs</h1><p class="page-subtitle">Immutable record of administrative and tenant-portal mutations.</p></div>' +
+      `<button type="button" id="btn-rf-audit" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}Refresh</button>` +
+      "</div>" +
+      '<div class="shadcn-card">' +
+      `<div class="table-toolbar"><input id="inp-aud-search" class="shadcn-input input-max-xs" value="${esc(state.auditSearch)}" placeholder="Search action, target, actor..." /></div>` +
+      '<div class="table-wrap"><table><thead><tr><th>Action</th><th>Actor</th><th>IP</th><th>Tenant</th><th>Target</th><th>Timestamp</th><th class="text-right">Diff</th></tr></thead><tbody>' +
+      (filtered.length
+        ? filtered.map((l) => (
+            "<tr>" +
+            `<td class="mono font-medium">${esc(l.action)}</td>` +
+            `<td class="mono text-11 text-muted">${esc(l.actor_type)}:${esc(l.actor_id)}</td>` +
+            `<td class="mono text-11 text-muted">${esc(l.actor_ip || "—")}</td>` +
+            `<td class="mono text-11 text-muted">${esc(l.tenant_id || "—")}</td>` +
+            `<td class="mono text-11">${esc(l.target || "—")}</td>` +
+            `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(l.created_at))}</td>` +
+            `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-diff-id="${esc(l.id)}">JSON</button></td></tr>`
+          )).join("")
+        : '<tr><td colspan="7" class="td-empty">No audit logs found.</td></tr>') +
+      "</tbody></table></div></div>"
+    );
+  }
+
+  function bindView() {
+    document.querySelectorAll("[data-jump]").forEach((b) =>
+      b.addEventListener("click", () => { state.activeView = b.getAttribute("data-jump"); renderAll(); })
+    );
+    document.querySelectorAll('[data-action="logout"]').forEach((b) =>
+      b.addEventListener("click", async () => {
+        await api("POST", "/admin/v1/auth/logout").catch(() => {});
+        location.reload();
+      })
+    );
+
+    if (state.activeView === "overview") {
+      const rf = document.getElementById("btn-rf-ov");
+      if (rf) rf.addEventListener("click", loadAll);
+      const canvas = document.getElementById("admin-funnel-chart");
+      if (canvas) {
+        const f = state.overview.funnel_totals || {};
+        const isDark = UI.getTheme() === "dark";
+        UI.drawBarChart(canvas, {
+          isDark,
+          labels: ["Accepted", "Dispatched", "Delivered", "Displayed", "Clicked", "Failed", "Revoked"],
+          values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked].map((x) => Number(x || 0)),
+          colors: [isDark ? "#fafafa" : "#18181b", "#3b82f6", "#10b981", "#14b8a6", "#6366f1", "#ef4444", "#f59e0b"],
+        });
+      }
+    }
+
+    if (state.activeView === "tenants") {
+      const ts = document.getElementById("inp-t-search");
+      if (ts) ts.addEventListener("input", (e) => { state.tenantSearch = e.target.value; renderAll(); });
+      const nt = document.getElementById("btn-new-tenant");
+      if (nt) nt.addEventListener("click", () => {
+        UI.openModal({
+          title: "Create Tenant",
+          bodyHtml:
+            '<div><label class="field-label">Slug</label><input id="nt-slug" class="shadcn-input mono" placeholder="acme" /></div>' +
+            '<div><label class="field-label">Name</label><input id="nt-name" class="shadcn-input" placeholder="Acme Corp" /></div>' +
+            '<div><label class="field-label">OIDC SSO Config JSON (optional)</label><textarea id="nt-sso" class="shadcn-textarea shadcn-textarea-code" rows="4" placeholder="{&quot;issuer_url&quot;:&quot;...&quot;}"></textarea></div>',
+          footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Create Tenant</button>',
+          onMount: () => {
+            document.getElementById("m-c").addEventListener("click", UI.closeModal);
+            document.getElementById("m-s").addEventListener("click", async () => {
+              const payload = { slug: document.getElementById("nt-slug").value.trim(), name: document.getElementById("nt-name").value.trim() };
+              const ssoRaw = document.getElementById("nt-sso").value.trim();
+              if (ssoRaw) {
+                try { payload.sso_config = JSON.parse(ssoRaw); }
+                catch (err) { return UI.toast("Invalid SSO JSON", err.message, "error"); }
+              }
+              try {
+                await api("POST", "/admin/v1/tenants", payload);
+                UI.closeModal(); UI.toast("Tenant created", payload.slug); await loadAll();
+              } catch (err) { UI.toast("Create failed", err.message, "error"); }
+            });
+          },
+        });
+      });
+      document.querySelectorAll("[data-toggle-tenant]").forEach((b) =>
+        b.addEventListener("click", async () => {
+          const tid = b.getAttribute("data-toggle-tenant");
+          const next = Number(b.getAttribute("data-cur-status")) === 1 ? 0 : 1;
+          try { await api("PUT", `/admin/v1/tenants/${encodeURIComponent(tid)}`, { status: next }); UI.toast("Tenant updated", next === 1 ? "Activated" : "Suspended"); await loadAll(); }
+          catch (err) { UI.toast("Update failed", err.message, "error"); }
+        })
+      );
+      document.querySelectorAll("[data-assign-member]").forEach((b) =>
+        b.addEventListener("click", () => {
+          const tid = b.getAttribute("data-assign-member");
+          UI.openModal({
+            title: `Assign Member · Tenant ${tid}`,
+            bodyHtml:
+              '<div><label class="field-label">Tenant User ID</label><input id="am-uid" class="shadcn-input mono" /></div>' +
+              '<div><label class="field-label">Role</label><select id="am-role" class="shadcn-select"><option value="owner">owner</option><option value="operator">operator</option><option value="viewer">viewer</option></select></div>',
+            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Assign</button>',
+            onMount: () => {
+              document.getElementById("m-c").addEventListener("click", UI.closeModal);
+              document.getElementById("m-s").addEventListener("click", async () => {
+                try {
+                  await api("POST", `/admin/v1/tenants/${encodeURIComponent(tid)}/members`, {
+                    user_id: document.getElementById("am-uid").value.trim(),
+                    role: document.getElementById("am-role").value,
+                  });
+                  UI.closeModal(); UI.toast("Member assigned", `Tenant ${tid}`);
+                } catch (err) { UI.toast("Assign failed", err.message, "error"); }
+              });
+            },
+          });
+        })
+      );
+    }
+
+    if (state.activeView === "apps") {
+      const as = document.getElementById("inp-a-search");
+      if (as) as.addEventListener("input", (e) => { state.appSearch = e.target.value; renderAll(); });
+      const na = document.getElementById("btn-new-app");
+      if (na) na.addEventListener("click", () => {
+        UI.openModal({
+          title: "Create Application",
+          bodyHtml:
+            `<div><label class="field-label">Tenant ID</label><input id="na-tid" class="shadcn-input mono" value="${esc(state.tenants[0]?.tenant_id || "1")}" /></div>` +
+            '<div><label class="field-label">App Key</label><input id="na-key" class="shadcn-input mono" placeholder="acme_prod" /></div>' +
+            '<div><label class="field-label">Name</label><input id="na-name" class="shadcn-input" placeholder="Acme Prod" /></div>' +
+            '<div class="form-grid-2"><div><label class="field-label">QPS Limit</label><input id="na-qps" type="number" class="shadcn-input mono" value="1000" /></div>' +
+            '<div><label class="field-label">Daily User Cap</label><input id="na-cap" type="number" class="shadcn-input mono" value="50" /></div></div>',
+          footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Create App</button>',
+          onMount: () => {
+            document.getElementById("m-c").addEventListener("click", UI.closeModal);
+            document.getElementById("m-s").addEventListener("click", async () => {
+              try {
+                const res = await api("POST", "/admin/v1/apps", {
+                  tenant_id: document.getElementById("na-tid").value.trim(),
+                  app_key: document.getElementById("na-key").value.trim(),
+                  name: document.getElementById("na-name").value.trim(),
+                  qps_limit: Number(document.getElementById("na-qps").value) || 0,
+                  daily_user_cap: Number(document.getElementById("na-cap").value) || 0,
+                });
+                UI.closeModal();
+                UI.openModal({
+                  title: "Application Created — Copy Secret Once",
+                  bodyHtml:
+                    '<p class="text-xs text-amber">This HMAC secret is displayed only once.</p>' +
+                    `<pre class="code-block code-block-soft">app_id: ${esc(res.app_id)}\napp_key: ${esc(res.app_key)}</pre>` +
+                    `<pre class="code-block">${esc(res.app_secret)}</pre>`,
+                  footerHtml: '<button type="button" id="ms-cp" class="shadcn-btn-outline btn-xs">Copy Secret</button><button type="button" id="ms-ok" class="shadcn-btn-primary btn-xs">Done</button>',
+                  onMount: () => {
+                    document.getElementById("ms-cp").addEventListener("click", () => UI.copyText(res.app_secret, "App secret copied"));
+                    document.getElementById("ms-ok").addEventListener("click", UI.closeModal);
+                  },
+                });
+                await loadAll();
+              } catch (err) { UI.toast("Create app failed", err.message, "error"); }
+            });
+          },
+        });
+      });
+      document.querySelectorAll("[data-edit-app]").forEach((b) =>
+        b.addEventListener("click", () => {
+          const a = state.apps.find((x) => String(x.app_id) === b.getAttribute("data-edit-app"));
+          if (!a) return;
+          UI.openModal({
+            title: `Edit ${a.app_key}`,
+            bodyHtml:
+              `<div><label class="field-label">Status</label><select id="ea-st" class="shadcn-select"><option value="1" ${a.status === 1 ? "selected" : ""}>Active</option><option value="0" ${a.status !== 1 ? "selected" : ""}>Disabled</option></select></div>` +
+              `<div class="form-grid-2"><div><label class="field-label">QPS Limit</label><input id="ea-qps" type="number" class="shadcn-input mono" value="${esc(a.qps_limit)}" /></div>` +
+              `<div><label class="field-label">Daily User Cap</label><input id="ea-cap" type="number" class="shadcn-input mono" value="${esc(a.daily_user_cap)}" /></div></div>`,
+            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Save</button>',
+            onMount: () => {
+              document.getElementById("m-c").addEventListener("click", UI.closeModal);
+              document.getElementById("m-s").addEventListener("click", async () => {
+                try {
+                  await api("PUT", `/admin/v1/apps/${encodeURIComponent(a.app_id)}`, {
+                    status: Number(document.getElementById("ea-st").value),
+                    qps_limit: Number(document.getElementById("ea-qps").value),
+                    daily_user_cap: Number(document.getElementById("ea-cap").value),
+                  });
+                  UI.closeModal(); UI.toast("App updated", a.app_key); await loadAll();
+                } catch (err) { UI.toast("Update failed", err.message, "error"); }
+              });
+            },
+          });
+        })
+      );
+    }
+
+    if (state.activeView === "admins") {
+      const na = document.getElementById("btn-new-admin");
+      if (na) na.addEventListener("click", () => {
+        UI.openModal({
+          title: "Create Platform Administrator",
+          bodyHtml:
+            '<div><label class="field-label">Username</label><input id="ad-u" class="shadcn-input" /></div>' +
+            '<div><label class="field-label">Email (optional)</label><input id="ad-e" class="shadcn-input" type="email" /></div>' +
+            '<div><label class="field-label">Password (min 10 chars)</label><input id="ad-p" class="shadcn-input" type="password" /></div>',
+          footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Create Admin</button>',
+          onMount: () => {
+            document.getElementById("m-c").addEventListener("click", UI.closeModal);
+            document.getElementById("m-s").addEventListener("click", async () => {
+              try {
+                await api("POST", "/admin/v1/admins", {
+                  username: document.getElementById("ad-u").value.trim(),
+                  email: document.getElementById("ad-e").value.trim(),
+                  password: document.getElementById("ad-p").value,
+                });
+                UI.closeModal(); UI.toast("Admin created", "Ready to sign in."); await loadAll();
+              } catch (err) { UI.toast("Create admin failed", err.message, "error"); }
+            });
+          },
+        });
+      });
+    }
+
+    if (state.activeView === "security") {
+      const rk = document.getElementById("btn-rotate-keys");
+      if (rk) rk.addEventListener("click", async () => {
+        try {
+          state.lastRotateResult = await api("POST", "/admin/v1/crypto/rotate");
+          UI.toast("Keys rotated", `active=${state.lastRotateResult.active_version} apps=${state.lastRotateResult.rotated_apps}`);
+          await loadAll();
+        } catch (err) { UI.toast("Rotation failed", err.message, "error"); }
+      });
+      const rc = document.getElementById("btn-recheck-health");
+      if (rc) rc.addEventListener("click", loadAll);
+    }
+
+    if (state.activeView === "audit") {
+      const as = document.getElementById("inp-aud-search");
+      if (as) as.addEventListener("input", (e) => { state.auditSearch = e.target.value; renderAll(); });
+      const rf = document.getElementById("btn-rf-audit");
+      if (rf) rf.addEventListener("click", loadAll);
+      document.querySelectorAll("[data-diff-id]").forEach((b) =>
+        b.addEventListener("click", () => {
+          const item = state.auditLogs.find((x) => String(x.id) === b.getAttribute("data-diff-id"));
+          const j = JSON.stringify(item || {}, null, 2);
+          UI.openModal({
+            title: `Audit Log · ${item?.action || ""}`,
+            wide: true,
+            bodyHtml: `<pre class="code-block code-block-soft">${esc(j)}</pre>`,
+            footerHtml: '<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">Copy JSON</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">Close</button>',
+            onMount: () => {
+              document.getElementById("m-cp").addEventListener("click", () => UI.copyText(j));
+              document.getElementById("m-ok").addEventListener("click", UI.closeModal);
+            },
+          });
+        })
+      );
+    }
+  }
+
+  function renderAll() {
+    if (!state.authenticated) return renderAuthView();
+    const labelMap = {
+      overview: "Overview", tenants: "Tenants", apps: "Applications",
+      admins: "Administrators", security: "Security & Keys", audit: "Audit Logs",
+    };
+    document.getElementById("app").innerHTML = UI.renderShell({
+      brandTitle: "NeoPush",
+      brandSubtitle: "Admin Dashboard",
+      brandIcon: "shield",
+      navItems: NAV_ITEMS,
+      activeView: state.activeView,
+      breadcrumb: ["platform", "admin", labelMap[state.activeView] || "Overview"],
+      statusText: `${fmt(state.overview.active_connections)} active WS`,
+      statusTone: "ok",
+      showTest: false,
+      showNew: false,
+      footerHtml:
+        `<div class="text-11 text-muted truncate">Signed in as ${esc(state.adminUser?.username || "")}</div>` +
+        `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-action="logout"><span class="row">${icon("log-out", "ui-icon-xs")}Sign Out</span></button>`,
     });
-    document.getElementById("t-slug").value = "";
-    document.getElementById("t-name").value = "";
-    await loadDashboard();
-  } catch (err) {
-    document.getElementById("ops-log").textContent = `Create tenant failed: ${err.message}`;
-  }
-});
-
-document.getElementById("btn-create-app").addEventListener("click", async () => {
-  try {
-    const res = await api("POST", "/admin/v1/apps", {
-      tenant_id: document.getElementById("a-tenant").value.trim(),
-      app_key: document.getElementById("a-key").value.trim(),
-      name: document.getElementById("a-name").value.trim(),
+    UI.bindShellEvents({
+      onNav: (id) => { state.activeView = id; renderAll(); },
     });
-    document.getElementById("app-secret-out").textContent = `App ID: ${res.app_id}\nSecret (copy once): ${res.app_secret}`;
-    await loadDashboard();
-  } catch (err) {
-    document.getElementById("app-secret-out").textContent = `Create app failed: ${err.message}`;
+    const root = document.getElementById("view-root");
+    if (state.activeView === "overview") root.innerHTML = renderOverview();
+    else if (state.activeView === "tenants") root.innerHTML = renderTenants();
+    else if (state.activeView === "apps") root.innerHTML = renderApps();
+    else if (state.activeView === "admins") root.innerHTML = renderAdmins();
+    else if (state.activeView === "security") root.innerHTML = renderSecurity();
+    else if (state.activeView === "audit") root.innerHTML = renderAudit();
+    bindView();
   }
-});
 
-document.getElementById("btn-rotate").addEventListener("click", async () => {
-  try {
-    const res = await api("POST", "/admin/v1/crypto/rotate");
-    document.getElementById("ops-log").textContent = JSON.stringify(res, null, 2);
-  } catch (err) {
-    document.getElementById("ops-log").textContent = `Rotate failed: ${err.message}`;
-  }
-});
-
-document.getElementById("btn-logout").addEventListener("click", async () => {
-  await api("POST", "/admin/v1/auth/logout");
-  location.reload();
-});
-
-initTheme();
-loadDashboard().catch(() => {});
+  UI.initTheme(() => { if (state.authenticated && state.activeView === "overview") renderAll(); });
+  loadAll();
+})();

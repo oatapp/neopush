@@ -1,150 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>NeoPush Tenant Portal</title>
-  <link rel="stylesheet" href="styles.css" />
+  <title>NeoPush — Tenant Portal</title>
+  <link rel="stylesheet" href="ui.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <span class="brand-icon" aria-hidden="true">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
-          </svg>
-        </span>
-        <h1>NeoPush</h1>
-        <span class="badge badge-outline">Tenant Portal</span>
-      </div>
-      <div class="topbar-actions">
-        <span id="portal-user" class="user-pill">Not signed in</span>
-        <button id="btn-logout" type="button" class="secondary btn-sm hidden">Sign Out</button>
-        <button id="btn-theme" type="button" class="btn-icon" aria-label="Toggle color theme" title="Toggle theme">
-          <svg class="icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-          </svg>
-          <svg class="icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4" />
-            <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
-          </svg>
-        </button>
-      </div>
-    </div>
-  </header>
-
-  <main class="container">
-    <section id="sso-card" class="card auth-wrap">
-      <div class="card-header">
-        <h2 class="card-title">Sign in with SSO</h2>
-        <p class="card-description">Authenticate via your organization's OIDC identity provider to manage push applications.</p>
-      </div>
-      <form id="sso-form" class="field-stack">
-        <label>Tenant Slug (optional for default IdP)
-          <input id="sso-tenant" placeholder="acme" />
-        </label>
-        <div class="actions">
-          <button id="btn-sso" type="submit" class="btn-full">Continue with OIDC SSO</button>
-        </div>
-      </form>
-    </section>
-
-    <section id="portal-main" class="portal-stack hidden">
-      <div class="page-header">
-        <div>
-          <h2 class="page-title">Application Workspace</h2>
-          <p class="page-description">Compose notifications, rotate credentials, configure webhooks, and track push tasks.</p>
-        </div>
-      </div>
-
-      <section class="card selector-grid">
-        <label>Tenant
-          <select id="sel-tenant"></select>
-        </label>
-        <label>Application
-          <select id="sel-app"></select>
-        </label>
-      </section>
-
-      <div class="two-col">
-        <section class="card">
-          <div class="card-header">
-            <h3 class="card-title">Compose Push</h3>
-            <p class="card-description">Deliver a message to a user, topic, or broadcast audience.</p>
-          </div>
-          <div class="field-stack">
-            <div class="form-grid">
-              <label>Target Type
-                <select id="p-type">
-                  <option value="user">user (QoS 1)</option>
-                  <option value="topic">topic (QoS 0)</option>
-                  <option value="broadcast">broadcast (QoS 0)</option>
-                </select>
-              </label>
-              <label>Target (user_id or topic)
-                <input id="p-target" placeholder="user-1" />
-              </label>
-            </div>
-            <label>Title
-              <input id="p-title" placeholder="Notification title" />
-            </label>
-            <label>Body
-              <textarea id="p-body" rows="3" placeholder="Notification message body"></textarea>
-            </label>
-          </div>
-          <div class="actions">
-            <button id="btn-push" type="button">Send Push</button>
-          </div>
-          <div class="log-label">Dispatch Result</div>
-          <pre id="push-out" class="log"></pre>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <h3 class="card-title">App Security &amp; Webhook</h3>
-            <p class="card-description">Configure signed webhook callbacks and rotate app secrets with a 24h grace window.</p>
-          </div>
-          <div class="field-stack">
-            <label>Webhook HTTPS URL
-              <input id="wh-url" placeholder="https://api.example.com/neopush/webhook" />
-            </label>
-            <label>Webhook Secret (write-only)
-              <input id="wh-secret" type="password" placeholder="Enter signing secret" />
-            </label>
-          </div>
-          <div class="actions">
-            <button id="btn-wh" type="button">Save Webhook</button>
-            <button id="btn-rot-secret" type="button" class="secondary">Rotate App Secret (24h Grace)</button>
-          </div>
-          <div class="log-label">Security Output</div>
-          <pre id="sec-out" class="log"></pre>
-        </section>
-      </div>
-
-      <section class="card">
-        <div class="card-header">
-          <h3 class="card-title">Recent Push Tasks</h3>
-          <p class="card-description">Latest push tasks submitted for the selected application.</p>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Task ID</th>
-                <th>Target</th>
-                <th>QoS</th>
-                <th>Status</th>
-                <th>Created</th>
-              </tr>
-            </thead>
-            <tbody id="tasks-body"></tbody>
-          </table>
-        </div>
-      </section>
-    </section>
-  </main>
-
+  <div id="app"></div>
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

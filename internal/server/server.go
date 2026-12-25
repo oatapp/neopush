@@ -644,7 +644,11 @@ func (s *Server) handleMintClientToken(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_at": now + ttl})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app_id":     strconv.FormatInt(app.AppID, 10),
+		"token":      tok,
+		"expires_at": now + ttl,
+	})
 }
 
 func (s *Server) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
