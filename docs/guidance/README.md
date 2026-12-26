@@ -12,7 +12,7 @@ For internal architecture diagrams, wire framing specs, and evolution plans, see
 | **Platform Administrator** | Operate the cluster, create/suspend tenants, set app quotas, rotate master encryption keys, review global audit logs | [Platform Administrator Guide](platform-admin.md) |
 | **Tenant Owner / Operator** | Sign in via SSO, create/manage multiple projects (apps), configure vendor credentials & templates, send/schedule/cancel campaigns, manage team RBAC | [Tenant Owner & Operator Guide](tenant-operator.md) |
 | **Backend Developer** | Sign S2S `/v1/*` requests with HMAC-SHA256, mint short-lived client JWTs, register/bind/delete devices, send & revoke pushes | [Backend Developer Guide (S2S REST API)](backend-developer.md) |
-| **Client App Developer** | Integrate the Web TypeScript SDK & Service Worker, iOS Swift SDK, or Android Kotlin SDK for real-time WebSocket + offline push | [Client App Developer Guide (SDKs)](client-sdks.md) |
+| **Client App Developer** | Integrate the Web JavaScript SDK & Service Worker, iOS Swift SDK, or Android Kotlin SDK for real-time WebSocket + offline push | [Client App Developer Guide (SDKs)](client-sdks.md) |
 | **Analytics / SRE Engineer** | Query delivery funnels and message traces, consume signed webhooks, handle DLQ, scrape Prometheus `/metrics`, run load benchmarks | [Analytics, Observability & SRE Guide](analytics-sre.md) |
 | **Everyone (Pre-launch)** | Verify required security settings before going live | [Production Security Checklist](security-checklist.md) |
 

@@ -13,7 +13,7 @@ Start with the [Guidance Overview](guidance/README.md) or jump straight to the g
 | [guidance/platform-admin.md](guidance/platform-admin.md) | Platform Administrators | `/admin` login & CSRF, admin users, tenants & OIDC SSO, apps & quotas, master key rotation, audit logs |
 | [guidance/tenant-operator.md](guidance/tenant-operator.md) | Tenant Owners & Operators | `/portal` SSO, RBAC matrix, multi-project (1:N) apps, dual-secret rotation, vendor configs, templates, campaigns |
 | [guidance/backend-developer.md](guidance/backend-developer.md) | Backend Developers | S2S HMAC-SHA256 signing (Go/TS), client JWT minting, devices/GDPR, push/revoke/receipts APIs |
-| [guidance/client-sdks.md](guidance/client-sdks.md) | Web, iOS & Android Developers | TypeScript SDK + Service Worker, Swift SDK + APNs, Kotlin SDK + FCM/HMS/MiPush |
+| [guidance/client-sdks.md](guidance/client-sdks.md) | Web, iOS & Android Developers | JavaScript SDK + Service Worker, Swift SDK + APNs, Kotlin SDK + FCM/HMS/MiPush |
 | [guidance/analytics-sre.md](guidance/analytics-sre.md) | Analytics & SRE Engineers | 5-stage funnel, traces, signed webhooks & DLQ, Prometheus `/metrics`, health probes, partitions, `neopush-bench` |
 | [guidance/security-checklist.md](guidance/security-checklist.md) | Everyone | Pre-launch production security checklist |
 

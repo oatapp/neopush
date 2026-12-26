@@ -2,16 +2,16 @@
 
 NeoPush provides lightweight zero-dependency client SDKs under `sdk/`:
 
-- Web TypeScript SDK & Service Worker: [sdk/web/neopush.ts](../../sdk/web/neopush.ts), [sdk/web/sw.js](../../sdk/web/sw.js)
+- Web JavaScript SDK (native ES module, no compiler/build step required) & Service Worker: [sdk/web/neopush.js](../../sdk/web/neopush.js), [sdk/web/sw.js](../../sdk/web/sw.js)
 - iOS Swift SDK: [sdk/ios/NeoPushClient.swift](../../sdk/ios/NeoPushClient.swift)
 - Android Kotlin protocol framing helper: [sdk/android/NeoPushClient.kt](../../sdk/android/NeoPushClient.kt)
 
-## Web app integration (TypeScript SDK + Service Worker)
+## Web app integration (JavaScript SDK + Service Worker)
 
 ### End-to-end architecture
 
 ```text
-Browser App (neopush.ts + sw.js)
+Browser App (neopush.js + sw.js)
   ├── 1. POST /api/push/token      ──► Your Backend ──► POST /v1/auth/token (HMAC)
   ├── 2. WSS /ws (16B binary)      ◄──► NeoPush Gateway (real-time QoS 1 + SYNC)
   └── 3. POST /api/push/register   ──► Your Backend ──► POST /v1/devices (web_push_sub)
@@ -20,10 +20,12 @@ Browser App (neopush.ts + sw.js)
 
 ### Step 1: Connect the real-time WebSocket client
 
-```ts
-import { NeoPushClient, type PushMessage } from "./neopush";
+Load [sdk/web/neopush.js](../../sdk/web/neopush.js) directly in any modern browser using `<script type="module">` — no TypeScript compiler or bundler required:
 
-function getOrCreateDeviceId(): string {
+```js
+import { NeoPushClient } from "./neopush.js";
+
+function getOrCreateDeviceId() {
   const key = "neopush_device_id";
   let id = localStorage.getItem(key);
   if (!id) {
@@ -49,7 +51,7 @@ const client = new NeoPushClient({
     const { token } = await res.json();
     return token;
   },
-  onMessage: (msg: PushMessage) => {
+  onMessage: (msg) => {
     console.log("Received push:", msg.title, msg.body, msg.extra);
     renderInAppBanner(msg);
     client.reportReceipt(msg.msg_id, msg.task_id, "displayed");
@@ -74,7 +76,7 @@ client.subscribe(["order-updates", "security-alerts"]);
 
 When a user clicks an in-app notification, report the click receipt:
 
-```ts
+```js
 client.reportReceipt(msg.msg_id, msg.task_id, "clicked");
 ```
 
@@ -92,15 +94,15 @@ client.reportReceipt(msg.msg_id, msg.task_id, "clicked");
 
 Serve [sdk/web/sw.js](../../sdk/web/sw.js) at your site root (`/sw.js`) so it receives background notifications even when the tab is closed:
 
-```ts
-function urlBase64ToUint8Array(base64Url: string): Uint8Array {
+```js
+function urlBase64ToUint8Array(base64Url) {
   const padding = "=".repeat((4 - (base64Url.length % 4)) % 4);
   const base64 = (base64Url + padding).replace(/-/g, "+").replace(/_/g, "/");
   const raw = atob(base64);
   return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
 }
 
-async function enableWebPush(vapidPublicKey: string, deviceId: string) {
+async function enableWebPush(vapidPublicKey, deviceId) {
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
 
   const reg = await navigator.serviceWorker.register("/sw.js");
