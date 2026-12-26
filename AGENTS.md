@@ -54,4 +54,4 @@ make sqlc              # 按 sqlc.yaml 重新生成 internal/storage/db 代码
 
 - 新增或修改模块需附带对应 `*_test.go` 单元测试并确保 `go test -race -shuffle=on ./...` 与 `go vet ./...` 全部通过。
 - 涉及 Lua CAS、PostgreSQL 分区、`FOR UPDATE SKIP LOCKED` 与 SQL 约束的变更，需同步维护 `//go:build integration` 集成测试。
-- 修改架构边界、协议帧格式或对外 API 时，同步更新 `ARCHITECTURE.md`、`README.md` 与 `ROADMAP.md`。
+- 修改架构边界、协议帧格式或对外 API 时，同步更新 `docs/ARCHITECTURE.md`、`README.md` 与相关 `docs/guidance/` 文档。

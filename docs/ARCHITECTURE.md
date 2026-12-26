@@ -47,9 +47,18 @@ NeoPush 是一个面向 **Web / iOS / Android** 的高并发推送服务。v1 �
 - **PostgreSQL**：`apps`（`app_secret_enc` / `vendor_configs_enc` / `webhook_secret_enc` 均经 AES-256-GCM 加密）、`devices`（`(app_id, vendor, push_token)` 活跃部分唯一索引与 `(app_id, tags)` `btree_gin` 复合索引）、`templates`、`push_tasks`、`push_task_timezone_runs`、`topic_subscriptions`、`user_seq`、`task_funnel_stats`，以及按 UTC 天范围分区的 `user_inbox` 与 `delivery_logs`。
 - **Redis**：在线路由 `np:route:{app:uid}`、网关存活 `np:gw:alive:{gw_id}`、设备 ACK 游标 `np:ack:{app:uid}:{device_id}`、用户时区日频控 `np:freq:{app:uid}:YYYYMMDD`、内部消息总线流 `np:bus:{lane}`、厂商重试延时队列 `np:delay:{shard}`。
 
-## 5. v2 性能演进边界
+## 5. v2 演进边界与路线图
+
+### 架构演进边界
 
 1. `gateway` 不直连 PostgreSQL，保持无状态水平扩展。
 2. `pkg/protocol` 零网络库依赖，可无痛切换 `gnet`/`netpoll`/QUIC。
 3. 跨模块投递统一经 `bus.Queue`，Redis Streams → Kafka 零业务改动。
 4. 回执异步经 `analytics.Sink`，PostgreSQL → ClickHouse 零业务改动。
+
+### 远期演进（v2 百万级架构）
+
+- **网络层升级**：基于零依赖 `pkg/protocol` 接入 `gnet`/`netpoll`（epoll/kqueue）与 QUIC/HTTP3，实现单机百万长连接与内核参数调优。
+- **基础设施平滑替换**：通过既有接口将 `bus.Queue` 由 Redis Streams 切换至 Kafka，将 `analytics.Sink` 由 PostgreSQL 切换至 ClickHouse 实时 OLAP。
+- **超大规模推送与存储**：引入共享 `broadcast_inbox` + Topic 级游标支撑可补拉大广播；标签圈人升级至 RoaringBitmap；`user_inbox` 迁往 ScyllaDB 并支持跨机房多活。
+- **智能运营能力**：A/B Test 自动流量分配、发送时间智能预测（STO）与多角色企业级 RBAC。

@@ -74,6 +74,7 @@ make build-bench
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, 16B binary protocol, QoS 1 loop, and storage split
-- [ROADMAP.md](ROADMAP.md) — Delivered v1 summary, v1.x production hardening, and v2 evolution
+- [docs/README.md](docs/README.md) — Documentation index
+- [docs/guidance/README.md](docs/guidance/README.md) — Role-based user, operator, SDK, and SRE guides
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture, 16B binary protocol, QoS 1 loop, storage split, and v2 roadmap
 - [AGENTS.md](AGENTS.md) — Module boundaries, coding standards, and repository index
