@@ -17,9 +17,9 @@ func TestEmbeddedHandlersServeSharedAndLocalAssetsWithCSP(t *testing.T) {
 		handler http.Handler
 		paths   []string
 	}{
-		{"static", Handler(), []string{"/", "/ui.css", "/ui.js", "/app.js"}},
-		{"portal", PortalHandler(), []string{"/", "/ui.css", "/ui.js", "/app.js"}},
-		{"admin", AdminHandler(), []string{"/", "/ui.css", "/ui.js", "/app.js"}},
+		{"static", Handler(), []string{"/", "/ui.css", "/i18n.js", "/ui.js", "/app.js"}},
+		{"portal", PortalHandler(), []string{"/", "/ui.css", "/i18n.js", "/ui.js", "/app.js"}},
+		{"admin", AdminHandler(), []string{"/", "/ui.css", "/i18n.js", "/ui.js", "/app.js"}},
 	}
 
 	for _, tc := range cases {
@@ -61,6 +61,7 @@ func TestEmbeddedAssetsAreCSPCompliantAndSelfContained(t *testing.T) {
 	inlineEventAttrRe := regexp.MustCompile(`(?i)\bon(?:click|change|input|submit|load|error|keydown|keyup|mouseover)\s*=\s*["']`)
 
 	files := []string{
+		"shared/i18n.js",
 		"shared/ui.js",
 		"static/index.html",
 		"static/app.js",
@@ -94,6 +95,32 @@ func TestEmbeddedAssetsAreCSPCompliantAndSelfContained(t *testing.T) {
 		}
 		if inlineEventAttrRe.MatchString(text) {
 			t.Errorf("%s contains inline on*= event handler attribute", name)
+		}
+	}
+}
+
+func TestEmbeddedHTMLIncludesI18nScript(t *testing.T) {
+	t.Parallel()
+
+	pages := []string{
+		"static/index.html",
+		"portal/index.html",
+		"admin/index.html",
+	}
+	for _, page := range pages {
+		raw, err := fs.ReadFile(embeddedAssets, page)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", page, err)
+		}
+		html := string(raw)
+		i18nIdx := strings.Index(html, "i18n.js")
+		uiIdx := strings.Index(html, "ui.js")
+		appIdx := strings.Index(html, "app.js")
+		if i18nIdx < 0 || uiIdx < 0 || appIdx < 0 {
+			t.Fatalf("%s missing script reference (i18n=%d ui=%d app=%d)", page, i18nIdx, uiIdx, appIdx)
+		}
+		if !(i18nIdx < uiIdx && uiIdx < appIdx) {
+			t.Fatalf("%s must load scripts in order i18n.js -> ui.js -> app.js", page)
 		}
 	}
 }

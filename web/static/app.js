@@ -5,6 +5,10 @@
   const esc = UI.escapeHtml;
   const fmt = UI.formatNumber;
   const icon = UI.icon;
+  const t = UI.t;
+  const th = UI.th;
+
+  UI.initLang(() => renderAll());
 
   const MAGIC = 0x9e;
   const VER = 0x10;
@@ -39,6 +43,12 @@
   function saveJson(key, val) {
     try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
   }
+  function statusFilterLabel(st) {
+    if (st === "All") return t("common.all");
+    const k = "status." + String(st || "").toLowerCase();
+    const res = t(k);
+    return res === k ? st : res;
+  }
 
   let ws = null;
   let wsSeq = 1;
@@ -53,8 +63,8 @@
     tasks: [],
     devices: [],
     segments: loadJson(SEG_KEY, [
-      { id: "seg_vip", name: "VIP iOS Users", all: ["vip"], any: [], not: ["muted"] },
-      { id: "seg_beta", name: "Beta Testers", all: [], any: ["beta", "internal"], not: [] },
+      { id: "seg_vip", name: t("static.audiences.defaultSegVip"), all: ["vip"], any: [], not: ["muted"] },
+      { id: "seg_beta", name: t("static.audiences.defaultSegBeta"), all: [], any: ["beta", "internal"], not: [] },
     ]),
     topics: loadJson(TOPIC_KEY, ["order-updates", "news", "security-alerts"]),
     templates: loadJson(TPL_KEY, [
@@ -77,7 +87,7 @@
     traceMsgId: "",
     traceEvents: [],
     wsState: "disconnected",
-    wsLogs: ["Ready. Configure credentials or click Connect /ws."],
+    wsLogs: [t("static.ws.readyLog")],
     wsTopicDraft: "order-updates",
 
     overviewChart: "funnel",
@@ -97,9 +107,9 @@
     composer: {
       bizMsgId: "",
       templateCode: "",
-      title: "Your order #4821 has shipped",
-      subtitle: "Express Courier · Arriving Tomorrow",
-      body: "Tap to view live tracking and delivery instructions for your package.",
+      title: t("static.compose.defaultTitle"),
+      subtitle: t("static.compose.defaultSubtitle"),
+      body: t("static.compose.defaultBody"),
       deepLink: "neopush://orders/4821",
       includeImage: false,
       imageUrl: UI.SAMPLE_BANNER_SVG,
@@ -124,8 +134,8 @@
     quickTest: {
       targetType: "user",
       target: "user-1",
-      title: "Hello from NeoPush",
-      body: "Delivered over 16B binary WebSocket framing!",
+      title: t("static.quickTest.defaultTitle"),
+      body: t("static.quickTest.defaultBody"),
       lastResult: null,
     },
   };
@@ -204,7 +214,7 @@
     try {
       const userId = state.cfg.wsUser.trim();
       const deviceId = state.cfg.wsDevice.trim();
-      if (!deviceId) throw new Error("Device ID is required");
+      if (!deviceId) throw new Error(t("static.ws.deviceRequired"));
       await signedFetch("POST", "/v1/devices", {
         device_id: deviceId,
         user_id: userId,
@@ -212,7 +222,7 @@
         vendor: "none",
       });
       const tokRes = await signedFetch("POST", "/v1/auth/token", { user_id: userId, device_id: deviceId });
-      if (!tokRes.token) throw new Error("Token mint returned empty token");
+      if (!tokRes.token) throw new Error(t("static.ws.emptyToken"));
       if (tokRes.app_id) {
         state.cfg.appId = String(tokRes.app_id);
         saveJson(CFG_KEY, state.cfg);
@@ -258,7 +268,7 @@
             payload: f.body,
           });
           if (state.capturedEvents.length > 50) state.capturedEvents.length = 50;
-          UI.toast("WS PUSH received", f.body.title || `msg_id=${msgId}`);
+          UI.toast(t("static.ws.receivedToast"), f.body.title || `msg_id=${msgId}`);
           refreshData();
         }
       };
@@ -274,7 +284,7 @@
     } catch (err) {
       state.wsState = "error";
       pushWsLog(`Connect failed: ${err.message}`);
-      UI.toast("WS connect failed", err.message, "error");
+      UI.toast(t("static.ws.connectFailed"), err.message, "error");
       renderAll();
     }
   }
@@ -334,9 +344,9 @@
   async function loadAggregateFunnel() {
     const totals = { accepted: 0, dispatched: 0, delivered: 0, displayed: 0, clicked: 0, failed: 0, revoked: 0 };
     const sample = state.tasks.slice(0, 12);
-    await Promise.all(sample.map(async (t) => {
+    await Promise.all(sample.map(async (task) => {
       try {
-        const res = await signedFetch("GET", `/v1/tasks/${encodeURIComponent(t.task_id)}/stats`);
+        const res = await signedFetch("GET", `/v1/tasks/${encodeURIComponent(task.task_id)}/stats`);
         const f = res.funnel || {};
         Object.keys(totals).forEach((k) => { totals[k] += Number(f[k] || 0); });
       } catch (_) {}
@@ -410,28 +420,30 @@
   }
   function matchTagFilter(dev, seg) {
     const tags = Array.isArray(dev.tags) ? dev.tags : [];
-    const hasAll = !seg.all.length || seg.all.every((t) => tags.includes(t));
-    const hasAny = !seg.any.length || seg.any.some((t) => tags.includes(t));
-    const hasNot = !seg.not.length || seg.not.every((t) => !tags.includes(t));
+    const hasAll = !seg.all.length || seg.all.every((tg) => tags.includes(tg));
+    const hasAny = !seg.any.length || seg.any.some((tg) => tags.includes(tg));
+    const hasNot = !seg.not.length || seg.not.every((tg) => !tags.includes(tg));
     return hasAll && hasAny && hasNot;
   }
 
   // ---------- Views ----------
-  const NAV_ITEMS = [
-    { id: "overview", label: "Overview", icon: "layout-grid" },
-    { id: "campaigns", label: "Campaigns", icon: "megaphone", match: ["compose"] },
-    { id: "audiences", label: "Audiences", icon: "users" },
-    { id: "devices", label: "Devices", icon: "smartphone" },
-    { id: "templates", label: "Templates", icon: "layout-template" },
-    {
-      id: "receipts",
-      label: "Receipts & WS",
-      icon: "receipt",
-      badge: () => (state.wsState === "online" ? "WS" : ""),
-      badgeOk: true,
-    },
-    { id: "settings", label: "Settings", icon: "settings" },
-  ];
+  function getNavItems() {
+    return [
+      { id: "overview", label: t("static.nav.overview"), icon: "layout-grid" },
+      { id: "campaigns", label: t("static.nav.campaigns"), icon: "megaphone", match: ["compose"] },
+      { id: "audiences", label: t("static.nav.audiences"), icon: "users" },
+      { id: "devices", label: t("static.nav.devices"), icon: "smartphone" },
+      { id: "templates", label: t("static.nav.templates"), icon: "layout-template" },
+      {
+        id: "receipts",
+        label: t("static.nav.receipts"),
+        icon: "receipt",
+        badge: () => (state.wsState === "online" ? "WS" : ""),
+        badgeOk: true,
+      },
+      { id: "settings", label: t("static.nav.settings"), icon: "settings" },
+    ];
+  }
 
   function renderOverview() {
     const f = state.funnelTotals || computeFunnelTotals();
@@ -441,92 +453,92 @@
 
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Overview</h1>' +
-      '<p class="page-subtitle">Real-time delivery telemetry across WebSocket 16B binary gateway and offline push vendors.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.overview.title"))}</h1>` +
+      `<p class="page-subtitle">${esc(t("static.overview.subtitle"))}</p></div>` +
       '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">5-Stage Funnel</button>` +
-      `<button type="button" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">Task Activity</button>` +
+      `<button type="button" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">${esc(t("static.overview.tabFunnel"))}</button>` +
+      `<button type="button" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">${esc(t("static.overview.tabTasks"))}</button>` +
       "</div></div>" +
       '<div class="kpi-grid">' +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">Delivered (ACK)</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.delivered)}</span><span class="kpi-chip kpi-chip-emerald">${deliveryRate}%</span></div><p class="kpi-foot">${fmt(f.accepted)} accepted · ${fmt(f.dispatched)} dispatched</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">Displayed / Clicked</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.displayed)}</span><span class="kpi-chip kpi-chip-blue">${clickRate}% CTR</span></div><p class="kpi-foot">${fmt(f.clicked)} clicks reported</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">Failed / Revoked</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.failed)}</span><span class="kpi-chip ${f.failed > 0 ? "kpi-chip-red" : ""}">${fmt(f.revoked)} revoked</span></div><p class="kpi-foot">Terminal exception states</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">Active Devices / WS</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.devices.length)}</span><span class="kpi-chip kpi-chip-emerald">${fmt(state.activeConns)} ws</span></div><p class="kpi-foot">${fmt(state.tasks.length)} recent task(s)</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.delivered)}</span><span class="kpi-chip kpi-chip-emerald">${deliveryRate}%</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDeliveredFoot", { accepted: fmt(f.accepted), dispatched: fmt(f.dispatched) }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.displayed)}</span><span class="kpi-chip kpi-chip-blue">${esc(t("static.overview.kpiCtrChip", { ctr: clickRate }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDisplayedFoot", { clicked: fmt(f.clicked) }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.failed)}</span><span class="kpi-chip ${f.failed > 0 ? "kpi-chip-red" : ""}">${esc(t("static.overview.kpiRevokedChip", { revoked: fmt(f.revoked) }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiFailedFoot"))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.devices.length)}</span><span class="kpi-chip kpi-chip-emerald">${esc(t("static.overview.kpiWsChip", { count: fmt(state.activeConns) }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDevicesFoot", { tasks: fmt(state.tasks.length) }))}</p></div>` +
       "</div>" +
       '<div class="overview-grid">' +
       '<div class="shadcn-card card-pad">' +
       '<div class="card-head"><div>' +
-      `<h2 class="card-title">${state.overviewChart === "funnel" ? "Delivery Conversion Funnel" : "Recent Tasks by QoS & Volume"}</h2>` +
-      '<p class="card-sub">Aggregated from /v1/tasks/{task_id}/stats</p></div>' +
-      `<button type="button" id="btn-refresh-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}Refresh</button></div>` +
+      `<h2 class="card-title">${esc(state.overviewChart === "funnel" ? t("static.overview.chartFunnelTitle") : t("static.overview.chartTasksTitle"))}</h2>` +
+      `<p class="card-sub">${esc(t("static.overview.chartSub"))}</p></div>` +
+      `<button type="button" id="btn-refresh-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button></div>` +
       '<div class="chart-wrap"><canvas id="overview-chart" class="chart-canvas"></canvas></div>' +
       "</div>" +
       '<div class="shadcn-card card-pad flex-col-between">' +
-      '<div><div class="card-head"><h2 class="card-title">Recent Push Tasks</h2>' +
-      '<button type="button" class="shadcn-btn-ghost btn-xs" data-jump="campaigns">View all</button></div>' +
+      `<div><div class="card-head"><h2 class="card-title">${esc(t("static.overview.recentTasks"))}</h2>` +
+      `<button type="button" class="shadcn-btn-ghost btn-xs" data-jump="campaigns">${esc(t("common.viewAll"))}</button></div>` +
       '<div class="stack-sm">' +
       (recent.length
-        ? recent.map((t) => {
-            const p = UI.parseJSONSafe(t.payload, {});
+        ? recent.map((task) => {
+            const p = UI.parseJSONSafe(task.payload, {});
             return (
               '<div class="issue-item">' +
-              `<div class="row-between"><span class="font-medium truncate">${esc(p.title || t.template_code || "Task")}</span>${UI.statusBadge(t.status)}</div>` +
-              `<div class="row-between text-11 text-muted mono"><span>#${esc(t.task_id)}</span><span>${esc(t.target_type)} · QoS ${esc(t.qos)}</span></div>` +
+              `<div class="row-between"><span class="font-medium truncate">${esc(p.title || task.template_code || t("static.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
+              `<div class="row-between text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div>` +
               "</div>"
             );
           }).join("")
-        : '<div class="issue-item text-muted">No tasks yet. Send a test push or compose a campaign.</div>') +
+        : `<div class="issue-item text-muted">${esc(t("static.overview.noTasks"))}</div>`) +
       "</div></div>" +
-      `<button type="button" class="shadcn-btn-primary w-full" data-jump="compose">${icon("plus", "ui-icon-xs")}Compose New Push</button>` +
+      `<button type="button" class="shadcn-btn-primary w-full" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.overview.composeBtn"))}</button>` +
       "</div></div>"
     );
   }
 
   function renderCampaigns() {
     const q = state.campaignSearch.toLowerCase();
-    const filtered = state.tasks.filter((t) => {
-      const label = UI.taskStatusLabel(t.status);
+    const filtered = state.tasks.filter((task) => {
+      const label = UI.taskStatusLabel(task.status);
       const matchSt = state.campaignStatusFilter === "All" || label === state.campaignStatusFilter;
-      const p = UI.parseJSONSafe(t.payload, {});
-      const matchQ = !q || String(t.task_id).includes(q) || String(t.target_type).toLowerCase().includes(q) || String(p.title || "").toLowerCase().includes(q);
+      const p = UI.parseJSONSafe(task.payload, {});
+      const matchQ = !q || String(task.task_id).includes(q) || String(task.target_type).toLowerCase().includes(q) || String(p.title || "").toLowerCase().includes(q);
       return matchSt && matchQ;
     });
     const tabs = ["All", "Completed", "Pending", "Running", "Cancelled", "Failed"];
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Campaigns</h1><p class="page-subtitle">Real push tasks from <code>GET /v1/tasks</code> with funnel inspection and cancellation.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.campaigns.title"))}</h1><p class="page-subtitle">${th("static.campaigns.subtitle", { endpoint: "<code>GET /v1/tasks</code>" })}</p></div>` +
       '<div class="page-actions">' +
-      `<button type="button" id="btn-refresh-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}Refresh</button>` +
-      `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}New Campaign</button>` +
+      `<button type="button" id="btn-refresh-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+      `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.campaigns.newBtn"))}</button>` +
       "</div></div>" +
       '<div class="shadcn-card">' +
       '<div class="table-toolbar">' +
-      `<input id="inp-cmp-search" class="shadcn-input input-max-xs" value="${esc(state.campaignSearch)}" placeholder="Search task ID, title, target..." />` +
+      `<input id="inp-cmp-search" class="shadcn-input input-max-xs" value="${esc(state.campaignSearch)}" placeholder="${esc(t("static.campaigns.searchPlaceholder"))}" />` +
       '<div class="shadcn-tabs-list">' +
-      tabs.map((st) => `<button type="button" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${st}</button>`).join("") +
+      tabs.map((st) => `<button type="button" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`).join("") +
       "</div></div>" +
       '<div class="table-wrap"><table><thead><tr>' +
-      "<th>Task</th><th>Target</th><th>QoS</th><th>Status</th><th>Created</th><th class=\"text-right\">Actions</th>" +
+      `<th>${esc(t("static.campaigns.colTask"))}</th><th>${esc(t("static.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
       "</tr></thead><tbody>" +
       (filtered.length
-        ? filtered.map((t) => {
-            const p = UI.parseJSONSafe(t.payload, {});
-            const stLabel = UI.taskStatusLabel(t.status);
+        ? filtered.map((task) => {
+            const p = UI.parseJSONSafe(task.payload, {});
+            const stLabel = UI.taskStatusLabel(task.status);
             return (
               "<tr>" +
-              `<td><div class="font-medium">${esc(p.title || t.template_code || "Push Task")}</div><div class="mono text-11 text-muted">${esc(t.task_id)}</div></td>` +
-              `<td class="mono text-11 text-muted">${esc(t.target_type)}</td>` +
-              `<td><span class="badge badge-outline">QoS ${esc(t.qos)}</span></td>` +
-              `<td>${UI.statusBadge(t.status)}</td>` +
-              `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(t.created_at))}</td>` +
+              `<td><div class="font-medium">${esc(p.title || task.template_code || t("static.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted">${esc(task.task_id)}</div></td>` +
+              `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+              `<td><span class="badge badge-outline">QoS ${esc(task.qos)}</span></td>` +
+              `<td>${UI.statusBadge(task.status)}</td>` +
+              `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(task.created_at))}</td>` +
               '<td class="text-right whitespace-nowrap">' +
-              `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(t.task_id)}">Inspect</button>` +
-              `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(t.task_id)}">Duplicate</button>` +
-              (stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(t.task_id)}">Cancel</button>` : "") +
+              `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(task.task_id)}">${esc(t("common.inspect"))}</button>` +
+              `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(task.task_id)}">${esc(t("common.duplicate"))}</button>` +
+              (stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(task.task_id)}">${esc(t("common.cancel"))}</button>` : "") +
               "</td></tr>"
             );
           }).join("")
-        : '<tr><td colspan="6" class="td-empty">No push tasks found.</td></tr>') +
+        : `<tr><td colspan="6" class="td-empty">${esc(t("static.campaigns.empty"))}</td></tr>`) +
       "</tbody></table></div></div>"
     );
   }
@@ -534,13 +546,13 @@
   function renderAudiences() {
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Audiences</h1><p class="page-subtitle">Build structured TagFilter segments (<code>all / any / not</code>) and manage user topic subscriptions.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.audiences.title"))}</h1><p class="page-subtitle">${th("static.audiences.subtitle", { ops: "<code>all / any / not</code>" })}</p></div>` +
       '<div class="page-actions">' +
       '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">Tag Segments (${state.segments.length})</button>` +
-      `<button type="button" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">Topics (${state.topics.length})</button>` +
+      `<button type="button" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">${esc(t("static.audiences.tabSegments", { count: state.segments.length }))}</button>` +
+      `<button type="button" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">${esc(t("static.audiences.tabTopics", { count: state.topics.length }))}</button>` +
       "</div>" +
-      `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${state.audienceTab === "segments" ? "New Segment" : "Subscribe User"}</button>` +
+      `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(state.audienceTab === "segments" ? t("static.audiences.newSegment") : t("static.audiences.subscribeUser"))}</button>` +
       "</div></div>" +
       (state.audienceTab === "segments"
         ? '<div class="card-grid-3">' +
@@ -550,27 +562,27 @@
             return (
               '<div class="shadcn-card card-pad flex-col-between">' +
               '<div class="stack-sm">' +
-              `<div class="row-start-between"><div class="text-sm font-semibold">${esc(seg.name)}</div><button type="button" class="shadcn-btn-danger btn-xs" data-del-seg="${esc(seg.id)}" title="Delete">${icon("trash-2", "ui-icon-xs")}</button></div>` +
+              `<div class="row-start-between"><div class="text-sm font-semibold">${esc(seg.name)}</div><button type="button" class="shadcn-btn-danger btn-xs" data-del-seg="${esc(seg.id)}" title="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button></div>` +
               `<div class="inset-box mono text-11 text-muted break-all">${esc(expr)}</div>` +
               "</div>" +
               '<div class="row-between border-top">' +
-              `<div><div class="kpi-value">${fmt(count)}</div><div class="text-11 text-muted">Matching loaded devices</div></div>` +
-              `<button type="button" class="shadcn-btn-outline btn-xs" data-target-seg="${esc(seg.id)}">Target</button>` +
+              `<div><div class="kpi-value">${fmt(count)}</div><div class="text-11 text-muted">${esc(t("static.audiences.matchingDevices"))}</div></div>` +
+              `<button type="button" class="shadcn-btn-outline btn-xs" data-target-seg="${esc(seg.id)}">${esc(t("common.target"))}</button>` +
               "</div></div>"
             );
           }).join("") +
           "</div>"
         : '<div class="shadcn-card">' +
           '<div class="table-wrap"><table><thead><tr>' +
-          "<th>Topic</th><th>Management</th><th class=\"text-right\">Actions</th>" +
+          `<th>${esc(t("static.audiences.colTopic"))}</th><th>${esc(t("static.audiences.colManagement"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
           "</tr></thead><tbody>" +
           state.topics.map((tp) => (
             "<tr>" +
             `<td class="mono font-medium">${esc(tp)}</td>` +
-            '<td class="text-muted">Subscribed via <code>POST /v1/topics/subscribe</code></td>' +
+            `<td class="text-muted">${th("static.audiences.mgmtDesc", { endpoint: "<code>POST /v1/topics/subscribe</code>" })}</td>` +
             '<td class="text-right whitespace-nowrap">' +
-            `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">Send Push</button>` +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-unsub-topic="${esc(tp)}">Unsubscribe User</button>` +
+            `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">${esc(t("common.sendPush"))}</button>` +
+            `<button type="button" class="shadcn-btn-ghost btn-xs" data-unsub-topic="${esc(tp)}">${esc(t("static.audiences.unsubUserBtn"))}</button>` +
             "</td></tr>"
           )).join("") +
           "</tbody></table></div></div>")
@@ -587,65 +599,65 @@
     });
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Devices</h1><p class="page-subtitle">Registered endpoints from <code>GET /v1/devices</code> with tag management and quick targeting.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.devices.title"))}</h1><p class="page-subtitle">${th("static.devices.subtitle", { endpoint: "<code>GET /v1/devices</code>" })}</p></div>` +
       '<div class="page-actions">' +
-      `<button type="button" id="btn-refresh-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}Refresh</button>` +
-      `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}Register Device</button>` +
+      `<button type="button" id="btn-refresh-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+      `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.devices.registerBtn"))}</button>` +
       "</div></div>" +
       '<div class="shadcn-card">' +
       '<div class="table-toolbar">' +
-      `<input id="inp-dev-search" class="shadcn-input input-max-xs mono" value="${esc(state.deviceSearch)}" placeholder="Search device, user, token..." />` +
+      `<input id="inp-dev-search" class="shadcn-input input-max-xs mono" value="${esc(state.deviceSearch)}" placeholder="${esc(t("static.devices.searchPlaceholder"))}" />` +
       '<div class="row">' +
       '<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto">' +
-      ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${p === "All" ? "All Platforms" : p}</option>`).join("") +
+      ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
       "</select>" +
       '<select id="sel-dev-vendor" class="shadcn-select shadcn-select-auto">' +
-      ["All", "none", "apns", "fcm", "webpush", "hms", "xiaomi"].map((v) => `<option value="${v}" ${state.deviceVendorFilter === v ? "selected" : ""}>${v === "All" ? "All Vendors" : v}</option>`).join("") +
+      ["All", "none", "apns", "fcm", "webpush", "hms", "xiaomi"].map((v) => `<option value="${v}" ${state.deviceVendorFilter === v ? "selected" : ""}>${esc(v === "All" ? t("common.allVendors") : v)}</option>`).join("") +
       "</select></div></div>" +
       '<div class="table-wrap"><table><thead><tr>' +
-      "<th>Device / User</th><th>Platform &amp; Vendor</th><th>Tags</th><th>Status</th><th>Last Active</th><th class=\"text-right\">Actions</th>" +
+      `<th>${esc(t("static.devices.colDeviceUser"))}</th><th>${esc(t("static.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("static.devices.colLastActive"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
       "</tr></thead><tbody>" +
       (filtered.length
         ? filtered.map((d) => (
             "<tr>" +
-            `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || "anonymous")}</div></td>` +
-            `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || "none")}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || "WS-only")}</div></td>` +
-            `<td><div class="row-wrap">${(d.tags || []).length ? d.tags.map((t) => `<span class="badge badge-outline">${esc(t)}</span>`).join("") : '<span class="text-muted">—</span>'}</div></td>` +
+            `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
+            `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
+            `<td><div class="row-wrap">${(d.tags || []).length ? d.tags.map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") : '<span class="text-muted">—</span>'}</div></td>` +
             `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
             `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(d.last_active_at))}</td>` +
             '<td class="text-right whitespace-nowrap">' +
-            `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">Test</button>` +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-tags-dev="${esc(d.device_id)}">Tags</button>` +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-copy-dev="${esc(d.device_id)}" title="Copy ID">${icon("copy", "ui-icon-xs")}</button>` +
-            `<button type="button" class="shadcn-btn-danger btn-xs" data-del-dev="${esc(d.device_id)}" title="Delete">${icon("trash-2", "ui-icon-xs")}</button>` +
+            `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">${esc(t("common.test"))}</button>` +
+            `<button type="button" class="shadcn-btn-ghost btn-xs" data-tags-dev="${esc(d.device_id)}">${esc(t("common.tags"))}</button>` +
+            `<button type="button" class="shadcn-btn-ghost btn-xs" data-copy-dev="${esc(d.device_id)}" title="${esc(t("static.devices.copyIdTitle"))}">${icon("copy", "ui-icon-xs")}</button>` +
+            `<button type="button" class="shadcn-btn-danger btn-xs" data-del-dev="${esc(d.device_id)}" title="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button>` +
             "</td></tr>"
           )).join("")
-        : '<tr><td colspan="6" class="td-empty">No devices registered.</td></tr>') +
+        : `<tr><td colspan="6" class="td-empty">${esc(t("static.devices.empty"))}</td></tr>`) +
       "</tbody></table></div></div>"
     );
   }
 
   function renderTemplates() {
     const q = state.templateSearch.toLowerCase();
-    const filtered = state.templates.filter((t) =>
-      !q || t.template_code.toLowerCase().includes(q) || (t.title_tpl || "").toLowerCase().includes(q)
+    const filtered = state.templates.filter((tpl) =>
+      !q || tpl.template_code.toLowerCase().includes(q) || (tpl.title_tpl || "").toLowerCase().includes(q)
     );
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Templates</h1><p class="page-subtitle">Localized message templates synced to <code>POST /v1/templates</code>.</p></div>' +
-      `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}New Template</button>` +
+      `<div><h1 class="page-title">${esc(t("static.templates.title"))}</h1><p class="page-subtitle">${th("static.templates.subtitle", { endpoint: "<code>POST /v1/templates</code>" })}</p></div>` +
+      `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.templates.newBtn"))}</button>` +
       "</div>" +
-      `<div class="mb-4"><input id="inp-tpl-search" class="shadcn-input input-max-sm" value="${esc(state.templateSearch)}" placeholder="Search template code or title..." /></div>` +
+      `<div class="mb-4"><input id="inp-tpl-search" class="shadcn-input input-max-sm" value="${esc(state.templateSearch)}" placeholder="${esc(t("static.templates.searchPlaceholder"))}" /></div>` +
       '<div class="card-grid-2">' +
-      filtered.map((t) => (
+      filtered.map((tpl) => (
         '<div class="shadcn-card card-pad flex-col-between">' +
         '<div class="stack-sm">' +
-        `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(t.template_code)}</div><div class="text-11 text-muted">locale: ${esc(t.locale || "en-US")}</div></div><span class="badge badge-outline">v${esc(t.version || 1)}</span></div>` +
-        `<div class="inset-box"><div class="text-xs font-semibold">${esc(t.title_tpl)}</div><div class="text-xs text-muted mt-1">${esc(t.body_tpl)}</div></div>` +
+        `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(tpl.template_code)}</div><div class="text-11 text-muted">${esc(t("static.templates.localeLine", { locale: tpl.locale || "en-US" }))}</div></div><span class="badge badge-outline">v${esc(tpl.version || 1)}</span></div>` +
+        `<div class="inset-box"><div class="text-xs font-semibold">${esc(tpl.title_tpl)}</div><div class="text-xs text-muted mt-1">${esc(tpl.body_tpl)}</div></div>` +
         "</div>" +
         '<div class="row-between border-top">' +
-        `<button type="button" class="shadcn-btn-danger btn-xs" data-del-tpl="${esc(t.template_code)}">Remove</button>` +
-        `<button type="button" class="shadcn-btn-primary btn-xs" data-use-tpl="${esc(t.template_code)}">Use in Composer</button>` +
+        `<button type="button" class="shadcn-btn-danger btn-xs" data-del-tpl="${esc(tpl.template_code)}">${esc(t("common.remove"))}</button>` +
+        `<button type="button" class="shadcn-btn-primary btn-xs" data-use-tpl="${esc(tpl.template_code)}">${esc(t("static.templates.useBtn"))}</button>` +
         "</div></div>"
       )).join("") +
       "</div>"
@@ -656,24 +668,24 @@
     const wsBadge = state.wsState === "online" ? UI.statusBadge("Online") : UI.statusBadge("Disconnected");
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Receipts &amp; Live WS</h1><p class="page-subtitle">Trace message lifecycle events, send receipts/revokes, and test 16-byte binary WebSocket framing.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.receipts.title"))}</h1><p class="page-subtitle">${esc(t("static.receipts.subtitle"))}</p></div>` +
       '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-rcpt-tab="trace" data-active="${state.receiptsTab === "trace"}">Message Trace &amp; Receipts</button>` +
-      `<button type="button" class="shadcn-tab" data-rcpt-tab="ws" data-active="${state.receiptsTab === "ws"}">Live WebSocket 16B</button>` +
+      `<button type="button" class="shadcn-tab" data-rcpt-tab="trace" data-active="${state.receiptsTab === "trace"}">${esc(t("static.receipts.tabTrace"))}</button>` +
+      `<button type="button" class="shadcn-tab" data-rcpt-tab="ws" data-active="${state.receiptsTab === "ws"}">${esc(t("static.receipts.tabWs"))}</button>` +
       "</div></div>" +
       (state.receiptsTab === "trace"
         ? '<div class="stack-lg">' +
           '<div class="shadcn-card card-pad">' +
-          '<div class="card-head"><h2 class="card-title">Lookup Message Trace</h2><span class="text-xs text-muted mono">GET /v1/messages/{msg_id}/trace</span></div>' +
+          `<div class="card-head"><h2 class="card-title">${esc(t("static.receipts.lookupTitle"))}</h2><span class="text-xs text-muted mono">GET /v1/messages/{msg_id}/trace</span></div>` +
           '<div class="row-wrap">' +
-          `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" value="${esc(state.traceMsgId)}" placeholder="64-bit msg_id" />` +
-          `<button type="button" id="btn-trace-go" class="shadcn-btn-primary btn-xs">Trace</button>` +
-          `<button type="button" id="btn-report-displayed" class="shadcn-btn-outline btn-xs">Report Displayed</button>` +
-          `<button type="button" id="btn-report-clicked" class="shadcn-btn-outline btn-xs">Report Clicked</button>` +
-          `<button type="button" id="btn-revoke-msg" class="shadcn-btn-danger btn-xs">Revoke Message</button>` +
+          `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" value="${esc(state.traceMsgId)}" placeholder="${esc(t("static.receipts.msgIdPlaceholder"))}" />` +
+          `<button type="button" id="btn-trace-go" class="shadcn-btn-primary btn-xs">${esc(t("static.receipts.traceBtn"))}</button>` +
+          `<button type="button" id="btn-report-displayed" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.reportDisplayed"))}</button>` +
+          `<button type="button" id="btn-report-clicked" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.reportClicked"))}</button>` +
+          `<button type="button" id="btn-revoke-msg" class="shadcn-btn-danger btn-xs">${esc(t("static.receipts.revokeBtn"))}</button>` +
           "</div>" +
           (state.traceEvents.length
-            ? '<div class="table-wrap mt-4"><table><thead><tr><th>Event</th><th>Channel</th><th>Device</th><th>Latency</th><th>Time</th><th class="text-right">JSON</th></tr></thead><tbody>' +
+            ? `<div class="table-wrap mt-4"><table><thead><tr><th>${esc(t("common.event"))}</th><th>${esc(t("common.channel"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.latency"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.json"))}</th></tr></thead><tbody>` +
               state.traceEvents.map((ev, i) => (
                 "<tr>" +
                 `<td>${UI.statusBadge(ev.event_type)}</td>` +
@@ -681,15 +693,15 @@
                 `<td class="mono text-11">${esc(ev.device_id || "—")}</td>` +
                 `<td class="mono text-11">${esc(ev.latency_ms ? ev.latency_ms + "ms" : "—")}</td>` +
                 `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(ev.created_at))}</td>` +
-                `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-trace-json="${i}">JSON</button></td></tr>`
+                `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-trace-json="${i}">${esc(t("common.json"))}</button></td></tr>`
               )).join("") +
               "</tbody></table></div>"
-            : '<p class="text-xs text-muted mt-3">Enter a msg_id from a delivery receipt or WS frame to inspect chronological funnel events.</p>') +
+            : `<p class="text-xs text-muted mt-3">${esc(t("static.receipts.emptyTrace"))}</p>`) +
           "</div>" +
           '<div class="shadcn-card">' +
-          '<div class="table-toolbar"><span class="text-sm font-semibold">Captured Live WS Receipts</span>' +
-          `<button type="button" id="btn-clear-captured" class="shadcn-btn-ghost btn-xs">Clear</button></div>` +
-          '<div class="table-wrap"><table><thead><tr><th>Msg ID</th><th>Task ID</th><th>Event</th><th>Device</th><th>Time</th><th class="text-right">Inspect</th></tr></thead><tbody>' +
+          `<div class="table-toolbar"><span class="text-sm font-semibold">${esc(t("static.receipts.capturedTitle"))}</span>` +
+          `<button type="button" id="btn-clear-captured" class="shadcn-btn-ghost btn-xs">${esc(t("common.clear"))}</button></div>` +
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("static.receipts.colMsgId"))}</th><th>${esc(t("static.receipts.colTaskId"))}</th><th>${esc(t("common.event"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.inspect"))}</th></tr></thead><tbody>` +
           (state.capturedEvents.length
             ? state.capturedEvents.map((ev, i) => (
                 "<tr>" +
@@ -698,29 +710,29 @@
                 `<td>${UI.statusBadge("delivered")}</td>` +
                 `<td class="mono text-11">${esc(ev.device_id)}</td>` +
                 `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(ev.timestamp))}</td>` +
-                `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-cap-json="${i}">JSON</button></td></tr>`
+                `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-cap-json="${i}">${esc(t("common.json"))}</button></td></tr>`
               )).join("")
-            : '<tr><td colspan="6" class="td-empty">No live WebSocket frames captured yet.</td></tr>') +
+            : `<tr><td colspan="6" class="td-empty">${esc(t("static.receipts.emptyCaptured"))}</td></tr>`) +
           "</tbody></table></div></div></div>"
         : '<div class="card-grid-2">' +
           '<div class="shadcn-card card-pad stack-md">' +
-          `<div class="row-between"><h2 class="card-title">Binary WebSocket Client</h2>${wsBadge}</div>` +
-          '<p class="card-sub">Connects to <code>/ws</code> with 16-byte header, auto-registers device, mints JWT, and ACKs incoming QoS 1 pushes.</p>' +
+          `<div class="row-between"><h2 class="card-title">${esc(t("static.receipts.wsClientTitle"))}</h2>${wsBadge}</div>` +
+          `<p class="card-sub">${th("static.receipts.wsClientDesc", { endpoint: "<code>/ws</code>" })}</p>` +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">User ID</label><input id="ws-user-inp" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-          `<div><label class="field-label">Device ID</label><input id="ws-dev-inp" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
+          `<div><label class="field-label">${esc(t("common.user"))}</label><input id="ws-user-inp" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
+          `<div><label class="field-label">${esc(t("common.device"))}</label><input id="ws-dev-inp" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
           "</div>" +
           `<div class="row-wrap">` +
-          `<button type="button" id="btn-ws-connect" class="shadcn-btn-primary btn-xs">${state.wsState === "online" ? "Reconnect /ws" : "Connect /ws"}</button>` +
-          `<button type="button" id="btn-ws-disconnect" class="shadcn-btn-outline btn-xs" ${state.wsState !== "online" ? "disabled" : ""}>Disconnect</button>` +
-          `<button type="button" id="btn-ws-sync" class="shadcn-btn-outline btn-xs">Send SYNC_REQ</button>` +
+          `<button type="button" id="btn-ws-connect" class="shadcn-btn-primary btn-xs">${esc(state.wsState === "online" ? t("static.receipts.wsReconnect") : t("static.receipts.wsConnect"))}</button>` +
+          `<button type="button" id="btn-ws-disconnect" class="shadcn-btn-outline btn-xs" ${state.wsState !== "online" ? "disabled" : ""}>${esc(t("static.receipts.wsDisconnect"))}</button>` +
+          `<button type="button" id="btn-ws-sync" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.wsSync"))}</button>` +
           "</div>" +
           '<div class="border-top stack-sm">' +
-          '<label class="field-label">Subscribe Topic (SUB_REQ)</label>' +
-          `<div class="row"><input id="ws-topic-inp" class="shadcn-input mono" value="${esc(state.wsTopicDraft)}" /><button type="button" id="btn-ws-sub" class="shadcn-btn-outline btn-xs">Subscribe</button></div>` +
+          `<label class="field-label">${esc(t("static.receipts.wsSubLabel"))}</label>` +
+          `<div class="row"><input id="ws-topic-inp" class="shadcn-input mono" value="${esc(state.wsTopicDraft)}" /><button type="button" id="btn-ws-sub" class="shadcn-btn-outline btn-xs">${esc(t("common.subscribe"))}</button></div>` +
           "</div></div>" +
           '<div class="shadcn-card card-pad stack-sm">' +
-          `<div class="row-between"><h2 class="card-title">Frame Log</h2><span class="mono text-11 text-muted">last_inbox_seq: ${lastInboxSeq}</span></div>` +
+          `<div class="row-between"><h2 class="card-title">${esc(t("static.receipts.wsFrameLogTitle"))}</h2><span class="mono text-11 text-muted">last_inbox_seq: ${lastInboxSeq}</span></div>` +
           `<pre id="ws-log-box" class="code-block log-box">${esc(state.wsLogs.join("\n"))}</pre>` +
           "</div></div>")
     );
@@ -729,24 +741,27 @@
   function renderSettings() {
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Settings &amp; Credentials</h1><p class="page-subtitle">Configure local HMAC-SHA256 API credentials for the Dev Console. Stored only in browser <code>localStorage</code>.</p></div>' +
-      '<a class="shadcn-btn-outline btn-xs" href="/portal/">' + icon("external-link", "ui-icon-xs") + "Open Tenant Portal</a>" +
+      `<div><h1 class="page-title">${esc(t("static.settings.title"))}</h1><p class="page-subtitle">${th("static.settings.subtitle", { storage: "<code>localStorage</code>" })}</p></div>` +
+      `<a class="shadcn-btn-outline btn-xs" href="/portal/">${icon("external-link", "ui-icon-xs")}${esc(t("static.settings.openPortal"))}</a>` +
       "</div>" +
       '<div class="card-grid-2">' +
       '<div class="shadcn-card card-pad stack-md">' +
-      '<h2 class="card-title">S2S HMAC Credentials</h2>' +
-      `<div><label class="field-label">App Key</label><input id="cfg-key" class="shadcn-input mono" value="${esc(state.cfg.appKey)}" /></div>` +
-      `<div><label class="field-label">App Secret</label><input id="cfg-secret" type="password" class="shadcn-input mono" value="${esc(state.cfg.appSecret)}" /></div>` +
-      `<div><label class="field-label">App ID (auto-filled on WS connect)</label><input id="cfg-appid" class="shadcn-input mono" value="${esc(state.cfg.appId)}" placeholder="Auto-discovered from /v1/auth/token" /></div>` +
+      `<h2 class="card-title">${esc(t("static.settings.hmacTitle"))}</h2>` +
+      `<div><label class="field-label">${esc(t("common.appKey"))}</label><input id="cfg-key" class="shadcn-input mono" value="${esc(state.cfg.appKey)}" /></div>` +
+      `<div><label class="field-label">${esc(t("static.settings.appSecretLabel"))}</label><input id="cfg-secret" type="password" class="shadcn-input mono" value="${esc(state.cfg.appSecret)}" /></div>` +
+      `<div><label class="field-label">${esc(t("static.settings.appIdLabel"))}</label><input id="cfg-appid" class="shadcn-input mono" value="${esc(state.cfg.appId)}" placeholder="${esc(t("static.settings.appIdPlaceholder"))}" /></div>` +
       '<div class="row-wrap">' +
-      '<button type="button" id="btn-cfg-save" class="shadcn-btn-primary btn-xs">Save &amp; Verify</button>' +
-      '<button type="button" id="btn-cfg-reset" class="shadcn-btn-outline btn-xs">Reset Dev Defaults</button>' +
+      `<button type="button" id="btn-cfg-save" class="shadcn-btn-primary btn-xs">${esc(t("static.settings.saveVerify"))}</button>` +
+      `<button type="button" id="btn-cfg-reset" class="shadcn-btn-outline btn-xs">${esc(t("static.settings.resetDefaults"))}</button>` +
       "</div></div>" +
       '<div class="shadcn-card card-pad stack-md">' +
-      '<h2 class="card-title">Default WebSocket Client</h2>' +
-      `<div><label class="field-label">User ID</label><input id="cfg-ws-user" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-      `<div><label class="field-label">Device ID</label><input id="cfg-ws-dev" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
-      '<div class="inset-box text-xs text-muted">For multi-tenant production management, OIDC SSO, and encrypted vendor keys (.p8 / FCM v1 / VAPID / HMS / Xiaomi), open the <strong>Tenant Portal</strong> or internal <strong>Admin Dashboard</strong>.</div>' +
+      `<h2 class="card-title">${esc(t("static.settings.defaultWsTitle"))}</h2>` +
+      `<div><label class="field-label">${esc(t("common.user"))}</label><input id="cfg-ws-user" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
+      `<div><label class="field-label">${esc(t("common.device"))}</label><input id="cfg-ws-dev" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
+      `<div class="inset-box text-xs text-muted">${th("static.settings.prodNote", {
+        portal: `<strong>${esc(t("static.settings.prodNotePortal"))}</strong>`,
+        admin: `<strong>${esc(t("static.settings.prodNoteAdmin"))}</strong>`,
+      })}</div>` +
       "</div></div>"
     );
   }
@@ -758,39 +773,39 @@
     const acc = (key, num, title, sub) => (
       `<button type="button" class="accordion-trigger" data-acc="${key}">` +
       `<div class="row min-w-0"><span class="accordion-step">${num}</span>` +
-      `<div class="min-w-0"><div class="text-sm font-medium">${title}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div></div>` +
+      `<div class="min-w-0"><div class="text-sm font-medium">${esc(title)}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div></div>` +
       icon(state.openSections[key] ? "chevron-up" : "chevron-down", "ui-icon-sm") +
       "</button>"
     );
     const targetSummary =
-      c.targetType === "user" ? `Users: ${c.userIds || "—"}` :
-      c.targetType === "device" ? `Devices: ${c.deviceIds || "—"}` :
-      c.targetType === "topic" ? `Topic: ${c.topic || "—"}` :
-      c.targetType === "tag" ? `TagFilter (${c.tagAll || c.tagAny || c.tagNot || "all"})` :
-      "Broadcast (all active devices)";
+      c.targetType === "user" ? t("static.compose.targetUsers", { val: c.userIds || "—" }) :
+      c.targetType === "device" ? t("static.compose.targetDevices", { val: c.deviceIds || "—" }) :
+      c.targetType === "topic" ? t("static.compose.targetTopic", { val: c.topic || "—" }) :
+      c.targetType === "tag" ? t("static.compose.targetTag", { val: c.tagAll || c.tagAny || c.tagNot || "all" }) :
+      t("static.compose.targetBroadcast");
 
     const formHtml =
       '<div class="stack-lg">' +
       '<div class="shadcn-card">' +
-      acc("payload", "1", "Message & Payload", c.title || c.templateCode || "Untitled") +
+      acc("payload", "1", t("static.compose.secPayload"), c.title || c.templateCode || t("static.compose.untitled")) +
       (state.openSections.payload
         ? '<div class="accordion-body">' +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">Title</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
-          `<div><label class="field-label">Subtitle (iOS preview)</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
+          `<div><label class="field-label">${esc(t("common.title"))}</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.subtitleLabel"))}</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
           "</div>" +
-          `<div><label class="field-label">Body</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
+          `<div><label class="field-label">${esc(t("common.body"))}</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">Deep Link</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
-          `<div><label class="field-label">Template Code (optional)</label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.deepLinkLabel"))}</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.templateCodeOpt"))}</label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
           "</div>" +
-          `<label class="shadcn-checkbox-row"><input id="c-chk-img" type="checkbox" ${c.includeImage ? "checked" : ""} /> Attach rich image preview</label>` +
-          '<div><div class="row-between mb-1"><span class="field-label">Custom Extra Data</span><button type="button" id="btn-add-extra" class="shadcn-btn-ghost btn-xs">+ Add</button></div>' +
+          `<label class="shadcn-checkbox-row"><input id="c-chk-img" type="checkbox" ${c.includeImage ? "checked" : ""} /> ${esc(t("static.compose.attachImage"))}</label>` +
+          `<div><div class="row-between mb-1"><span class="field-label">${esc(t("static.compose.customExtra"))}</span><button type="button" id="btn-add-extra" class="shadcn-btn-ghost btn-xs">${esc(t("common.add"))}</button></div>` +
           '<div class="stack-sm">' +
           c.extraRows.map((r) => (
             '<div class="kv-row">' +
-            `<input class="shadcn-input mono" data-ekey="${esc(r.id)}" value="${esc(r.key)}" placeholder="key" />` +
-            `<input class="shadcn-input mono" data-eval="${esc(r.id)}" value="${esc(r.value)}" placeholder="value" />` +
+            `<input class="shadcn-input mono" data-ekey="${esc(r.id)}" value="${esc(r.key)}" placeholder="${esc(t("common.key"))}" />` +
+            `<input class="shadcn-input mono" data-eval="${esc(r.id)}" value="${esc(r.value)}" placeholder="${esc(t("common.value"))}" />` +
             `<button type="button" class="shadcn-btn-ghost btn-icon" data-edel="${esc(r.id)}">${icon("trash-2", "ui-icon-xs")}</button>` +
             "</div>"
           )).join("") +
@@ -798,7 +813,7 @@
         : "") +
       "</div>" +
       '<div class="shadcn-card">' +
-      acc("target", "2", "Target Audience", targetSummary) +
+      acc("target", "2", t("static.compose.secTarget"), targetSummary) +
       (state.openSections.target
         ? '<div class="accordion-body">' +
           '<div class="shadcn-tabs-list tabs-grid-5">' +
@@ -807,45 +822,45 @@
           )).join("") +
           "</div>" +
           (c.targetType === "user"
-            ? `<div><label class="field-label">User IDs (comma-separated)</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" placeholder="user-1, user-2" /></div>`
+            ? `<div><label class="field-label">${esc(t("static.compose.userIdsLabel"))}</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" placeholder="user-1, user-2" /></div>`
             : c.targetType === "device"
-            ? `<div><label class="field-label">Device IDs (comma-separated)</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" placeholder="dev-1, dev-2" /></div>`
+            ? `<div><label class="field-label">${esc(t("static.compose.deviceIdsLabel"))}</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" placeholder="dev-1, dev-2" /></div>`
             : c.targetType === "topic"
-            ? `<div><label class="field-label">Topic</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" placeholder="order-updates" /></div>`
+            ? `<div><label class="field-label">${esc(t("common.topic"))}</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" placeholder="order-updates" /></div>`
             : c.targetType === "tag"
             ? '<div class="form-grid-2">' +
               `<div><label class="field-label">ALL (AND)</label><input id="c-tag-all" class="shadcn-input mono" value="${esc(c.tagAll)}" placeholder="vip, pro" /></div>` +
               `<div><label class="field-label">ANY (OR)</label><input id="c-tag-any" class="shadcn-input mono" value="${esc(c.tagAny)}" placeholder="beta, ios" /></div>` +
               `<div><label class="field-label">NOT</label><input id="c-tag-not" class="shadcn-input mono" value="${esc(c.tagNot)}" placeholder="muted" /></div>` +
               "</div>"
-            : '<div class="inset-box text-xs text-muted">Broadcast defaults to QoS 0 to protect against write amplification.</div>') +
+            : `<div class="inset-box text-xs text-muted">${esc(t("static.compose.broadcastNote"))}</div>`) +
           "</div>"
         : "") +
       "</div>" +
       '<div class="shadcn-card">' +
-      acc("delivery", "3", "Delivery & QoS", `QoS ${c.qos} · TTL ${c.ttlSec}s · Collapse: ${c.collapseKey || "none"}`) +
+      acc("delivery", "3", t("static.compose.secDelivery"), t("static.compose.deliverySub", { qos: c.qos, ttl: c.ttlSec, collapse: c.collapseKey || t("common.none") })) +
       (state.openSections.delivery
         ? '<div class="accordion-body"><div class="form-grid-2">' +
-          `<div><label class="field-label">QoS Level</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>QoS 1 (at-least-once)</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>QoS 0 (best-effort)</option></select></div>` +
-          `<div><label class="field-label">TTL (seconds)</label><input id="c-ttl" type="number" min="0" max="2419200" class="shadcn-input mono" value="${esc(c.ttlSec)}" /></div>` +
-          `<div><label class="field-label">Collapse Key</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
-          `<div><label class="field-label">Rate Limit QPS</label><input id="c-qps" type="number" min="0" class="shadcn-input mono" value="${esc(c.rateLimitQps)}" /></div>` +
-          `<div><label class="field-label">Biz Msg ID (idempotency)</label><input id="c-bizid" class="shadcn-input mono" value="${esc(c.bizMsgId)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.qosLevelLabel"))}</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>${esc(t("static.compose.qos1Opt"))}</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>${esc(t("static.compose.qos0Opt"))}</option></select></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.ttlLabel"))}</label><input id="c-ttl" type="number" min="0" max="2419200" class="shadcn-input mono" value="${esc(c.ttlSec)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.collapseKeyLabel"))}</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.rateLimitLabel"))}</label><input id="c-qps" type="number" min="0" class="shadcn-input mono" value="${esc(c.rateLimitQps)}" /></div>` +
+          `<div><label class="field-label">${esc(t("static.compose.bizMsgIdLabel"))}</label><input id="c-bizid" class="shadcn-input mono" value="${esc(c.bizMsgId)}" /></div>` +
           "</div></div>"
         : "") +
       "</div>" +
       '<div class="shadcn-card">' +
-      acc("schedule", "4", "Scheduling", c.scheduleMode === "now" ? "Send immediately" : `Scheduled: ${c.scheduleAt || "pick time"}`) +
+      acc("schedule", "4", t("static.compose.secSchedule"), c.scheduleMode === "now" ? t("static.compose.sendImmediately") : t("static.compose.scheduledSub", { time: c.scheduleAt || t("static.compose.pickTime") })) +
       (state.openSections.schedule
         ? '<div class="accordion-body">' +
           '<div class="shadcn-tabs-list">' +
-          `<button type="button" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">Send Now</button>` +
-          `<button type="button" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">Scheduled</button>` +
+          `<button type="button" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">${esc(t("static.compose.sendNow"))}</button>` +
+          `<button type="button" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">${esc(t("static.compose.scheduled"))}</button>` +
           "</div>" +
           (c.scheduleMode === "scheduled"
             ? '<div class="form-grid-2">' +
-              `<div><label class="field-label">Fire At (local time)</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div>` +
-              `<label class="shadcn-checkbox-row"><input id="c-respect-tz" type="checkbox" ${c.respectTimezone ? "checked" : ""} /> Respect device timezone</label>` +
+              `<div><label class="field-label">${esc(t("static.compose.fireAtLabel"))}</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div>` +
+              `<label class="shadcn-checkbox-row"><input id="c-respect-tz" type="checkbox" ${c.respectTimezone ? "checked" : ""} /> ${esc(t("static.compose.respectTimezone"))}</label>` +
               "</div>"
             : "") +
           "</div>"
@@ -854,24 +869,24 @@
 
     const jsonHtml =
       '<div class="shadcn-card card-pad stack-md">' +
-      '<div class="row-between"><span class="text-sm font-medium">Raw PushRequest JSON</span><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">Copy</button></div>' +
+      `<div class="row-between"><span class="text-sm font-medium">${esc(t("static.compose.rawJsonTitle"))}</span><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
       `<textarea id="raw-json-ed" class="shadcn-textarea shadcn-textarea-code" rows="16">${esc(JSON.stringify(buildPushRequest(), null, 2))}</textarea>` +
-      '<div class="row-between"><span class="text-xs text-muted">Syncs payload, target, and delivery settings</span><button type="button" id="btn-apply-json" class="shadcn-btn-primary btn-xs">Apply to Form</button></div>' +
+      `<div class="row-between"><span class="text-xs text-muted">${esc(t("static.compose.syncsDesc"))}</span><button type="button" id="btn-apply-json" class="shadcn-btn-primary btn-xs">${esc(t("static.compose.applyToForm"))}</button></div>` +
       "</div>";
 
     const curlHtml =
       '<div class="shadcn-card card-pad stack-md">' +
-      '<div class="row-between"><span class="text-sm font-medium">cURL / HMAC-SHA256</span><button type="button" id="btn-copy-curl" class="shadcn-btn-outline btn-xs">Copy</button></div>' +
+      `<div class="row-between"><span class="text-sm font-medium">cURL / HMAC-SHA256</span><button type="button" id="btn-copy-curl" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
       `<pre class="code-block">${esc(generateCurlSnippet())}</pre>` +
       "</div>";
 
     return (
       '<div class="page-header">' +
-      '<div><h1 class="page-title">Compose Push</h1><p class="page-subtitle">Visual Form ↔ Raw JSON ↔ cURL composer with live device preview.</p></div>' +
+      `<div><h1 class="page-title">${esc(t("static.compose.title"))}</h1><p class="page-subtitle">${esc(t("static.compose.subtitle"))}</p></div>` +
       '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">Visual Form</button>` +
-      `<button type="button" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">Raw JSON</button>` +
-      `<button type="button" class="shadcn-tab" data-comp-tab="curl" data-active="${state.composerTab === "curl"}">cURL / HMAC</button>` +
+      `<button type="button" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">${esc(t("static.compose.tabForm"))}</button>` +
+      `<button type="button" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">${esc(t("static.compose.tabJson"))}</button>` +
+      `<button type="button" class="shadcn-tab" data-comp-tab="curl" data-active="${state.composerTab === "curl"}">${esc(t("static.compose.tabCurl"))}</button>` +
       "</div></div>" +
       '<div class="compose-grid">' +
       '<div class="stack-lg">' +
@@ -880,8 +895,8 @@
       `<div class="row"><span class="mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}">${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B</span>` +
       `<progress class="byte-meter ${over ? "over" : ""}" value="${Math.min(bytes, PAYLOAD_MAX_BYTES)}" max="${PAYLOAD_MAX_BYTES}"></progress></div>` +
       '<div class="row">' +
-      '<button type="button" class="shadcn-btn-outline btn-xs" data-jump="campaigns">Cancel</button>' +
-      `<button type="button" id="btn-review-push" class="shadcn-btn-primary btn-xs" ${over ? "disabled" : ""}>Review &amp; Publish</button>` +
+      `<button type="button" class="shadcn-btn-outline btn-xs" data-jump="campaigns">${esc(t("common.cancel"))}</button>` +
+      `<button type="button" id="btn-review-push" class="shadcn-btn-primary btn-xs" ${over ? "disabled" : ""}>${esc(t("static.compose.reviewPublish"))}</button>` +
       "</div></div></div>" +
       '<div class="compose-right stack-lg" id="compose-right-pane">' +
       renderPreviewAndQuickSend() +
@@ -904,11 +919,14 @@
         expanded: state.previewExpanded,
       }) +
       '<div class="shadcn-card card-pad stack-sm">' +
-      `<div class="row-between"><span class="text-sm font-medium">Live WebSocket &amp; Quick Test</span>${UI.statusBadge(state.wsState === "online" ? "Online" : "Disconnected")}</div>` +
-      `<p class="text-xs text-muted">Active connections: <strong class="mono">${fmt(state.activeConns)}</strong> · last_inbox_seq: <strong class="mono">${lastInboxSeq}</strong></p>` +
+      `<div class="row-between"><span class="text-sm font-medium">${esc(t("static.compose.sideWsTitle"))}</span>${UI.statusBadge(state.wsState === "online" ? "Online" : "Disconnected")}</div>` +
+      `<p class="text-xs text-muted">${th("static.compose.sideWsStats", {
+        conns: `<strong class="mono">${fmt(state.activeConns)}</strong>`,
+        seq: `<strong class="mono">${lastInboxSeq}</strong>`,
+      })}</p>` +
       '<div class="row">' +
-      `<button type="button" id="btn-side-ws" class="shadcn-btn-outline btn-xs">${state.wsState === "online" ? "Open WS Log" : "Connect /ws"}</button>` +
-      '<button type="button" id="btn-side-test" class="shadcn-btn-primary btn-xs">Quick Test Push</button>' +
+      `<button type="button" id="btn-side-ws" class="shadcn-btn-outline btn-xs">${esc(state.wsState === "online" ? t("static.compose.openWsLog") : t("static.compose.connectWs"))}</button>` +
+      `<button type="button" id="btn-side-test" class="shadcn-btn-primary btn-xs">${esc(t("static.compose.quickTestBtn"))}</button>` +
       "</div></div>"
     );
   }
@@ -918,18 +936,18 @@
     if (prefillTarget) state.quickTest.target = prefillTarget;
     if (prefillType) state.quickTest.targetType = prefillType;
     UI.openModal({
-      title: "Quick Test Push",
+      title: t("static.quickTest.modalTitle"),
       bodyHtml:
         '<div class="form-grid-2">' +
-        `<div><label class="field-label">Target Type</label><select id="qt-type" class="shadcn-select"><option value="user" ${state.quickTest.targetType === "user" ? "selected" : ""}>user (QoS 1)</option><option value="device" ${state.quickTest.targetType === "device" ? "selected" : ""}>device (QoS 1)</option><option value="topic" ${state.quickTest.targetType === "topic" ? "selected" : ""}>topic (QoS 0)</option><option value="broadcast" ${state.quickTest.targetType === "broadcast" ? "selected" : ""}>broadcast (QoS 0)</option></select></div>` +
-        `<div><label class="field-label">Target ID / Topic</label><input id="qt-target" class="shadcn-input mono" value="${esc(state.quickTest.target)}" /></div>` +
+        `<div><label class="field-label">${esc(t("common.targetType"))}</label><select id="qt-type" class="shadcn-select"><option value="user" ${state.quickTest.targetType === "user" ? "selected" : ""}>${esc(t("static.quickTest.optUser"))}</option><option value="device" ${state.quickTest.targetType === "device" ? "selected" : ""}>${esc(t("static.quickTest.optDevice"))}</option><option value="topic" ${state.quickTest.targetType === "topic" ? "selected" : ""}>${esc(t("static.quickTest.optTopic"))}</option><option value="broadcast" ${state.quickTest.targetType === "broadcast" ? "selected" : ""}>${esc(t("static.quickTest.optBroadcast"))}</option></select></div>` +
+        `<div><label class="field-label">${esc(t("static.quickTest.targetLabel"))}</label><input id="qt-target" class="shadcn-input mono" value="${esc(state.quickTest.target)}" /></div>` +
         "</div>" +
-        `<div><label class="field-label">Title</label><input id="qt-title" class="shadcn-input" value="${esc(state.quickTest.title)}" /></div>` +
-        `<div><label class="field-label">Body</label><input id="qt-body" class="shadcn-input" value="${esc(state.quickTest.body)}" /></div>` +
+        `<div><label class="field-label">${esc(t("common.title"))}</label><input id="qt-title" class="shadcn-input" value="${esc(state.quickTest.title)}" /></div>` +
+        `<div><label class="field-label">${esc(t("common.body"))}</label><input id="qt-body" class="shadcn-input" value="${esc(state.quickTest.body)}" /></div>` +
         (state.quickTest.lastResult ? `<pre class="code-block code-block-soft">${esc(JSON.stringify(state.quickTest.lastResult, null, 2))}</pre>` : ""),
       footerHtml:
-        '<button type="button" id="qt-cancel" class="shadcn-btn-outline btn-xs">Close</button>' +
-        '<button type="button" id="qt-send" class="shadcn-btn-primary btn-xs">Send Test</button>',
+        `<button type="button" id="qt-cancel" class="shadcn-btn-outline btn-xs">${esc(t("common.close"))}</button>` +
+        `<button type="button" id="qt-send" class="shadcn-btn-primary btn-xs">${esc(t("static.quickTest.sendBtn"))}</button>`,
       onMount: () => {
         document.getElementById("qt-cancel").addEventListener("click", UI.closeModal);
         document.getElementById("qt-send").addEventListener("click", async () => {
@@ -946,10 +964,10 @@
             const res = await signedFetch("POST", "/v1/push", req);
             state.quickTest.lastResult = res;
             UI.closeModal();
-            UI.toast("Test push accepted", `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
+            UI.toast(t("static.quickTest.acceptedToast"), `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
             await refreshData();
           } catch (err) {
-            UI.toast("Test push failed", err.message, "error");
+            UI.toast(t("static.quickTest.failedToast"), err.message, "error");
           }
         });
       },
@@ -986,34 +1004,34 @@
           let funnel = {};
           try { funnel = (await signedFetch("GET", `/v1/tasks/${encodeURIComponent(id)}/stats`)).funnel || {}; } catch (_) {}
           UI.openModal({
-            title: `Task #${id}`,
+            title: t("static.campaigns.inspectTitle", { id }),
             wide: true,
             bodyHtml:
               '<div class="kpi-grid">' +
               ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
-                `<div class="shadcn-card card-pad-sm"><div class="kpi-label">${k}</div><div class="kpi-value">${fmt(funnel[k] || 0)}</div></div>`
+                `<div class="shadcn-card card-pad-sm"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="kpi-value">${fmt(funnel[k] || 0)}</div></div>`
               ).join("") +
               "</div>" +
-              `<div class="text-xs text-muted">clicked: ${fmt(funnel.clicked || 0)} · failed: ${fmt(funnel.failed || 0)} · revoked: ${fmt(funnel.revoked || 0)}</div>` +
+              `<div class="text-xs text-muted">${esc(t("static.campaigns.inspectSummary", { clicked: fmt(funnel.clicked || 0), failed: fmt(funnel.failed || 0), revoked: fmt(funnel.revoked || 0) }))}</div>` +
               `<pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
-            footerHtml: '<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">Close</button>',
+            footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
             onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
           });
         })
       );
       document.querySelectorAll("[data-dup-task]").forEach((b) =>
         b.addEventListener("click", () => {
-          const t = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
-          if (!t) return;
-          const p = UI.parseJSONSafe(t.payload, {});
+          const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
+          if (!task) return;
+          const p = UI.parseJSONSafe(task.payload, {});
           state.composer.title = p.title || "";
           state.composer.body = p.body || "";
           state.composer.deepLink = p.deep_link || "";
-          state.composer.targetType = t.target_type || "user";
-          state.composer.qos = Number(t.qos || 0);
+          state.composer.targetType = task.target_type || "user";
+          state.composer.qos = Number(task.qos || 0);
           state.activeView = "compose";
           renderAll();
-          UI.toast("Task duplicated", "Loaded into Composer.");
+          UI.toast(t("static.campaigns.dupToast"), t("static.campaigns.dupDesc"));
         })
       );
       document.querySelectorAll("[data-cancel-task]").forEach((b) =>
@@ -1021,9 +1039,9 @@
           const id = b.getAttribute("data-cancel-task");
           try {
             const res = await signedFetch("POST", `/v1/tasks/${encodeURIComponent(id)}/cancel`, {});
-            UI.toast(res.cancelled ? "Task cancelled" : "Task already completed", `task_id=${id}`);
+            UI.toast(res.cancelled ? t("static.campaigns.cancelledToast") : t("static.campaigns.alreadyCompletedToast"), `task_id=${id}`);
             await refreshData();
-          } catch (err) { UI.toast("Cancel failed", err.message, "error"); }
+          } catch (err) { UI.toast(t("static.campaigns.cancelFailed"), err.message, "error"); }
         })
       );
     }
@@ -1063,17 +1081,17 @@
         b.addEventListener("click", () => {
           const tp = b.getAttribute("data-unsub-topic");
           UI.openModal({
-            title: `Unsubscribe from ${tp}`,
-            bodyHtml: `<div><label class="field-label">User ID</label><input id="unsub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>`,
-            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-go" class="shadcn-btn-primary btn-xs">Unsubscribe</button>',
+            title: t("static.audiences.unsubTitle", { topic: tp }),
+            bodyHtml: `<div><label class="field-label">${esc(t("common.user"))}</label><input id="unsub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-go" class="shadcn-btn-primary btn-xs">${esc(t("common.unsubscribe"))}</button>`,
             onMount: () => {
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
               document.getElementById("m-go").addEventListener("click", async () => {
                 try {
                   await signedFetch("POST", "/v1/topics/unsubscribe", { user_id: document.getElementById("unsub-u").value.trim(), topics: [tp] });
                   UI.closeModal();
-                  UI.toast("Unsubscribed", `Removed user from ${tp}`);
-                } catch (err) { UI.toast("Unsubscribe failed", err.message, "error"); }
+                  UI.toast(t("static.audiences.unsubToast"), t("static.audiences.unsubDesc", { topic: tp }));
+                } catch (err) { UI.toast(t("static.audiences.unsubFailed"), err.message, "error"); }
               });
             },
           });
@@ -1083,13 +1101,13 @@
       if (newAud) newAud.addEventListener("click", () => {
         if (state.audienceTab === "segments") {
           UI.openModal({
-            title: "Create Tag Segment",
+            title: t("static.audiences.createSegTitle"),
             bodyHtml:
-              '<div><label class="field-label">Segment Name</label><input id="ns-name" class="shadcn-input" placeholder="US VIP Users" /></div>' +
-              '<div><label class="field-label">ALL (AND, comma-separated)</label><input id="ns-all" class="shadcn-input mono" placeholder="vip, pro" /></div>' +
-              '<div><label class="field-label">ANY (OR)</label><input id="ns-any" class="shadcn-input mono" placeholder="ios, android" /></div>' +
-              '<div><label class="field-label">NOT</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>',
-            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Save Segment</button>',
+              `<div><label class="field-label">${esc(t("static.audiences.segNameLabel"))}</label><input id="ns-name" class="shadcn-input" placeholder="${esc(t("static.audiences.segNamePlaceholder"))}" /></div>` +
+              `<div><label class="field-label">${esc(t("static.audiences.segAllLabel"))}</label><input id="ns-all" class="shadcn-input mono" placeholder="vip, pro" /></div>` +
+              `<div><label class="field-label">${esc(t("static.audiences.segAnyLabel"))}</label><input id="ns-any" class="shadcn-input mono" placeholder="ios, android" /></div>` +
+              `<div><label class="field-label">${esc(t("static.audiences.segNotLabel"))}</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.audiences.saveSegBtn"))}</button>`,
             onMount: () => {
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
               document.getElementById("m-s").addEventListener("click", () => {
@@ -1105,17 +1123,17 @@
                 saveJson(SEG_KEY, state.segments);
                 UI.closeModal();
                 renderAll();
-                UI.toast("Segment saved", name);
+                UI.toast(t("static.audiences.segSavedToast"), name);
               });
             },
           });
         } else {
           UI.openModal({
-            title: "Subscribe User to Topic",
+            title: t("static.audiences.subTitle"),
             bodyHtml:
-              `<div><label class="field-label">User ID</label><input id="sub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-              '<div><label class="field-label">Topics (comma-separated)</label><input id="sub-t" class="shadcn-input mono" placeholder="order-updates, alerts" /></div>',
-            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Subscribe</button>',
+              `<div><label class="field-label">${esc(t("common.user"))}</label><input id="sub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
+              `<div><label class="field-label">${esc(t("static.audiences.topicsLabel"))}</label><input id="sub-t" class="shadcn-input mono" placeholder="order-updates, alerts" /></div>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.subscribe"))}</button>`,
             onMount: () => {
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
               document.getElementById("m-s").addEventListener("click", async () => {
@@ -1128,8 +1146,8 @@
                   saveJson(TOPIC_KEY, state.topics);
                   UI.closeModal();
                   renderAll();
-                  UI.toast("Subscribed", `${userId} → ${topics.join(", ")}`);
-                } catch (err) { UI.toast("Subscribe failed", err.message, "error"); }
+                  UI.toast(t("static.audiences.subToast"), `${userId} → ${topics.join(", ")}`);
+                } catch (err) { UI.toast(t("static.audiences.subFailed"), err.message, "error"); }
               });
             },
           });
@@ -1149,17 +1167,17 @@
       const reg = document.getElementById("btn-reg-dev");
       if (reg) reg.addEventListener("click", () => {
         UI.openModal({
-          title: "Register Device",
+          title: t("static.devices.regTitle"),
           bodyHtml:
             '<div class="form-grid-2">' +
-            '<div><label class="field-label">Device ID</label><input id="rd-id" class="shadcn-input mono" placeholder="dev-ios-1" /></div>' +
-            '<div><label class="field-label">User ID</label><input id="rd-user" class="shadcn-input mono" placeholder="user-1" /></div>' +
-            '<div><label class="field-label">Platform</label><select id="rd-plat" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>' +
-            '<div><label class="field-label">Vendor</label><select id="rd-vendor" class="shadcn-select"><option value="none">none</option><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option></select></div>' +
+            `<div><label class="field-label">${esc(t("common.device"))}</label><input id="rd-id" class="shadcn-input mono" placeholder="dev-ios-1" /></div>` +
+            `<div><label class="field-label">${esc(t("common.user"))}</label><input id="rd-user" class="shadcn-input mono" placeholder="user-1" /></div>` +
+            `<div><label class="field-label">${esc(t("common.platform"))}</label><select id="rd-plat" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>` +
+            `<div><label class="field-label">${esc(t("common.vendor"))}</label><select id="rd-vendor" class="shadcn-select"><option value="none">none</option><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option></select></div>` +
             "</div>" +
-            '<div><label class="field-label">Push Token (optional)</label><input id="rd-tok" class="shadcn-input mono" /></div>' +
-            '<div><label class="field-label">Tags (comma-separated)</label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>',
-          footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Register</button>',
+            `<div><label class="field-label">${esc(t("static.devices.pushTokenOpt"))}</label><input id="rd-tok" class="shadcn-input mono" /></div>` +
+            `<div><label class="field-label">${esc(t("static.devices.tagsComma"))}</label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>`,
+          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.register"))}</button>`,
           onMount: () => {
             document.getElementById("m-c").addEventListener("click", UI.closeModal);
             document.getElementById("m-s").addEventListener("click", async () => {
@@ -1173,9 +1191,9 @@
                   tags: splitCSV(document.getElementById("rd-tags").value),
                 });
                 UI.closeModal();
-                UI.toast("Device registered", "Synced with /v1/devices.");
+                UI.toast(t("static.devices.regToast"), t("static.devices.regDesc"));
                 await refreshData();
-              } catch (err) { UI.toast("Register failed", err.message, "error"); }
+              } catch (err) { UI.toast(t("static.devices.regFailed"), err.message, "error"); }
             });
           },
         });
@@ -1184,25 +1202,25 @@
         b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev"), "device"))
       );
       document.querySelectorAll("[data-copy-dev]").forEach((b) =>
-        b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), "Device ID copied"))
+        b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("static.devices.copiedToast")))
       );
       document.querySelectorAll("[data-tags-dev]").forEach((b) =>
         b.addEventListener("click", () => {
           const id = b.getAttribute("data-tags-dev");
           const d = state.devices.find((x) => x.device_id === id);
           UI.openModal({
-            title: `Edit Tags · ${id}`,
-            bodyHtml: `<div><label class="field-label">Tags (comma-separated)</label><input id="et-tags" class="shadcn-input mono" value="${esc((d?.tags || []).join(", "))}" /></div>`,
-            footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Save Tags</button>',
+            title: t("static.devices.editTagsTitle", { id }),
+            bodyHtml: `<div><label class="field-label">${esc(t("static.devices.tagsComma"))}</label><input id="et-tags" class="shadcn-input mono" value="${esc((d?.tags || []).join(", "))}" /></div>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.devices.saveTagsBtn"))}</button>`,
             onMount: () => {
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
               document.getElementById("m-s").addEventListener("click", async () => {
                 try {
                   await signedFetch("PUT", `/v1/devices/${encodeURIComponent(id)}/tags`, { tags: splitCSV(document.getElementById("et-tags").value) });
                   UI.closeModal();
-                  UI.toast("Tags updated", id);
+                  UI.toast(t("static.devices.tagsUpdatedToast"), id);
                   await refreshData();
-                } catch (err) { UI.toast("Update tags failed", err.message, "error"); }
+                } catch (err) { UI.toast(t("static.devices.tagsFailed"), err.message, "error"); }
               });
             },
           });
@@ -1213,9 +1231,9 @@
           const id = b.getAttribute("data-del-dev");
           try {
             await signedFetch("DELETE", `/v1/devices/${encodeURIComponent(id)}`);
-            UI.toast("Device deleted", id);
+            UI.toast(t("static.devices.deletedToast"), id);
             await refreshData();
-          } catch (err) { UI.toast("Delete failed", err.message, "error"); }
+          } catch (err) { UI.toast(t("static.devices.deleteFailed"), err.message, "error"); }
         })
       );
     }
@@ -1225,14 +1243,14 @@
       if (s) s.addEventListener("input", (e) => { state.templateSearch = e.target.value; renderAll(); restoreFocus("inp-tpl-search", e.target.value.length); });
       document.querySelectorAll("[data-use-tpl]").forEach((b) =>
         b.addEventListener("click", () => {
-          const t = state.templates.find((x) => x.template_code === b.getAttribute("data-use-tpl"));
-          if (!t) return;
-          state.composer.templateCode = t.template_code;
-          state.composer.title = t.title_tpl;
-          state.composer.body = t.body_tpl;
+          const tpl = state.templates.find((x) => x.template_code === b.getAttribute("data-use-tpl"));
+          if (!tpl) return;
+          state.composer.templateCode = tpl.template_code;
+          state.composer.title = tpl.title_tpl;
+          state.composer.body = tpl.body_tpl;
           state.activeView = "compose";
           renderAll();
-          UI.toast("Template loaded", t.template_code);
+          UI.toast(t("static.templates.loadedToast"), tpl.template_code);
         })
       );
       document.querySelectorAll("[data-del-tpl]").forEach((b) =>
@@ -1245,15 +1263,15 @@
       const nt = document.getElementById("btn-new-tpl");
       if (nt) nt.addEventListener("click", () => {
         UI.openModal({
-          title: "New Template",
+          title: t("static.templates.modalTitle"),
           bodyHtml:
             '<div class="form-grid-2">' +
-            '<div><label class="field-label">Template Code</label><input id="nt-code" class="shadcn-input mono" placeholder="promo_drop" /></div>' +
-            '<div><label class="field-label">Locale</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div>' +
+            `<div><label class="field-label">${esc(t("static.templates.codeLabel"))}</label><input id="nt-code" class="shadcn-input mono" placeholder="promo_drop" /></div>` +
+            `<div><label class="field-label">${esc(t("common.locale"))}</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div>` +
             "</div>" +
-            '<div><label class="field-label">Title Template</label><input id="nt-title" class="shadcn-input" placeholder="Hello {{name}}" /></div>' +
-            '<div><label class="field-label">Body Template</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>',
-          footerHtml: '<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">Cancel</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">Upsert Template</button>',
+            `<div><label class="field-label">${esc(t("static.templates.titleLabel"))}</label><input id="nt-title" class="shadcn-input" placeholder="Hello {{name}}" /></div>` +
+            `<div><label class="field-label">${esc(t("static.templates.bodyLabel"))}</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>`,
+          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.templates.upsertBtn"))}</button>`,
           onMount: () => {
             document.getElementById("m-c").addEventListener("click", UI.closeModal);
             document.getElementById("m-s").addEventListener("click", async () => {
@@ -1271,8 +1289,8 @@
                 saveJson(TPL_KEY, state.templates);
                 UI.closeModal();
                 renderAll();
-                UI.toast("Template saved", `${body.template_code} v${res.version || 1}`);
-              } catch (err) { UI.toast("Template error", err.message, "error"); }
+                UI.toast(t("static.templates.savedToast"), `${body.template_code} v${res.version || 1}`);
+              } catch (err) { UI.toast(t("static.templates.errorToast"), err.message, "error"); }
             });
           },
         });
@@ -1293,16 +1311,16 @@
           const res = await signedFetch("GET", `/v1/messages/${encodeURIComponent(id)}/trace`);
           state.traceEvents = res.events || [];
           renderAll();
-          UI.toast("Trace loaded", `${state.traceEvents.length} event(s)`);
-        } catch (err) { UI.toast("Trace failed", err.message, "error"); }
+          UI.toast(t("static.receipts.traceLoaded"), t("static.receipts.traceLoadedDesc", { count: state.traceEvents.length }));
+        } catch (err) { UI.toast(t("static.receipts.traceFailed"), err.message, "error"); }
       });
       const sendRcpt = async (eventType) => {
         const id = state.traceMsgId.trim();
-        if (!id) return UI.toast("msg_id required", "Enter a msg_id first.", "error");
+        if (!id) return UI.toast(t("static.receipts.msgIdRequired"), t("static.receipts.msgIdRequiredDesc"), "error");
         try {
           await signedFetch("POST", "/v1/receipts", { msg_id: id, device_id: state.cfg.wsDevice, event_type: eventType });
-          UI.toast("Receipt recorded", `${eventType} for ${id}`);
-        } catch (err) { UI.toast("Receipt failed", err.message, "error"); }
+          UI.toast(t("static.receipts.receiptRecorded"), t("static.receipts.receiptRecordedDesc", { eventType, id }));
+        } catch (err) { UI.toast(t("static.receipts.receiptFailed"), err.message, "error"); }
       };
       const bd = document.getElementById("btn-report-displayed");
       if (bd) bd.addEventListener("click", () => sendRcpt("displayed"));
@@ -1314,21 +1332,21 @@
         if (!id) return;
         try {
           await signedFetch("POST", "/v1/push/revoke", { msg_id: id, reason: "console_revoke" });
-          UI.toast("Message revoked", id);
-        } catch (err) { UI.toast("Revoke failed", err.message, "error"); }
+          UI.toast(t("static.receipts.revokedToast"), id);
+        } catch (err) { UI.toast(t("static.receipts.revokeFailed"), err.message, "error"); }
       });
       const cc = document.getElementById("btn-clear-captured");
       if (cc) cc.addEventListener("click", () => { state.capturedEvents = []; renderAll(); });
       document.querySelectorAll("[data-trace-json]").forEach((b) =>
         b.addEventListener("click", () => {
           const j = JSON.stringify(state.traceEvents[Number(b.getAttribute("data-trace-json"))], null, 2);
-          showJsonModal("Trace Event", j);
+          showJsonModal(t("static.receipts.traceEventTitle"), j);
         })
       );
       document.querySelectorAll("[data-cap-json]").forEach((b) =>
         b.addEventListener("click", () => {
           const j = JSON.stringify(state.capturedEvents[Number(b.getAttribute("data-cap-json"))], null, 2);
-          showJsonModal("Captured Frame", j);
+          showJsonModal(t("static.receipts.capturedFrameTitle"), j);
         })
       );
 
@@ -1343,7 +1361,7 @@
       if (wd) wd.addEventListener("click", disconnectWS);
       const wsSync = document.getElementById("btn-ws-sync");
       if (wsSync) wsSync.addEventListener("click", () => {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return pushWsLog("Not connected.");
+        if (!ws || ws.readyState !== WebSocket.OPEN) return pushWsLog(t("static.ws.notConnected"));
         ws.send(encodeFrame(CMD.SYNC_REQ, { last_inbox_seq: lastInboxSeq, limit: 50 }));
         pushWsLog(`SEND SYNC_REQ last_inbox_seq=${lastInboxSeq}`);
       });
@@ -1351,7 +1369,7 @@
       if (wsSub) wsSub.addEventListener("click", () => {
         const tp = document.getElementById("ws-topic-inp").value.trim();
         state.wsTopicDraft = tp;
-        if (!ws || ws.readyState !== WebSocket.OPEN) return pushWsLog("Not connected.");
+        if (!ws || ws.readyState !== WebSocket.OPEN) return pushWsLog(t("static.ws.notConnected"));
         ws.send(encodeFrame(CMD.SUB_REQ, { topics: [tp] }));
         pushWsLog(`SEND SUB_REQ topic=${tp}`);
       });
@@ -1368,16 +1386,16 @@
         saveJson(CFG_KEY, state.cfg);
         try {
           await signedFetch("GET", "/v1/tasks");
-          UI.toast("Credentials verified", "HMAC authentication succeeded.");
+          UI.toast(t("static.settings.verifiedToast"), t("static.settings.verifiedDesc"));
           await refreshData();
-        } catch (err) { UI.toast("Verification failed", err.message, "error"); }
+        } catch (err) { UI.toast(t("static.settings.verifyFailed"), err.message, "error"); }
       });
       const rst = document.getElementById("btn-cfg-reset");
       if (rst) rst.addEventListener("click", () => {
         state.cfg = Object.assign({}, DEFAULT_CFG);
         saveJson(CFG_KEY, state.cfg);
         renderAll();
-        UI.toast("Defaults restored", "Dev bootstrap credentials loaded.");
+        UI.toast(t("static.settings.resetToast"), t("static.settings.resetDesc"));
       });
     }
 
@@ -1442,7 +1460,7 @@
       b.addEventListener("click", () => { state.composer.extraRows = state.composer.extraRows.filter((x) => x.id !== b.getAttribute("data-edel")); renderAll(); })
     );
     const cj = document.getElementById("btn-copy-json");
-    if (cj) cj.addEventListener("click", () => UI.copyText(document.getElementById("raw-json-ed").value, "JSON copied"));
+    if (cj) cj.addEventListener("click", () => UI.copyText(document.getElementById("raw-json-ed").value, t("static.compose.jsonCopied")));
     const aj = document.getElementById("btn-apply-json");
     if (aj) aj.addEventListener("click", () => {
       try {
@@ -1456,18 +1474,18 @@
         if (p.qos !== undefined) state.composer.qos = Number(p.qos);
         state.composerTab = "form";
         renderAll();
-        UI.toast("JSON applied", "Form and preview updated.");
-      } catch (err) { UI.toast("Invalid JSON", err.message, "error"); }
+        UI.toast(t("static.compose.jsonApplied"), t("static.compose.jsonAppliedDesc"));
+      } catch (err) { UI.toast(t("static.compose.invalidJson"), err.message, "error"); }
     });
     const cc = document.getElementById("btn-copy-curl");
-    if (cc) cc.addEventListener("click", () => UI.copyText(generateCurlSnippet(), "cURL copied"));
+    if (cc) cc.addEventListener("click", () => UI.copyText(generateCurlSnippet(), t("static.compose.curlCopied")));
     const pub = document.getElementById("btn-review-push");
     if (pub) pub.addEventListener("click", () => {
       const req = buildPushRequest();
       UI.openModal({
-        title: "Review & Publish Push",
+        title: t("static.compose.reviewModalTitle"),
         bodyHtml: `<pre class="code-block code-block-soft">${esc(JSON.stringify(req, null, 2))}</pre>`,
-        footerHtml: '<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">Back</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs">Publish</button>',
+        footerHtml: `<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">${esc(t("common.back"))}</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs">${esc(t("common.publish"))}</button>`,
         onMount: () => {
           document.getElementById("m-b").addEventListener("click", UI.closeModal);
           document.getElementById("m-p").addEventListener("click", async () => {
@@ -1475,11 +1493,11 @@
               const res = await signedFetch("POST", "/v1/push", req);
               UI.closeModal();
               state.activeView = "campaigns";
-              UI.toast("Push dispatched", `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
+              UI.toast(t("static.compose.dispatchedToast"), `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
               await refreshData();
               await loadAggregateFunnel();
               renderAll();
-            } catch (err) { UI.toast("Publish failed", err.message, "error"); }
+            } catch (err) { UI.toast(t("static.compose.publishFailed"), err.message, "error"); }
           });
         },
       });
@@ -1515,9 +1533,9 @@
       title,
       wide: true,
       bodyHtml: `<pre class="code-block code-block-soft">${esc(jsonStr)}</pre>`,
-      footerHtml: '<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">Copy JSON</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">Close</button>',
+      footerHtml: `<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">${esc(t("common.copyJson"))}</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
       onMount: () => {
-        document.getElementById("m-cp").addEventListener("click", () => UI.copyText(jsonStr, "JSON copied"));
+        document.getElementById("m-cp").addEventListener("click", () => UI.copyText(jsonStr, t("static.compose.jsonCopied")));
         document.getElementById("m-ok").addEventListener("click", UI.closeModal);
       },
     });
@@ -1539,7 +1557,15 @@
       const f = state.funnelTotals || computeFunnelTotals();
       UI.drawBarChart(canvas, {
         isDark,
-        labels: ["Accepted", "Dispatched", "Delivered", "Displayed", "Clicked", "Failed", "Revoked"],
+        labels: [
+          t("funnel.accepted"),
+          t("funnel.dispatched"),
+          t("funnel.delivered"),
+          t("funnel.displayed"),
+          t("funnel.clicked"),
+          t("funnel.failed"),
+          t("funnel.revoked"),
+        ],
         values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked],
         colors: [
           isDark ? "#fafafa" : "#18181b",
@@ -1553,17 +1579,17 @@
       });
     } else {
       const map = new Map();
-      state.tasks.slice().reverse().forEach((t) => {
-        const day = String(t.created_at || "").slice(5, 10) || "Today";
+      state.tasks.slice().reverse().forEach((task) => {
+        const day = String(task.created_at || "").slice(5, 10) || t("common.today");
         const cur = map.get(day) || { q1: 0, q0: 0 };
-        if (Number(t.qos) === 1) cur.q1++;
+        if (Number(task.qos) === 1) cur.q1++;
         else cur.q0++;
         map.set(day, cur);
       });
       const labels = [...map.keys()];
       UI.drawLineAreaChart(canvas, {
         isDark,
-        labels: labels.length ? labels : ["Today"],
+        labels: labels.length ? labels : [t("common.today")],
         datasets: [
           { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: isDark ? "#fafafa" : "#18181b", fill: isDark ? "rgba(250,250,250,0.08)" : "rgba(24,24,27,0.08)" },
           { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: "#10b981", fill: "rgba(16,185,129,0.1)" },
@@ -1573,33 +1599,34 @@
   }
 
   function renderAll() {
+    document.title = t("static.docTitle");
     const labelMap = {
-      overview: "Overview",
-      campaigns: "Campaigns",
-      compose: "Campaigns / Compose",
-      audiences: "Audiences",
-      devices: "Devices",
-      templates: "Templates",
-      receipts: "Receipts & WS",
-      settings: "Settings",
+      overview: t("static.nav.overview"),
+      campaigns: t("static.nav.campaigns"),
+      compose: t("static.bc.compose"),
+      audiences: t("static.nav.audiences"),
+      devices: t("static.nav.devices"),
+      templates: t("static.nav.templates"),
+      receipts: t("static.nav.receipts"),
+      settings: t("static.nav.settings"),
     };
     const appEl = document.getElementById("app");
     appEl.innerHTML = UI.renderShell({
       brandTitle: "NeoPush",
-      brandSubtitle: "Dev Push Console",
+      brandSubtitle: t("static.brandSubtitle"),
       brandIcon: "bell",
-      navItems: NAV_ITEMS,
+      navItems: getNavItems(),
       activeView: state.activeView,
-      breadcrumb: ["dev", state.cfg.appKey || "local", labelMap[state.activeView] || "Overview"],
-      statusText: state.healthOk ? `Online · ${state.activeConns} WS · WS/APNs/FCM` : "Server unreachable",
+      breadcrumb: ["dev", state.cfg.appKey || "local", labelMap[state.activeView] || t("static.nav.overview")],
+      statusText: state.healthOk ? t("static.statusOnline", { count: state.activeConns }) : t("static.statusUnreachable"),
       statusTone: state.healthOk ? "ok" : "err",
       sidebarTopHtml:
-        '<div class="inset-box text-11"><div class="text-muted">Active App Key</div>' +
+        `<div class="inset-box text-11"><div class="text-muted">${esc(t("static.activeAppKey"))}</div>` +
         `<div class="mono truncate font-medium mt-1">${esc(state.cfg.appKey)}</div></div>`,
       footerHtml:
         '<a class="shadcn-btn-ghost btn-justify-between btn-xs" href="/portal/">' +
-        `<span class="row">${icon("external-link", "ui-icon-xs")}Tenant Portal</span></a>` +
-        '<p class="sidebar-note">Local dev console — HMAC signed /v1 + 16B binary /ws.</p>',
+        `<span class="row">${icon("external-link", "ui-icon-xs")}${esc(t("static.tenantPortalLink"))}</span></a>` +
+        `<p class="sidebar-note">${esc(t("static.sidebarNote"))}</p>`,
     });
     UI.bindShellEvents({
       onNav: (id) => { state.activeView = id; renderAll(); },

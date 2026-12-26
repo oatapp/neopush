@@ -33,23 +33,49 @@
     "log-out": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
     building: '<rect width="16" height="20" x="4" y="2" rx="2" ry="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M12 6h.01"/><path d="M12 10h.01"/><path d="M12 14h.01"/><path d="M16 10h.01"/><path d="M16 14h.01"/><path d="M8 10h.01"/><path d="M8 14h.01"/>',
     layers: '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
   };
 
-  const SAMPLE_BANNER_SVG = "data:image/svg+xml;utf8," + encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240" viewBox="0 0 600 240">' +
-    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
-    '<stop offset="0%" stop-color="#18181b"/><stop offset="60%" stop-color="#27272a"/><stop offset="100%" stop-color="#3f3f46"/>' +
-    '</linearGradient></defs>' +
-    '<rect width="600" height="240" fill="url(#g)"/>' +
-    '<circle cx="490" cy="50" r="85" fill="#ffffff" fill-opacity="0.06"/>' +
-    '<rect x="34" y="38" width="118" height="24" rx="12" fill="#10b981" fill-opacity="0.2" stroke="#10b981" stroke-opacity="0.45"/>' +
-    '<text x="93" y="54" fill="#6ee7b7" font-family="sans-serif" font-size="11" font-weight="600" text-anchor="middle">NEOPUSH LIVE</text>' +
-    '<text x="34" y="114" fill="#fafafa" font-family="sans-serif" font-size="26" font-weight="700">Order #4821 Shipped</text>' +
-    '<text x="34" y="146" fill="#a1a1aa" font-family="sans-serif" font-size="14">Estimated arrival tomorrow by 2:00 PM</text>' +
-    '<rect x="34" y="174" width="136" height="32" rx="8" fill="#fafafa"/>' +
-    '<text x="102" y="194" fill="#09090b" font-family="sans-serif" font-size="12" font-weight="600" text-anchor="middle">Track Package</text>' +
-    '</svg>'
-  );
+  const I18n = window.NeoI18n || {
+    getLang: () => "en",
+    setLang: () => "en",
+    initLang: () => "en",
+    toggleLang: () => "en",
+    t: (key) => String(key),
+    th: (key) => escapeHtml(key),
+    translateStatus: (_, fallback) => String(fallback || ""),
+  };
+
+  const t = (key, vars) => I18n.t(key, vars);
+  const th = (key, htmlVars) => I18n.th(key, htmlVars);
+  const getLang = () => I18n.getLang();
+  const setLang = (lang) => I18n.setLang(lang);
+  const initLang = (onChange) => I18n.initLang(onChange);
+  const toggleLang = () => I18n.toggleLang();
+
+  function getSampleBannerSvg() {
+    const badge = escapeHtml(t("preview.bannerBadge"));
+    const title = escapeHtml(t("preview.bannerTitle"));
+    const sub = escapeHtml(t("preview.bannerSubtitle"));
+    const cta = escapeHtml(t("preview.bannerCta"));
+    return "data:image/svg+xml;utf8," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240" viewBox="0 0 600 240">' +
+      '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+      '<stop offset="0%" stop-color="#18181b"/><stop offset="60%" stop-color="#27272a"/><stop offset="100%" stop-color="#3f3f46"/>' +
+      '</linearGradient></defs>' +
+      '<rect width="600" height="240" fill="url(#g)"/>' +
+      '<circle cx="490" cy="50" r="85" fill="#ffffff" fill-opacity="0.06"/>' +
+      '<rect x="34" y="38" width="128" height="24" rx="12" fill="#10b981" fill-opacity="0.2" stroke="#10b981" stroke-opacity="0.45"/>' +
+      `<text x="98" y="54" fill="#6ee7b7" font-family="sans-serif" font-size="11" font-weight="600" text-anchor="middle">${badge}</text>` +
+      `<text x="34" y="114" fill="#fafafa" font-family="sans-serif" font-size="26" font-weight="700">${title}</text>` +
+      `<text x="34" y="146" fill="#a1a1aa" font-family="sans-serif" font-size="14">${sub}</text>` +
+      '<rect x="34" y="174" width="136" height="32" rx="8" fill="#fafafa"/>' +
+      `<text x="102" y="194" fill="#09090b" font-family="sans-serif" font-size="12" font-weight="600" text-anchor="middle">${cta}</text>` +
+      '</svg>'
+    );
+  }
+
+  const SAMPLE_BANNER_SVG = getSampleBannerSvg();
 
   let themeChangeCb = null;
 
@@ -70,7 +96,8 @@
 
   function formatNumber(n) {
     const num = Number(n || 0);
-    return Number.isFinite(num) ? num.toLocaleString("en-US") : "0";
+    const locale = getLang() === "zh-CN" ? "zh-CN" : "en-US";
+    return Number.isFinite(num) ? num.toLocaleString(locale) : "0";
   }
 
   function formatTime(iso) {
@@ -99,7 +126,7 @@
     document.documentElement.classList.toggle("dark", isDark);
     localStorage.setItem("neopush-theme", isDark ? "dark" : "light");
     document.querySelectorAll(".theme-label").forEach((el) => {
-      el.textContent = isDark ? "Dark" : "Light";
+      el.textContent = isDark ? t("shell.themeDark") : t("shell.themeLight");
     });
   }
 
@@ -137,7 +164,7 @@
       `<div class="toast-title">${escapeHtml(title)}</div>` +
       (description ? `<div class="toast-desc">${escapeHtml(description)}</div>` : "") +
       "</div>" +
-      `<button type="button" class="toast-close" aria-label="Dismiss">${icon("x", "ui-icon-sm")}</button>`;
+      `<button type="button" class="toast-close" aria-label="${escapeHtml(t("shell.dismiss"))}">${icon("x", "ui-icon-sm")}</button>`;
     root.appendChild(el);
     const remove = () => {
       if (el.parentNode) el.parentNode.removeChild(el);
@@ -155,9 +182,9 @@
     ta.select();
     try {
       document.execCommand("copy");
-      toast(label || "Copied to clipboard", "Ready to paste.");
+      toast(label || t("common.copiedTitle"), t("common.copiedDesc"));
     } catch (_) {
-      toast("Copy failed", "Select and copy manually.", "error");
+      toast(t("common.copyFailedTitle"), t("common.copyFailedDesc"), "error");
     }
     document.body.removeChild(ta);
   }
@@ -166,7 +193,7 @@
     const str = String(text ?? "");
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(str).then(
-        () => toast(label || "Copied to clipboard", "Ready to paste."),
+        () => toast(label || t("common.copiedTitle"), t("common.copiedDesc")),
         () => fallbackCopy(str, label)
       );
     } else {
@@ -193,7 +220,7 @@
     root.innerHTML =
       `<div class="${dialogCls}" role="dialog" aria-modal="true">` +
       `<div class="modal-head"><h2 class="modal-title">${escapeHtml(opts.title || "")}</h2>` +
-      `<button type="button" id="modal-close-x" class="shadcn-btn-ghost btn-icon" aria-label="Close">${icon("x", "ui-icon-sm")}</button></div>` +
+      `<button type="button" id="modal-close-x" class="shadcn-btn-ghost btn-icon" aria-label="${escapeHtml(t("common.close"))}">${icon("x", "ui-icon-sm")}</button></div>` +
       `<div class="modal-body">${opts.bodyHtml || ""}</div>` +
       (opts.footerHtml ? `<div class="modal-foot">${opts.footerHtml}</div>` : "") +
       "</div>";
@@ -237,7 +264,8 @@
     } else if (["failed", "error", "cancelled", "canceled", "suspended", "disabled", "revoked", "unregistered", "disconnected"].includes(key)) {
       cls = "badge-red";
     }
-    return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+    const displayLabel = label === "—" ? label : I18n.translateStatus(key, label);
+    return `<span class="badge ${cls}">${escapeHtml(displayLabel)}</span>`;
   }
 
   function prepCanvas(canvas) {
@@ -271,7 +299,7 @@
 
     const gridColor = isDark ? "rgba(63,63,70,0.45)" : "rgba(228,228,231,0.9)";
     const textColor = isDark ? "#a1a1aa" : "#71717a";
-    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textBaseline = "middle";
 
     // Legend
@@ -370,7 +398,7 @@
     const gridColor = isDark ? "rgba(63,63,70,0.45)" : "rgba(228,228,231,0.9)";
     const textColor = isDark ? "#a1a1aa" : "#71717a";
     const defaultBar = isDark ? "#fafafa" : "#18181b";
-    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
 
     for (let i = 0; i <= 4; i++) {
       const y = pad.top + ch - (ch * i) / 4;
@@ -424,22 +452,22 @@
     const exp = opts.expanded !== false;
     const cardCls = p === "web" ? "preview-card preview-card-web" : p === "android" ? "preview-card preview-card-android" : "preview-card";
     const showImg = exp && opts.includeImage && opts.imageUrl;
-    const imgSrc = opts.imageUrl || SAMPLE_BANNER_SVG;
+    const imgSrc = !opts.imageUrl || opts.imageUrl === SAMPLE_BANNER_SVG ? getSampleBannerSvg() : opts.imageUrl;
     return (
       '<div class="shadcn-card">' +
       '<div class="preview-header">' +
-      '<span class="text-sm font-medium">Live Device Preview</span>' +
+      `<span class="text-sm font-medium">${escapeHtml(t("preview.title"))}</span>` +
       '<div class="row">' +
       '<div class="shadcn-tabs-list">' +
       `<button type="button" class="shadcn-tab" data-preview-plat="ios" data-active="${p === "ios"}">iOS</button>` +
       `<button type="button" class="shadcn-tab" data-preview-plat="android" data-active="${p === "android"}">Android</button>` +
       `<button type="button" class="shadcn-tab" data-preview-plat="web" data-active="${p === "web"}">Web</button>` +
       "</div>" +
-      `<button type="button" id="btn-toggle-expand" class="shadcn-btn-outline btn-xs">${exp ? "Expanded" : "Compact"}</button>` +
+      `<button type="button" id="btn-toggle-expand" class="shadcn-btn-outline btn-xs">${escapeHtml(exp ? t("preview.expanded") : t("preview.compact"))}</button>` +
       "</div></div>" +
       '<div class="preview-stage">' +
       (opts.dataOnly
-        ? '<div class="preview-silent">Silent Data-Only Payload — delivered directly to background handler.</div>'
+        ? `<div class="preview-silent">${escapeHtml(t("preview.silent"))}</div>`
         : `<div class="${cardCls}">` +
           '<div class="row">' +
           '<div class="preview-icon-wrap">' +
@@ -448,14 +476,14 @@
           "</div>" +
           '<div class="flex-1 min-w-0">' +
           '<div class="row-between">' +
-          `<span class="text-xs font-semibold truncate">${escapeHtml(opts.title || "Notification Title")}</span>` +
-          '<span class="text-10 text-muted whitespace-nowrap">now</span>' +
+          `<span class="text-xs font-semibold truncate">${escapeHtml(opts.title || t("preview.defaultTitle"))}</span>` +
+          `<span class="text-10 text-muted whitespace-nowrap">${escapeHtml(t("preview.now"))}</span>` +
           "</div>" +
           (p === "ios" && opts.subtitle ? `<div class="text-11 font-medium truncate">${escapeHtml(opts.subtitle)}</div>` : "") +
-          `<p class="preview-body ${exp ? "" : "line-clamp-1"}">${escapeHtml(opts.body || "Notification body preview...")}</p>` +
+          `<p class="preview-body ${exp ? "" : "line-clamp-1"}">${escapeHtml(opts.body || t("preview.defaultBody"))}</p>` +
           (opts.deepLink && exp ? `<div class="text-10 mono text-muted truncate mt-1">${escapeHtml(opts.deepLink)}</div>` : "") +
           "</div></div>" +
-          (showImg ? `<img src="${escapeHtml(imgSrc)}" alt="Rich notification preview" class="preview-banner" />` : "") +
+          (showImg ? `<img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(t("preview.imageAlt"))}" class="preview-banner" />` : "") +
           "</div>") +
       "</div></div>"
     );
@@ -476,7 +504,8 @@
   }
 
   function renderShell(cfg) {
-    const themeLabel = getTheme() === "dark" ? "Dark" : "Light";
+    const themeLabel = getTheme() === "dark" ? t("shell.themeDark") : t("shell.themeLight");
+    const langLabel = t("shell.langShort");
     const navHtml = renderNavButtons(cfg.navItems || [], cfg.activeView);
     const brandIcon = icon(cfg.brandIcon || "bell");
     const statusDotCls = cfg.statusTone === "err" ? "status-dot status-dot-err" : cfg.statusTone === "warn" ? "status-dot status-dot-warn" : "status-dot";
@@ -490,18 +519,27 @@
     const actionButtons = (showNewTest) => {
       let out = "";
       if (cfg.showTest !== false && showNewTest) {
-        out += `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="test">${icon("terminal", "ui-icon-xs")}Test</button>`;
+        out += `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="test">${icon("terminal", "ui-icon-xs")}${escapeHtml(t("common.test"))}</button>`;
       }
       if (cfg.showNew !== false && showNewTest) {
-        out += `<button type="button" class="shadcn-btn-primary btn-xs" data-shell-action="new">${icon("plus", "ui-icon-xs")}${escapeHtml(cfg.newLabel || "New")}</button>`;
+        out += `<button type="button" class="shadcn-btn-primary btn-xs" data-shell-action="new">${icon("plus", "ui-icon-xs")}${escapeHtml(cfg.newLabel || t("common.new"))}</button>`;
       }
       return out;
     };
 
+    const topbarLangBtn =
+      `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="lang" aria-label="${escapeHtml(t("shell.switchLang"))}" title="${escapeHtml(t("shell.switchLang"))}">` +
+      `${icon("globe", "ui-icon-xs")}<span class="lang-label">${escapeHtml(langLabel)}</span>` +
+      "</button>";
+
     const footerActions =
+      `<button type="button" class="shadcn-btn-outline btn-justify-between btn-xs" data-shell-action="lang">` +
+      `<span class="row">${icon("globe", "ui-icon-xs")}${escapeHtml(t("shell.language"))}</span>` +
+      `<span class="lang-label mono text-muted">${escapeHtml(langLabel)}</span>` +
+      "</button>" +
       `<button type="button" class="shadcn-btn-outline btn-justify-between btn-xs" data-shell-action="theme">` +
-      `<span class="row">${icon("sun-moon", "ui-icon-xs")}Appearance</span>` +
-      `<span class="theme-label mono text-muted">${themeLabel}</span>` +
+      `<span class="row">${icon("sun-moon", "ui-icon-xs")}${escapeHtml(t("shell.appearance"))}</span>` +
+      `<span class="theme-label mono text-muted">${escapeHtml(themeLabel)}</span>` +
       "</button>" +
       (cfg.footerHtml || "");
 
@@ -509,7 +547,7 @@
       '<div class="app-shell">' +
       '<header class="mobile-topbar">' +
       '<div class="mobile-brand">' +
-      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-open" aria-label="Open menu">${icon("menu")}</button>` +
+      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-open" aria-label="${escapeHtml(t("shell.openMenu"))}">${icon("menu")}</button>` +
       `<div class="brand-mark brand-mark-sm">${brandIcon}</div>` +
       `<span class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</span>` +
       "</div>" +
@@ -519,7 +557,7 @@
       '<div class="drawer-panel">' +
       '<div class="drawer-head">' +
       `<div class="row"><div class="brand-mark">${brandIcon}</div><div><div class="brand-title">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
-      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-close" aria-label="Close menu">${icon("x")}</button>` +
+      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-close" aria-label="${escapeHtml(t("shell.closeMenu"))}">${icon("x")}</button>` +
       "</div>" +
       (cfg.sidebarTopHtml ? `<div class="stack-sm">${cfg.sidebarTopHtml}</div>` : "") +
       `<nav class="sidebar-nav">${navHtml}</nav>` +
@@ -536,6 +574,7 @@
       `<div class="breadcrumb">${breadcrumbHtml}</div>` +
       '<div class="topbar-right">' +
       (cfg.statusText ? `<span class="status-pill"><span class="${statusDotCls}"></span>${escapeHtml(cfg.statusText)}</span>` : "") +
+      topbarLangBtn +
       actionButtons(true) +
       "</div></div>" +
       '<main class="content-container"><div id="view-root"></div></main>' +
@@ -550,6 +589,9 @@
         if (drawer) drawer.classList.add("hidden");
         if (handlers.onNav) handlers.onNav(btn.getAttribute("data-nav"));
       });
+    });
+    document.querySelectorAll('[data-shell-action="lang"]').forEach((btn) => {
+      btn.addEventListener("click", () => toggleLang());
     });
     document.querySelectorAll('[data-shell-action="theme"]').forEach((btn) => {
       btn.addEventListener("click", () => toggleTheme());
@@ -586,6 +628,13 @@
 
   window.NeoUI = {
     SAMPLE_BANNER_SVG,
+    getSampleBannerSvg,
+    t,
+    th,
+    getLang,
+    setLang,
+    initLang,
+    toggleLang,
     icon,
     escapeHtml,
     formatNumber,
