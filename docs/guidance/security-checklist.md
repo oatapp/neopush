@@ -2,8 +2,11 @@
 
 Review this checklist before exposing a NeoPush deployment to production traffic:
 
-- [ ] Set `NEOPUSH_ENV=production`, explicit `NEOPUSH_NODE_ID`, explicit `NEOPUSH_GATEWAY_ID`, and `NEOPUSH_DRY_RUN_VENDORS=false`.
+- [ ] Set `NEOPUSH_ENV=production`, `NEOPUSH_NODE_ID=auto` (Redis-leased unique Snowflake IDs), explicit `NEOPUSH_GATEWAY_ID`, and `NEOPUSH_DRY_RUN_VENDORS=false`.
+- [ ] Leave `NEOPUSH_ADMIN_TOKEN` unset (forbidden in production; use `/admin` session auth).
 - [ ] Run `neopush migrate up` explicitly before rolling out new binaries.
+- [ ] Use TLS for PostgreSQL (`sslmode=verify-full`), Redis (`NEOPUSH_REDIS_TLS_ENABLED=true` + ACLs), and Kafka (`NEOPUSH_KAFKA_TLS_ENABLED=true` + SASL when enabled).
+- [ ] Configure `NEOPUSH_WS_ALLOWED_ORIGINS` for browser WebSocket origins and verify per-IP/per-user limits match expected traffic.
 - [ ] Inject a random 32-byte hex `NEOPUSH_MASTER_KEY` (or versioned `NEOPUSH_MASTER_KEYS`) from your secret manager and never use the development fallback.
 - [ ] Isolate `NEOPUSH_ADMIN_ADDR` on a private network; never expose `/admin` or `/metrics` publicly.
 - [ ] Terminate TLS at your edge load balancer/Ingress (or configure `NEOPUSH_TLS_CERT_FILE` / `NEOPUSH_TLS_KEY_FILE`) so cookies carry `Secure` and WebSockets use `wss://`.

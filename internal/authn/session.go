@@ -144,11 +144,11 @@ func (m *MemorySessionStore) Delete(_ context.Context, namespace, id string) err
 
 // RedisSessionStore persists namespaced sessions in Redis under np:sess:<namespace>:<id>.
 type RedisSessionStore struct {
-	client *redis.Client
+	client redis.UniversalClient
 }
 
-// NewRedisSessionStore creates a Redis-backed SessionStore.
-func NewRedisSessionStore(client *redis.Client) *RedisSessionStore {
+// NewRedisSessionStore creates a Redis-backed SessionStore (standalone, Sentinel, or Cluster).
+func NewRedisSessionStore(client redis.UniversalClient) *RedisSessionStore {
 	return &RedisSessionStore{client: client}
 }
 

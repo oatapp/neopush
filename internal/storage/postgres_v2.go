@@ -374,6 +374,31 @@ func (p *PostgresStore) ListWebhookDeadLetters(ctx context.Context, appID int64,
 	return out, rows.Err()
 }
 
+// GetWebhookDeadLetter retrieves a single webhook dead letter by ID.
+func (p *PostgresStore) GetWebhookDeadLetter(ctx context.Context, id int64) (WebhookDeadLetter, error) {
+	var dl WebhookDeadLetter
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, app_id, task_id, msg_id, url, payload, last_error, failed_at
+		FROM webhook_dead_letters WHERE id = $1
+	`, id).Scan(&dl.ID, &dl.AppID, &dl.TaskID, &dl.MsgID, &dl.URL, &dl.Payload, &dl.LastError, &dl.FailedAt)
+	if err != nil {
+		return WebhookDeadLetter{}, mapPGError(err)
+	}
+	return dl, nil
+}
+
+// DeleteWebhookDeadLetter deletes a webhook dead letter by ID.
+func (p *PostgresStore) DeleteWebhookDeadLetter(ctx context.Context, id int64) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM webhook_dead_letters WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // CreateAdminUser inserts a new platform admin account.
 func (p *PostgresStore) CreateAdminUser(ctx context.Context, u AdminUser) (AdminUser, error) {
 	if u.Status == 0 {

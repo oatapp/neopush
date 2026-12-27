@@ -4,7 +4,7 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 
 ## 核心约束
 
-- **语言与风格**：Go 1.25+（当前 `go.mod` 为 `go 1.26.0`），遵循 `gofmt -s` / `go vet`，优先使用标准库，避免重型框架（仅引入轻量必要依赖：`pgx/v5`、`go-redis/v9`、`coder/websocket`、`protobuf`、`lz4`、`zstd`）。
+- **语言与风格**：Go 1.25+（当前 `go.mod` 为 `go 1.26.0`），遵循 `gofmt -s` / `go vet`，优先使用标准库，避免重型框架（仅引入轻量必要依赖：`pgx/v5`、`go-redis/v9`、`coder/websocket`、`franz-go`、`protobuf`、`lz4`、`zstd`）。
 - **日志与错误**：使用全局 `log/slog`（禁止将 `*slog.Logger` 作为字段或参数传递）；错误统一以 `fmt.Errorf("...: %w", err)` 包装并用 `errors.Is` / `errors.AsType` 判断，仅在边界处理一次。
 - **并发与生命周期**：所有 I/O 函数首个参数为 `ctx context.Context`（不存入 struct）；所有后台 goroutine 必须受 `ctx.Done()` 与 `sync.WaitGroup` 管控，确保优雅退出零泄漏。
 - **模块化边界**：
@@ -28,7 +28,8 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 - `internal/storage/`：`Store` 接口、`MemoryStore`、`PostgresStore`，含 `migrations/` 迁移脚本与 `queries/` `sqlc` 查询
 - `internal/router/`：在线路由（内存 + Redis Lua CAS）与设备级单调 ACK 游标
 - `internal/gateway/`：64 分片连接管理器、HS256 JWT 缓存验签、WebSocket 二进制网关与优雅排空
-- `internal/bus/`：分级消息总线（`realtime` / `batch`，内存 + Redis Streams）
+- `internal/nodeid/`：基于 Redis `SET NX PX` + Lua CAS 续约/释放的 Snowflake 节点 ID 分布式租约
+- `internal/bus/`：分级消息总线（`realtime` / `batch` / `analytics`，Memory + Redis Streams 安全裁剪/背压 + Kafka `franz-go`）
 - `internal/logic/`：推送引擎、QoS 1 `user_seq`/`user_inbox` 闭环、模板渲染、DND、日频控与限速
 - `internal/dispatcher/`：Web Push（VAPID + RFC 8291）、APNs（`.p8`）、FCM v1、华为 HMS、小米 MiPush 适配器与 DryRun
 - `internal/scheduler/`：PG `FOR UPDATE SKIP LOCKED` 定时/按时区调度、日分区维护与 Redis ZSet 重试队列

@@ -193,7 +193,7 @@ func (f *FCMProvider) Send(ctx context.Context, req Request) (Result, error) {
 	case resp.StatusCode == http.StatusNotFound || strings.Contains(bodyStr, "UNREGISTERED"):
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: f.Name(), StatusCode: resp.StatusCode, Code: "UNREGISTERED", Message: bodyStr}
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: f.Name(), StatusCode: resp.StatusCode, Code: "transient", Message: bodyStr}
+		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: f.Name(), StatusCode: resp.StatusCode, Code: "transient", Message: bodyStr, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	default:
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: f.Name(), StatusCode: resp.StatusCode, Code: "rejected", Message: bodyStr}
 	}

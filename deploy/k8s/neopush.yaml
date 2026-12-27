@@ -19,6 +19,9 @@ spec:
       labels: { app: neopush-logic }
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: logic
           image: ghcr.io/oatapp/neopush:latest
@@ -30,8 +33,18 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "10" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "1Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          lifecycle:
+            preStop:
+              exec: { command: ["/bin/sh", "-c", "sleep 5"] }
           livenessProbe:
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 5
@@ -54,6 +67,9 @@ spec:
       labels: { app: neopush-gateway }
     spec:
       terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: gateway
           image: ghcr.io/oatapp/neopush:latest
@@ -65,8 +81,18 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "20" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "2Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          lifecycle:
+            preStop:
+              exec: { command: ["/bin/sh", "-c", "sleep 5"] }
           livenessProbe:
             httpGet: { path: /livez, port: 8080 }
           readinessProbe:
@@ -86,6 +112,9 @@ spec:
       labels: { app: neopush-dispatcher }
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: dispatcher
           image: ghcr.io/oatapp/neopush:latest
@@ -96,8 +125,15 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "30" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "1Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           livenessProbe:
             httpGet: { path: /livez, port: 9090 }
           readinessProbe:
@@ -117,6 +153,9 @@ spec:
       labels: { app: neopush-scheduler }
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: scheduler
           image: ghcr.io/oatapp/neopush:latest
@@ -127,8 +166,15 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "40" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits: { cpu: "1", memory: "512Mi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           livenessProbe:
             httpGet: { path: /livez, port: 9090 }
           readinessProbe:
@@ -147,6 +193,9 @@ spec:
     metadata:
       labels: { app: neopush-admin }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: admin
           image: ghcr.io/oatapp/neopush:latest
@@ -157,8 +206,15 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "50" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits: { cpu: "500m", memory: "512Mi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           livenessProbe:
             httpGet: { path: /livez, port: 9090 }
           readinessProbe:
@@ -177,6 +233,9 @@ spec:
     metadata:
       labels: { app: neopush-portal }
     spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
       containers:
         - name: portal
           image: ghcr.io/oatapp/neopush:latest
@@ -188,12 +247,91 @@ spec:
             - secretRef: { name: neopush-secrets }
           env:
             - { name: NEOPUSH_ENV, value: "production" }
-            - { name: NEOPUSH_NODE_ID, value: "60" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
             - { name: NEOPUSH_GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits: { cpu: "1", memory: "512Mi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          lifecycle:
+            preStop:
+              exec: { command: ["/bin/sh", "-c", "sleep 5"] }
           livenessProbe:
             httpGet: { path: /livez, port: 8080 }
           readinessProbe:
             httpGet: { path: /readyz, port: 8080 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-logic-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: neopush-logic }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-gateway-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: neopush-gateway }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-dispatcher-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: neopush-dispatcher }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-scheduler-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: neopush-scheduler }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-portal-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: neopush-portal }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-restrict-admin-port
+  namespace: neopush
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: monitoring }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: neopush }
+      ports:
+        - { protocol: TCP, port: 9090 }
 ---
 apiVersion: v1
 kind: Service

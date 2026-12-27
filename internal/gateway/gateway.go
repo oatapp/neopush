@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -49,14 +50,76 @@ type Backend interface {
 	OnOfflineFallback(ctx context.Context, appID int64, userID, deviceID string, msg protocol.PushMessage)
 }
 
-// Options configures gateway timeouts, heartbeat cadence, and graceful drain behavior.
+// Options configures gateway timeouts, heartbeat cadence, origin/connection hardening, and graceful drain behavior.
 type Options struct {
-	GatewayID         string
-	HeartbeatInterval time.Duration
-	HeartbeatTimeout  time.Duration
-	InflightTimeout   time.Duration
-	DrainTimeout      time.Duration
-	SecretCacheTTL    time.Duration
+	GatewayID              string
+	HeartbeatInterval      time.Duration
+	HeartbeatTimeout       time.Duration
+	InflightTimeout        time.Duration
+	DrainTimeout           time.Duration
+	SecretCacheTTL         time.Duration
+	AllowedOrigins         []string
+	AllowAnyOrigin         bool
+	AuthTimeout            time.Duration
+	MaxConnections         int64
+	MaxConnsPerUser        int
+	MaxPendingAuth         int64
+	MaxUpgradesPerIPPerSec float64
+}
+
+type ipBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type ipUpgradeLimiter struct {
+	mu        sync.Mutex
+	rps       float64
+	burst     float64
+	buckets   map[string]*ipBucket
+	nextSweep time.Time
+}
+
+func newIPUpgradeLimiter(rps float64) *ipUpgradeLimiter {
+	if rps <= 0 {
+		return nil
+	}
+	burst := max(rps*2, 4)
+	return &ipUpgradeLimiter{
+		rps:     rps,
+		burst:   burst,
+		buckets: make(map[string]*ipBucket),
+	}
+}
+
+func (l *ipUpgradeLimiter) allow(ip string, now time.Time) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !now.Before(l.nextSweep) || len(l.buckets) > 10000 {
+		cutoff := now.Add(-2 * time.Minute)
+		for k, b := range l.buckets {
+			if b.last.Before(cutoff) {
+				delete(l.buckets, k)
+			}
+		}
+		l.nextSweep = now.Add(time.Minute)
+	}
+	b, ok := l.buckets[ip]
+	if !ok {
+		l.buckets[ip] = &ipBucket{tokens: l.burst - 1, last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.last = now
+	b.tokens = min(l.burst, b.tokens+elapsed*l.rps)
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 type inflightEntry struct {
@@ -199,17 +262,19 @@ func (c *ClientConn) close(code websocket.StatusCode, reason string) {
 
 // Gateway serves WebSocket Binary long connections, manages QoS 1 inflight retries, and coordinates graceful drain.
 type Gateway struct {
-	opts       Options
-	router     router.Router
-	backend    Backend
-	secrets    *SecretCache
-	manager    *ConnManager
-	connSeq    atomic.Uint64
-	draining   atomic.Bool
-	fallbackCh chan fallbackJob
-	started    atomic.Bool
-	bgCancel   context.CancelFunc
-	wg         sync.WaitGroup
+	opts        Options
+	router      router.Router
+	backend     Backend
+	secrets     *SecretCache
+	manager     *ConnManager
+	ipLimiter   *ipUpgradeLimiter
+	connSeq     atomic.Uint64
+	pendingAuth atomic.Int64
+	draining    atomic.Bool
+	fallbackCh  chan fallbackJob
+	started     atomic.Bool
+	bgCancel    context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 // New creates a Gateway bound to rt and backend. Call Start(ctx) to run background heartbeat/retry/fallback loops.
@@ -232,12 +297,22 @@ func New(opts Options, rt router.Router, backend Backend) *Gateway {
 	if opts.SecretCacheTTL <= 0 {
 		opts.SecretCacheTTL = 60 * time.Second
 	}
+	if opts.AuthTimeout <= 0 {
+		opts.AuthTimeout = 5 * time.Second
+	}
+	if opts.MaxConnsPerUser == 0 {
+		opts.MaxConnsPerUser = 16
+	}
+	if opts.MaxPendingAuth == 0 {
+		opts.MaxPendingAuth = 2048
+	}
 
 	g := &Gateway{
 		opts:       opts,
 		router:     rt,
 		backend:    backend,
 		manager:    NewConnManager(),
+		ipLimiter:  newIPUpgradeLimiter(opts.MaxUpgradesPerIPPerSec),
 		fallbackCh: make(chan fallbackJob, 2048),
 	}
 	if msb, ok := backend.(multiSecretBackend); ok {
@@ -428,9 +503,51 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gateway draining", http.StatusServiceUnavailable)
 		return
 	}
-	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Allow browser/SDK origins; auth is strictly enforced via AUTH_REQ JWT.
-	})
+	if g.ipLimiter != nil {
+		ip, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			ip = r.RemoteAddr
+		}
+		if !g.ipLimiter.allow(ip, time.Now()) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "upgrade rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+	}
+	if g.opts.MaxConnections > 0 && g.manager.Count() >= g.opts.MaxConnections {
+		http.Error(w, "gateway at max connections", http.StatusServiceUnavailable)
+		return
+	}
+	if g.opts.MaxPendingAuth > 0 {
+		if cur := g.pendingAuth.Add(1); cur > g.opts.MaxPendingAuth {
+			g.pendingAuth.Add(-1)
+			http.Error(w, "too many pending auth connections", http.StatusServiceUnavailable)
+			return
+		}
+	} else {
+		g.pendingAuth.Add(1)
+	}
+	authReleased := false
+	releasePendingAuth := func() {
+		if !authReleased {
+			authReleased = true
+			g.pendingAuth.Add(-1)
+		}
+	}
+	defer releasePendingAuth()
+
+	acceptOpts := &websocket.AcceptOptions{}
+	switch {
+	case len(g.opts.AllowedOrigins) > 0:
+		acceptOpts.OriginPatterns = g.opts.AllowedOrigins
+	case g.opts.AllowAnyOrigin:
+		acceptOpts.InsecureSkipVerify = true
+	default:
+		// Native clients omit Origin (allowed); browser requests must match same-origin.
+		acceptOpts.InsecureSkipVerify = false
+	}
+
+	wsConn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		slog.DebugContext(r.Context(), "websocket accept failed", "error", err)
 		return
@@ -439,15 +556,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	g.wg.Add(1)
 	defer g.wg.Done()
-	g.handleConnection(r.Context(), wsConn)
+	g.handleConnection(r.Context(), wsConn, releasePendingAuth)
 }
 
-func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn) {
+func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn, releasePendingAuth func()) {
 	connCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	// Step 1: Expect AUTH_REQ within 10s.
-	authCtx, authCancel := context.WithTimeout(connCtx, 10*time.Second)
+	// Step 1: Expect AUTH_REQ within configured AuthTimeout.
+	authCtx, authCancel := context.WithTimeout(connCtx, g.opts.AuthTimeout)
 	msgType, raw, err := wsConn.Read(authCtx)
 	authCancel()
 	if err != nil || msgType != websocket.MessageBinary {
@@ -490,6 +607,7 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		return
 	}
 	authReq.DeviceID = claims.DeviceID
+	releasePendingAuth()
 
 	connID := fmt.Sprintf("%s-%d", g.opts.GatewayID, g.connSeq.Add(1))
 	cc := &ClientConn{
@@ -507,13 +625,23 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 	}
 	cc.touch()
 
-	// Kick any stale local connection belonging to the exact same (appID, userID, deviceID).
+	// Kick any stale local connection belonging to the exact same (appID, userID, deviceID)
+	// and enforce MaxConnsPerUser across distinct devices.
 	if cc.UserID != "" {
-		for _, existing := range g.manager.GetByUser(cc.AppID, cc.UserID) {
+		existingConns := g.manager.GetByUser(cc.AppID, cc.UserID)
+		otherDevices := 0
+		for _, existing := range existingConns {
 			if existing.DeviceID == cc.DeviceID && existing.ConnID != cc.ConnID {
 				_ = existing.sendFrame(protocol.CmdKick, protocol.QoS0, false, existing.nextSeq(), protocol.KickNotice{Reason: "reconnected_elsewhere"})
 				existing.close(websocket.StatusPolicyViolation, "reconnected_elsewhere")
+				continue
 			}
+			otherDevices++
+		}
+		if g.opts.MaxConnsPerUser > 0 && otherDevices >= g.opts.MaxConnsPerUser {
+			_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "too many concurrent connections"})
+			_ = wsConn.Close(websocket.StatusPolicyViolation, "too many concurrent connections")
+			return
 		}
 	}
 

@@ -377,3 +377,93 @@ func TestFCMAndHMSOAuth2RefreshAndWebPushDeviceCleanup(t *testing.T) {
 		t.Fatalf("WebPush 410 cleanup failed: err=%v cleaned=%v", err, cleanedDevice.Load())
 	}
 }
+
+type flakyStubProvider struct {
+	name string
+	fn   func(ctx context.Context) (Result, error)
+}
+
+func (f *flakyStubProvider) Name() string                                        { return f.name }
+func (f *flakyStubProvider) Send(ctx context.Context, _ Request) (Result, error) { return f.fn(ctx) }
+
+func TestParseRetryAfterAndCircuitBreaker(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	if got := parseRetryAfter("12"); got != 12*time.Second {
+		t.Fatalf("parseRetryAfter(12) = %v, want 12s", got)
+	}
+	if got := parseRetryAfter("120"); got != maxParsedRetryAfter {
+		t.Fatalf("parseRetryAfter(120) = %v, want %v", got, maxParsedRetryAfter)
+	}
+	if got := parseRetryAfter("invalid"); got != 0 {
+		t.Fatalf("parseRetryAfter(invalid) = %v, want 0", got)
+	}
+	httpDate := time.Now().Add(5 * time.Second).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(httpDate); got <= 0 || got > 6*time.Second {
+		t.Fatalf("parseRetryAfter(httpDate) = %v, want (0, 6s]", got)
+	}
+
+	var calls atomic.Int32
+	shouldFail := true
+	d := NewDispatcherWithOptions(Options{
+		CircuitBreakerThreshold: 2,
+		CircuitBreakerCooldown:  60 * time.Millisecond,
+	})
+	d.baseBackoff = 5 * time.Millisecond
+	d.Register(&flakyStubProvider{
+		name: "stub",
+		fn: func(_ context.Context) (Result, error) {
+			calls.Add(1)
+			if shouldFail {
+				return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: "stub", StatusCode: 503, Code: "down"}
+			}
+			return Result{VendorMsgID: "ok"}, nil
+		},
+	})
+
+	// First dispatch fails twice -> opens breaker.
+	if _, err := d.Dispatch(ctx, Request{Vendor: "stub"}); !IsRetryable(err) {
+		t.Fatalf("expected retryable error, got %v", err)
+	}
+	callsAfterOpen := calls.Load()
+
+	// Next dispatch must fail fast with circuit_open without calling provider.
+	_, err := d.Dispatch(ctx, Request{Vendor: "stub"})
+	if err == nil || !strings.Contains(err.Error(), "circuit_open") || calls.Load() != callsAfterOpen {
+		t.Fatalf("expected circuit_open fast fail, err=%v calls=%d/%d", err, calls.Load(), callsAfterOpen)
+	}
+
+	// After cooldown, half-open probe succeeds and closes breaker.
+	shouldFail = false
+	time.Sleep(80 * time.Millisecond)
+	res, err := d.Dispatch(ctx, Request{Vendor: "stub"})
+	if err != nil || res.VendorMsgID != "ok" {
+		t.Fatalf("expected half-open probe success, got (%+v, %v)", res, err)
+	}
+}
+
+func TestDispatcherLargeRetryAfterSkipsInlineSleep(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var hookedDelay time.Duration
+	d := NewDispatcherWithOptions(Options{
+		Hooks: Hooks{
+			OnRetryable: func(_ context.Context, _ Request, _ int, delay time.Duration) {
+				hookedDelay = delay
+			},
+		},
+	})
+	d.Register(&flakyStubProvider{
+		name: "ratelimited",
+		fn: func(_ context.Context) (Result, error) {
+			return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: "ratelimited", StatusCode: 429, RetryAfter: 30 * time.Second}
+		},
+	})
+	start := time.Now()
+	_, err := d.Dispatch(ctx, Request{Vendor: "ratelimited"})
+	if !IsRetryable(err) || time.Since(start) > time.Second || hookedDelay != 30*time.Second {
+		t.Fatalf("expected fast return with RetryAfter hook, err=%v dur=%v hooked=%v", err, time.Since(start), hookedDelay)
+	}
+}

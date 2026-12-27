@@ -104,6 +104,8 @@ func (s *Service) registerRoutes() {
 	s.mux.HandleFunc("POST /admin/v1/admins", s.requireAdmin(s.handleCreateAdmin))
 	s.mux.HandleFunc("POST /admin/v1/crypto/rotate", s.requireAdmin(s.handleRotateMasterKeys))
 	s.mux.HandleFunc("GET /admin/v1/audit-logs", s.requireAdmin(s.handleListAuditLogs))
+	s.mux.HandleFunc("GET /admin/v1/webhooks/dlq", s.requireAdmin(s.handleListWebhookDLQ))
+	s.mux.HandleFunc("POST /admin/v1/webhooks/dlq/{id}/replay", s.requireAdmin(s.handleReplayWebhookDLQ))
 
 	if s.uiHandler != nil {
 		s.mux.Handle("GET /admin/", http.StripPrefix("/admin/", s.uiHandler))
@@ -716,6 +718,68 @@ func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": out})
+}
+
+func (s *Service) handleListWebhookDLQ(w http.ResponseWriter, r *http.Request) {
+	var appID int64
+	if raw := r.URL.Query().Get("app_id"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid app_id")
+			return
+		}
+		appID = v
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 200 {
+			limit = v
+		}
+	}
+	entries, err := s.store.ListWebhookDeadLetters(r.Context(), appID, limit)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, map[string]any{
+			"id":         strconv.FormatInt(e.ID, 10),
+			"app_id":     strconv.FormatInt(e.AppID, 10),
+			"task_id":    strconv.FormatInt(e.TaskID, 10),
+			"msg_id":     strconv.FormatInt(e.MsgID, 10),
+			"url":        e.URL,
+			"payload":    json.RawMessage(e.Payload),
+			"last_error": e.LastError,
+			"failed_at":  e.FailedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dead_letters": out})
+}
+
+func (s *Service) handleReplayWebhookDLQ(w http.ResponseWriter, r *http.Request) {
+	p, _ := authz.AdminFromContext(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid dead letter id")
+		return
+	}
+	if s.analytics == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "analytics service unavailable")
+		return
+	}
+	dl, err := s.store.GetWebhookDeadLetter(r.Context(), id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.analytics.ReplayWebhook(r.Context(), dl); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	_ = s.store.DeleteWebhookDeadLetter(r.Context(), id)
+	s.recordAudit(r, p.AdminID, "webhook.dlq.replay", 0, dl.AppID, strconv.FormatInt(id, 10), map[string]any{"url": dl.URL})
+	writeJSON(w, http.StatusOK, map[string]any{"replayed": true, "id": strconv.FormatInt(id, 10)})
 }
 
 func (s *Service) recordAudit(r *http.Request, adminID int64, action string, tenantID, appID int64, target string, diff any) {

@@ -41,11 +41,11 @@ return cur
 
 // RedisRouter implements Router backed by Redis Hashes and Lua CAS scripts.
 type RedisRouter struct {
-	client *redis.Client
+	client redis.UniversalClient
 }
 
-// NewRedisRouter wraps a configured go-redis client.
-func NewRedisRouter(client *redis.Client) *RedisRouter {
+// NewRedisRouter wraps a configured go-redis universal client (standalone, Sentinel, or Cluster).
+func NewRedisRouter(client redis.UniversalClient) *RedisRouter {
 	return &RedisRouter{client: client}
 }
 

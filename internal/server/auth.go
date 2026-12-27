@@ -96,12 +96,12 @@ func (n *NonceCache) CheckAndMark(_ context.Context, key string, now time.Time) 
 
 // RedisNonceStore enforces cross-replica HMAC replay protection using Redis SET NX EX.
 type RedisNonceStore struct {
-	client *redis.Client
+	client redis.UniversalClient
 	ttl    time.Duration
 }
 
 // NewRedisNonceStore creates a Redis-backed NonceStore with key TTL ttl (defaults to 10m).
-func NewRedisNonceStore(client *redis.Client, ttl time.Duration) *RedisNonceStore {
+func NewRedisNonceStore(client redis.UniversalClient, ttl time.Duration) *RedisNonceStore {
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}

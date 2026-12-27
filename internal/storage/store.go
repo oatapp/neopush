@@ -325,6 +325,8 @@ type Store interface {
 	GetTaskFunnelStats(ctx context.Context, appID, taskID int64) (map[string]int64, error)
 	InsertWebhookDeadLetter(ctx context.Context, dl WebhookDeadLetter) error
 	ListWebhookDeadLetters(ctx context.Context, appID int64, limit int) ([]WebhookDeadLetter, error)
+	GetWebhookDeadLetter(ctx context.Context, id int64) (WebhookDeadLetter, error)
+	DeleteWebhookDeadLetter(ctx context.Context, id int64) error
 	EnsurePartitionsAhead(ctx context.Context, daysAhead int) error
 	DropExpiredPartitions(ctx context.Context, retainDays int) (int, error)
 	CheckDefaultPartitionsNonEmpty(ctx context.Context) (PartitionHealth, error)

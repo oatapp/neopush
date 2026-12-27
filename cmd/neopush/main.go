@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +27,7 @@ import (
 	"github.com/oatapp/neopush/internal/dispatcher"
 	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/nodeid"
 	"github.com/oatapp/neopush/internal/portal"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/internal/scheduler"
@@ -82,11 +85,6 @@ func main() {
 		slog.Error("init keyring failed", "error", err)
 		os.Exit(1)
 	}
-	idGen, err := snowflake.New(cfg.NodeID)
-	if err != nil {
-		slog.Error("init snowflake failed", "error", err)
-		os.Exit(1)
-	}
 
 	// Storage: PostgreSQL when NEOPUSH_POSTGRES_DSN is set, otherwise zero-dependency MemoryStore.
 	var store storage.Store
@@ -118,26 +116,40 @@ func main() {
 		slog.Info("running with in-memory storage (set NEOPUSH_POSTGRES_DSN for PostgreSQL)")
 	}
 
-	// Redis: required in production for distributed routing, bus, nonces, QPS rate limiting, and sessions.
-	var rdb *redis.Client
+	// Redis: required in production for distributed routing, nonces, QPS rate limiting, node ID leases, and sessions.
+	var rdb redis.UniversalClient
 	var rt router.Router
-	var q bus.Queue
 	var freq logic.FrequencyLimiter
 	var nonceStore server.NonceStore
 	var qpsLimiter server.QPSLimiter
 	var sessStore authn.SessionStore
+	var delayQueue *scheduler.RedisDelayQueue
+	var nodeLease *nodeid.Lease
 	var readyChecks []server.ReadinessCheck
 
-	if cfg.RedisAddr != "" {
-		rdb = redis.NewClient(&redis.Options{
-			Addr:         cfg.RedisAddr,
-			Password:     cfg.RedisPassword,
-			DB:           cfg.RedisDB,
-			PoolSize:     64,
-			MinIdleConns: 8,
-			DialTimeout:  5 * time.Second,
-			ReadTimeout:  3 * time.Second,
-			WriteTimeout: 3 * time.Second,
+	redisAddrs := cfg.RedisAddrs()
+	if len(redisAddrs) > 0 {
+		var redisTLS *tls.Config
+		if cfg.RedisTLSEnabled || cfg.RedisTLSCAFile != "" {
+			redisTLS, err = config.BuildTLSConfig(cfg.RedisTLSCAFile, cfg.RedisTLSInsecureSkipVerify)
+			if err != nil {
+				slog.Error("build redis tls config failed", "error", err)
+				os.Exit(1)
+			}
+		}
+		rdb = redis.NewUniversalClient(&redis.UniversalOptions{
+			Addrs:            redisAddrs,
+			MasterName:       cfg.RedisMasterName,
+			Username:         cfg.RedisUsername,
+			Password:         cfg.RedisPassword,
+			SentinelPassword: cfg.RedisSentinelPassword,
+			DB:               cfg.RedisDB,
+			TLSConfig:        redisTLS,
+			PoolSize:         64,
+			MinIdleConns:     8,
+			DialTimeout:      5 * time.Second,
+			ReadTimeout:      3 * time.Second,
+			WriteTimeout:     3 * time.Second,
 		})
 		defer rdb.Close()
 		if err := rdb.Ping(bgCtx).Err(); err != nil {
@@ -145,26 +157,151 @@ func main() {
 			os.Exit(1)
 		}
 		rt = router.NewRedisRouter(rdb)
-		q = bus.NewRedisStreamBus(rdb, cfg.GatewayID)
 		freq = logic.NewRedisFrequencyLimiter(rdb)
 		nonceStore = server.NewRedisNonceStore(rdb, 10*time.Minute)
 		qpsLimiter = server.NewRedisQPSLimiter(rdb)
 		sessStore = authn.NewRedisSessionStore(rdb)
+		delayQueue = scheduler.NewRedisDelayQueue(rdb, 8)
 		readyChecks = append(readyChecks, server.ReadinessCheck{
 			Name:  "redis",
 			Check: func(c context.Context) error { return rdb.Ping(c).Err() },
 		})
-		slog.Info("connected to Redis router/bus/nonces/sessions", "addr", cfg.RedisAddr)
+
+		leaser := nodeid.NewRedisLeaser(rdb)
+		if cfg.NodeIDAuto {
+			nodeLease, err = leaser.AcquireAuto(bgCtx, cfg.GatewayID)
+		} else {
+			nodeLease, err = leaser.AcquireFixed(bgCtx, cfg.NodeID, cfg.GatewayID)
+		}
+		if err != nil {
+			slog.Error("acquire snowflake node id lease failed", "node_id", cfg.NodeID, "auto", cfg.NodeIDAuto, "owner", cfg.GatewayID, "error", err)
+			os.Exit(1)
+		}
+		cfg.NodeID = nodeLease.NodeID
+		nodeLease.StartRenew(bgCtx, func(lErr error) {
+			slog.Error("snowflake node id lease lost; initiating graceful shutdown", "node_id", nodeLease.NodeID, "error", lErr)
+			stop()
+		})
+		readyChecks = append(readyChecks, server.ReadinessCheck{
+			Name: "nodeid_lease",
+			Check: func(_ context.Context) error {
+				if !nodeLease.Healthy() {
+					return nodeid.ErrLeaseLost
+				}
+				return nil
+			},
+		})
+		defer func() {
+			relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer relCancel()
+			_ = nodeLease.Release(relCtx)
+		}()
+		slog.Info("connected to Redis and leased snowflake node id", "addrs", redisAddrs, "node_id", cfg.NodeID, "master_name", cfg.RedisMasterName)
 	} else {
+		if cfg.NodeIDAuto {
+			slog.Error("NEOPUSH_NODE_ID=auto requires NEOPUSH_REDIS_ADDR")
+			os.Exit(1)
+		}
 		rt = router.NewMemoryRouter()
-		q = bus.NewMemoryBus(4096)
 		freq = logic.NewMemoryFrequencyLimiter()
 		nonceStore = server.NewNonceCache(5 * time.Minute)
 		qpsLimiter = server.NewMemoryQPSLimiter()
 		sessStore = authn.NewMemorySessionStore()
-		slog.Info("running with in-memory router/bus (set NEOPUSH_REDIS_ADDR for Redis)")
+		slog.Info("running with in-memory router/nonces/sessions (set NEOPUSH_REDIS_ADDR for Redis)")
+	}
+
+	idGen, err := snowflake.New(cfg.NodeID)
+	if err != nil {
+		slog.Error("init snowflake failed", "error", err)
+		os.Exit(1)
+	}
+
+	var eng *logic.Engine
+	sink := analytics.NewService(store, func(c context.Context, appID int64) (analytics.WebhookTarget, bool) {
+		if eng == nil {
+			return analytics.WebhookTarget{}, false
+		}
+		return eng.ResolveWebhookTarget(c, appID)
+	})
+	if pgStore != nil {
+		sink.Metrics().SetPoolStatsFunc(func() analytics.PoolStats {
+			st := pgStore.Pool().Stat()
+			return analytics.PoolStats{
+				Acquired: st.AcquiredConns(),
+				Idle:     st.IdleConns(),
+				Total:    st.TotalConns(),
+			}
+		})
+	}
+
+	// Internal message bus: kafka | redis | memory (auto-selected from config).
+	var q bus.Queue
+	var redisBus *bus.RedisStreamBus
+	busDriver := cfg.EffectiveBusDriver()
+	switch busDriver {
+	case "kafka":
+		var kafkaTLS *tls.Config
+		if cfg.KafkaTLSEnabled || cfg.KafkaTLSCAFile != "" {
+			kafkaTLS, err = config.BuildTLSConfig(cfg.KafkaTLSCAFile, cfg.KafkaTLSInsecureSkipVerify)
+			if err != nil {
+				slog.Error("build kafka tls config failed", "error", err)
+				os.Exit(1)
+			}
+		}
+		kb, kErr := bus.NewKafkaBus(bus.KafkaConfig{
+			Brokers:          cfg.KafkaBrokers,
+			TopicPrefix:      cfg.KafkaTopicPrefix,
+			ClientID:         cfg.GatewayID,
+			SASLMechanism:    cfg.KafkaSASLMechanism,
+			SASLUsername:     cfg.KafkaSASLUsername,
+			SASLPassword:     cfg.KafkaSASLPassword,
+			TLSConfig:        kafkaTLS,
+			Compression:      cfg.KafkaCompression,
+			AutoCreateTopics: cfg.KafkaAutoCreateTopics,
+			OnDLQ:            func(bus.Lane) { sink.Metrics().BusDLQ.Add(1) },
+		})
+		if kErr != nil {
+			slog.Error("init kafka bus failed", "error", kErr)
+			os.Exit(1)
+		}
+		pingCtx, pingCancel := context.WithTimeout(bgCtx, 5*time.Second)
+		if err := kb.Ping(pingCtx); err != nil {
+			pingCancel()
+			slog.Error("connect kafka brokers failed", "brokers", cfg.KafkaBrokers, "error", err)
+			_ = kb.Close()
+			os.Exit(1)
+		}
+		pingCancel()
+		q = kb
+		readyChecks = append(readyChecks, server.ReadinessCheck{
+			Name:  "kafka",
+			Check: kb.Ping,
+		})
+		slog.Info("connected to Kafka message bus", "brokers", cfg.KafkaBrokers, "topic_prefix", cfg.KafkaTopicPrefix)
+	case "redis":
+		if rdb == nil {
+			slog.Error("redis bus driver requires NEOPUSH_REDIS_ADDR")
+			os.Exit(1)
+		}
+		redisBus = bus.NewRedisStreamBusWithOptions(rdb, bus.RedisStreamOptions{
+			Consumer:       cfg.GatewayID,
+			MaxPendingLag:  cfg.BusMaxPendingLag,
+			OnBackpressure: func(bus.Lane) { sink.Metrics().BusBackpressure.Add(1) },
+			OnDLQ:          func(bus.Lane) { sink.Metrics().BusDLQ.Add(1) },
+		})
+		q = redisBus
+		slog.Info("using Redis Streams message bus", "max_pending_lag", cfg.BusMaxPendingLag)
+	default:
+		q = bus.NewMemoryBus(4096)
+		slog.Info("running with in-memory message bus")
 	}
 	defer q.Close()
+
+	if cfg.AnalyticsViaBus {
+		sink.SetBus(q)
+		slog.Info("analytics bus ingestion enabled", "bus_driver", busDriver)
+	}
+	sink.Start(bgCtx)
 
 	// Bootstrap default demo app only in non-production environments.
 	if !cfg.IsProduction() {
@@ -184,25 +321,6 @@ func main() {
 		},
 	})
 
-	var eng *logic.Engine
-	sink := analytics.NewService(store, func(c context.Context, appID int64) (analytics.WebhookTarget, bool) {
-		if eng == nil {
-			return analytics.WebhookTarget{}, false
-		}
-		return eng.ResolveWebhookTarget(c, appID)
-	})
-	if pgStore != nil {
-		sink.Metrics().SetPoolStatsFunc(func() analytics.PoolStats {
-			st := pgStore.Pool().Stat()
-			return analytics.PoolStats{
-				Acquired: st.AcquiredConns(),
-				Idle:     st.IdleConns(),
-				Total:    st.TotalConns(),
-			}
-		})
-	}
-	sink.Start(bgCtx)
-
 	eng = logic.NewEngine(store, rt, q, disp, sink, keyring, idGen, freq)
 
 	// Enable asynchronous bulk tasks and distributed vendor bus dispatch in split or all modes.
@@ -216,11 +334,18 @@ func main() {
 
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeGateway {
 		gw = gateway.New(gateway.Options{
-			GatewayID:         cfg.GatewayID,
-			HeartbeatInterval: cfg.HeartbeatInterval,
-			HeartbeatTimeout:  cfg.HeartbeatTimeout,
-			InflightTimeout:   cfg.InflightTimeout,
-			DrainTimeout:      cfg.DrainTimeout,
+			GatewayID:              cfg.GatewayID,
+			HeartbeatInterval:      cfg.HeartbeatInterval,
+			HeartbeatTimeout:       cfg.HeartbeatTimeout,
+			InflightTimeout:        cfg.InflightTimeout,
+			DrainTimeout:           cfg.DrainTimeout,
+			AllowedOrigins:         cfg.WSAllowedOrigins,
+			AllowAnyOrigin:         !cfg.IsProduction() && len(cfg.WSAllowedOrigins) == 0,
+			AuthTimeout:            cfg.WSAuthTimeout,
+			MaxConnections:         cfg.WSMaxConnections,
+			MaxConnsPerUser:        cfg.WSMaxConnsPerUser,
+			MaxPendingAuth:         cfg.WSMaxPendingAuth,
+			MaxUpgradesPerIPPerSec: cfg.WSUpgradeRPSPerIP,
 		}, rt, eng)
 		eng.SetOnlinePusher(gw)
 		eng.SetLocalGatewayID(cfg.GatewayID)
@@ -244,13 +369,41 @@ func main() {
 
 	var sched *scheduler.Scheduler
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeScheduler {
-		sched = scheduler.New(scheduler.Options{
+		schedOpts := scheduler.Options{
 			OwnerID:        cfg.GatewayID,
 			PollInterval:   time.Second,
 			PartitionAhead: cfg.PartitionAhead,
 			RetentionDays:  cfg.RetentionDays,
 			Workers:        cfg.SchedulerWorkers,
-		}, store, eng)
+			DelayQueue:     delayQueue,
+			RetryHandler: func(c context.Context, item scheduler.RetryItem) error {
+				return q.Publish(c, bus.LaneBatch, bus.Envelope{
+					Kind:     "vendor_push",
+					AppID:    item.AppID,
+					TaskID:   item.TaskID,
+					MsgID:    item.MsgID,
+					DeviceID: item.DeviceID,
+					Attempt:  item.Attempt,
+					Payload:  item.Payload,
+				})
+			},
+		}
+		if redisBus != nil {
+			schedOpts.DeadGatewayReaper = func(c context.Context) (int, error) {
+				return redisBus.ReapDeadGatewayLanes(c, rt.IsGatewayAlive, func(rc context.Context, env bus.Envelope) error {
+					if env.Kind != "online_push" {
+						return nil
+					}
+					var p logic.OnlinePushEnvelopePayload
+					if err := json.Unmarshal(env.Payload, &p); err != nil {
+						return nil
+					}
+					eng.OnOfflineFallback(rc, env.AppID, env.UserID, env.DeviceID, p.Message)
+					return nil
+				})
+			}
+		}
+		sched = scheduler.New(schedOpts, store, eng)
 		sched.Start(bgCtx)
 	}
 
@@ -259,6 +412,12 @@ func main() {
 			slog.Info("starting dispatcher bus workers", "concurrency", cfg.DispatcherConcurrency)
 			eng.RunDispatcherWorkers(bgCtx, cfg.DispatcherConcurrency)
 		})
+		if cfg.AnalyticsViaBus {
+			wg.Go(func() {
+				slog.Info("starting analytics bus consumer")
+				sink.RunBusConsumer(bgCtx, q)
+			})
+		}
 	}
 
 	var uiHandler http.Handler
@@ -279,6 +438,7 @@ func main() {
 		AllowUnsafeWebhookURL: !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
 		DisablePublicAPI:      !enablePublicAPI,
 		DisableWS:             !enableWS,
+		RetentionDays:         cfg.RetentionDays,
 		ReadinessChecks:       readyChecks,
 	})
 
@@ -400,7 +560,7 @@ func configureLogger(format string) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, opts)))
 }
 
-func subscribeSecretInvalidations(ctx context.Context, rdb *redis.Client, gw *gateway.Gateway) {
+func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient, gw *gateway.Gateway) {
 	pubsub := rdb.Subscribe(ctx, secretInvalidateChannel)
 	defer pubsub.Close()
 	ch := pubsub.Channel()

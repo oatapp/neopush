@@ -125,11 +125,11 @@ func (m *MemoryFrequencyLimiter) Allow(_ context.Context, appID int64, userID, t
 
 // RedisFrequencyLimiter enforces daily per-user caps in Redis using np:freq:{app:uid}:YYYYMMDD.
 type RedisFrequencyLimiter struct {
-	client *redis.Client
+	client redis.UniversalClient
 }
 
-// NewRedisFrequencyLimiter creates a RedisFrequencyLimiter backed by client.
-func NewRedisFrequencyLimiter(client *redis.Client) *RedisFrequencyLimiter {
+// NewRedisFrequencyLimiter creates a RedisFrequencyLimiter backed by client (standalone, Sentinel, or Cluster).
+func NewRedisFrequencyLimiter(client redis.UniversalClient) *RedisFrequencyLimiter {
 	return &RedisFrequencyLimiter{client: client}
 }
 

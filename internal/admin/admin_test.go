@@ -104,4 +104,16 @@ func TestAdminLoginCSRFCreateTenantAppAndAudit(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tenant.create"`) {
 		t.Fatalf("audit logs = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// Webhook DLQ listing & replay endpoint validation.
+	_ = st.InsertWebhookDeadLetter(ctx, storage.WebhookDeadLetter{
+		AppID: 1, TaskID: 2, MsgID: 3, URL: "https://example.com/hook", Payload: []byte(`{"event_id":"e1"}`), LastError: "500",
+	})
+	dlqReq := httptest.NewRequest(http.MethodGet, "/admin/v1/webhooks/dlq?app_id=1", nil)
+	dlqReq.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, dlqReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dead_letters"`) || !strings.Contains(rec.Body.String(), `"e1"`) {
+		t.Fatalf("list webhook dlq = %d %s", rec.Code, rec.Body.String())
+	}
 }

@@ -57,12 +57,14 @@ Passwords must be at least 10 characters and are hashed with PBKDF2-SHA256.
 
 ```bash
 NEOPUSH_ENV=production \
-NEOPUSH_NODE_ID=1 \
+NEOPUSH_NODE_ID=auto \
 NEOPUSH_GATEWAY_ID=gw-prod-1 \
 NEOPUSH_DRY_RUN_VENDORS=false \
-NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable" \
-NEOPUSH_REDIS_ADDR="127.0.0.1:6379" \
+NEOPUSH_POSTGRES_DSN="postgres://neopush:<password>@pg.internal:5432/neopush?sslmode=verify-full" \
+NEOPUSH_REDIS_ADDR="redis.internal:6379" \
+NEOPUSH_REDIS_TLS_ENABLED=true \
 NEOPUSH_MASTER_KEY="<64-hex-char-32-byte-aes-256-key>" \
+NEOPUSH_WS_ALLOWED_ORIGINS="https://app.example.com" \
 NEOPUSH_PORTAL_OIDC_ISSUER="https://idp.example.com" \
 NEOPUSH_PORTAL_OIDC_CLIENT_ID="neopush-portal" \
 NEOPUSH_PORTAL_OIDC_CLIENT_SECRET="<oidc-client-secret>" \
@@ -93,15 +95,38 @@ Parsed and validated in [internal/config/config.go](../../internal/config/config
 | `NEOPUSH_ENV` | `development` | `development` \| `staging` \| `production` |
 | `NEOPUSH_LOG_FORMAT` | `text` (`json` in prod) | `text` or `json` |
 | `NEOPUSH_MODE` | `all` | Also settable via `--mode` flag |
-| `NEOPUSH_NODE_ID` | `1` (**required** in prod) | Unique Snowflake node ID in `[0, 1023]` |
+| `NEOPUSH_NODE_ID` | `1` (**required** in prod) | Snowflake node ID in `[0, 1023]` or `auto` (leased uniquely via Redis `SET NX PX` + Lua CAS) |
 | `NEOPUSH_GATEWAY_ID` | `gw-1` (**required** in prod) | Unique gateway/owner identifier for Redis routing and leases |
 | `NEOPUSH_HTTP_ADDR` | `:8080` | Public listener (also `--http-addr`) |
 | `NEOPUSH_ADMIN_ADDR` | `127.0.0.1:9090` | Internal admin & `/metrics` listener (also `--admin-addr`) |
-| `NEOPUSH_ADMIN_TOKEN` | _(empty)_ | Enables interim `Bearer` routes (`GET/POST /v1/apps`, `GET /v1/console/overview`) on `NEOPUSH_ADMIN_ADDR` |
-| `NEOPUSH_POSTGRES_DSN` | _(empty)_ | **Required** in prod |
-| `NEOPUSH_REDIS_ADDR` | _(empty)_ | **Required** in prod (`host:port`) |
+| `NEOPUSH_ADMIN_TOKEN` | _(empty)_ | Interim `Bearer` routes in non-production only; **forbidden** in prod |
+| `NEOPUSH_POSTGRES_DSN` | _(empty)_ | **Required** in prod (use `sslmode=verify-full`) |
+| `NEOPUSH_REDIS_ADDR` | _(empty)_ | **Required** in prod; comma-separated for Sentinel or Cluster |
+| `NEOPUSH_REDIS_MASTER_NAME` | _(empty)_ | Redis Sentinel master name (enables Sentinel failover) |
+| `NEOPUSH_REDIS_USERNAME` | _(empty)_ | Optional Redis ACL username |
 | `NEOPUSH_REDIS_PASSWORD` | _(empty)_ | Optional Redis AUTH password |
-| `NEOPUSH_REDIS_DB` | `0` | Redis DB index |
+| `NEOPUSH_REDIS_SENTINEL_PASSWORD` | _(empty)_ | Optional Redis Sentinel password |
+| `NEOPUSH_REDIS_DB` | `0` | Redis DB index (standalone/Sentinel) |
+| `NEOPUSH_REDIS_TLS_ENABLED` | `false` | Enables TLS 1.2+ for Redis connections |
+| `NEOPUSH_REDIS_TLS_CA_FILE` | _(empty)_ | Optional custom CA PEM file for Redis TLS |
+| `NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY` | `false` | **Forbidden** (`true`) in prod |
+| `NEOPUSH_BUS_DRIVER` | `auto` | `auto` \| `memory` \| `redis` \| `kafka` (`memory` **forbidden** in prod) |
+| `NEOPUSH_BUS_MAX_PENDING_LAG` | `200000` | Redis Streams backpressure ceiling before returning `ErrBusBackpressure` |
+| `NEOPUSH_ANALYTICS_VIA_BUS` | `true` for Kafka, else `false` | Publishes analytics events via `bus.LaneAnalytics` for durable ingestion |
+| `NEOPUSH_KAFKA_BROKERS` | _(empty)_ | Comma-separated Kafka bootstrap brokers (`host:port,...`) |
+| `NEOPUSH_KAFKA_TOPIC_PREFIX` | `neopush` | Kafka topic prefix (`<prefix>.realtime`, `.batch`, `.analytics`, `.gw.<id>`) |
+| `NEOPUSH_KAFKA_SASL_MECHANISM` | _(empty)_ | `plain` \| `scram-sha-256` \| `scram-sha-512` |
+| `NEOPUSH_KAFKA_SASL_USERNAME` / `NEOPUSH_KAFKA_SASL_PASSWORD` | _(empty)_ | Required when SASL mechanism is set |
+| `NEOPUSH_KAFKA_TLS_ENABLED` / `NEOPUSH_KAFKA_TLS_CA_FILE` | `false` / _(empty)_ | Enables TLS 1.2+ and optional custom CA PEM for Kafka |
+| `NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY` | `false` | **Forbidden** (`true`) in prod |
+| `NEOPUSH_KAFKA_COMPRESSION` | `zstd` | `none` \| `zstd` \| `lz4` \| `snappy` \| `gzip` |
+| `NEOPUSH_KAFKA_AUTO_CREATE_TOPICS` | `true` (`false` in prod) | Allow automatic topic creation on brokers |
+| `NEOPUSH_WS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated allowed browser WebSocket origins (empty allows same-origin + native clients) |
+| `NEOPUSH_WS_AUTH_TIMEOUT` | `5s` | Deadline for initial binary `AUTH_REQ` frame |
+| `NEOPUSH_WS_MAX_CONNECTIONS` | `0` | Per-gateway active connection cap (`0` = unlimited) |
+| `NEOPUSH_WS_MAX_CONNS_PER_USER` | `16` | Max concurrent device connections per `(app, user)` |
+| `NEOPUSH_WS_MAX_PENDING_AUTH` | `2048` | Cap on unauthenticated in-flight WebSocket handshakes |
+| `NEOPUSH_WS_UPGRADE_RPS_PER_IP` | `20` | Per-IP WebSocket upgrade rate limit (requests/sec) |
 | `NEOPUSH_MASTER_KEY` | dev fallback (**forbidden** in prod) | Single 32-byte hex key for AES-256-GCM encryption |
 | `NEOPUSH_MASTER_KEYS` | _(empty)_ | Multi-version keyring: `v1=<hex>,v2=<hex>` (takes precedence over `NEOPUSH_MASTER_KEY`) |
 | `NEOPUSH_MASTER_KEY_VERSION` | `v1` | Active key version used for new encryptions and key rotation |

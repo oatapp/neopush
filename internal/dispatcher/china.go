@@ -122,7 +122,7 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 	case hmsResp.Code == "80300007": // All tokens invalid.
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: hmsResp.Msg}
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || hmsResp.Code == "80100000":
-		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: hmsResp.Msg}
+		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: hmsResp.Msg, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	default:
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), StatusCode: resp.StatusCode, Code: hmsResp.Code, Message: string(body)}
 	}
@@ -257,7 +257,7 @@ func (x *XiaomiProvider) Send(ctx context.Context, req Request) (Result, error) 
 	case miResp.Code == 20301: // Invalid target regid.
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: x.Name(), StatusCode: resp.StatusCode, Code: strconv.Itoa(miResp.Code), Message: miResp.Reason}
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: x.Name(), StatusCode: resp.StatusCode, Code: strconv.Itoa(miResp.Code), Message: miResp.Reason}
+		return Result{}, &DispatchError{Kind: ErrKindRetryable, Vendor: x.Name(), StatusCode: resp.StatusCode, Code: strconv.Itoa(miResp.Code), Message: miResp.Reason, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	default:
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: x.Name(), StatusCode: resp.StatusCode, Code: strconv.Itoa(miResp.Code), Message: string(body)}
 	}

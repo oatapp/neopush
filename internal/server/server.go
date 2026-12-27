@@ -42,6 +42,7 @@ type Options struct {
 	AllowUnsafeWebhookURL bool
 	DisablePublicAPI      bool
 	DisableWS             bool
+	RetentionDays         int
 	ReadinessChecks       []ReadinessCheck
 }
 
@@ -61,6 +62,7 @@ type Server struct {
 	allowUnsafeWebhookURL bool
 	disablePublicAPI      bool
 	disableWS             bool
+	retentionDays         int
 	readinessChecks       []ReadinessCheck
 	uiHandler             http.Handler
 	mux                   *http.ServeMux
@@ -122,6 +124,7 @@ func NewWithOptions(
 		allowUnsafeWebhookURL: opts.AllowUnsafeWebhookURL,
 		disablePublicAPI:      opts.DisablePublicAPI,
 		disableWS:             opts.DisableWS,
+		retentionDays:         opts.RetentionDays,
 		readinessChecks:       opts.ReadinessChecks,
 		uiHandler:             uiHandler,
 		mux:                   http.NewServeMux(),
@@ -833,7 +836,8 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	userID := r.PathValue("user_id")
-	since := time.Now().UTC().Add(-90 * 24 * time.Hour)
+	days := max(90, s.retentionDays)
+	since := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
 	if err := s.store.DeleteUserData(r.Context(), app.AppID, userID, since); err != nil {
 		s.writeDomainError(w, r, err)
 		return

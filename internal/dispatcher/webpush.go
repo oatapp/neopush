@@ -124,15 +124,15 @@ func (w *WebPushProvider) Send(ctx context.Context, req Request) (Result, error)
 			LatencyMS:   int(time.Since(start).Milliseconds()),
 		}, nil
 	}
-	return Result{}, classifyWebPushStatus(resp.StatusCode, string(bodyResp))
+	return Result{}, classifyWebPushStatus(resp.StatusCode, string(bodyResp), parseRetryAfter(resp.Header.Get("Retry-After")))
 }
 
-func classifyWebPushStatus(status int, body string) error {
+func classifyWebPushStatus(status int, body string, retryAfter time.Duration) error {
 	switch {
 	case status == http.StatusGone || status == http.StatusNotFound:
 		return &DispatchError{Kind: ErrKindInvalidToken, Vendor: "webpush", StatusCode: status, Code: "unsubscribed", Message: body}
 	case status == http.StatusTooManyRequests || status >= 500:
-		return &DispatchError{Kind: ErrKindRetryable, Vendor: "webpush", StatusCode: status, Code: "transient", Message: body}
+		return &DispatchError{Kind: ErrKindRetryable, Vendor: "webpush", StatusCode: status, Code: "transient", Message: body, RetryAfter: retryAfter}
 	default:
 		return &DispatchError{Kind: ErrKindFatal, Vendor: "webpush", StatusCode: status, Code: "rejected", Message: body}
 	}

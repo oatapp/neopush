@@ -415,6 +415,32 @@ func (m *MemoryStore) ListWebhookDeadLetters(_ context.Context, appID int64, lim
 	return out, nil
 }
 
+// GetWebhookDeadLetter retrieves a single webhook dead letter by ID.
+func (m *MemoryStore) GetWebhookDeadLetter(_ context.Context, id int64) (WebhookDeadLetter, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, dl := range m.webhookDLQ {
+		if dl.ID == id {
+			dl.Payload = cloneBytes(dl.Payload)
+			return dl, nil
+		}
+	}
+	return WebhookDeadLetter{}, ErrNotFound
+}
+
+// DeleteWebhookDeadLetter removes a webhook dead letter by ID.
+func (m *MemoryStore) DeleteWebhookDeadLetter(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, dl := range m.webhookDLQ {
+		if dl.ID == id {
+			m.webhookDLQ = append(m.webhookDLQ[:i], m.webhookDLQ[i+1:]...)
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
 // CreateAdminUser inserts a new platform administrator.
 func (m *MemoryStore) CreateAdminUser(_ context.Context, u AdminUser) (AdminUser, error) {
 	m.mu.Lock()

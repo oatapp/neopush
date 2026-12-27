@@ -1,11 +1,14 @@
 // Package analytics records five-stage delivery funnel events plus failed/revoked terminal states,
-// exposes Prometheus metrics, and delivers signed asynchronous webhooks with retries and persisted dead-letter logging.
+// exposes Prometheus metrics, and delivers signed asynchronous webhooks with non-blocking retries
+// and persisted dead-letter logging/replay.
 package analytics
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/oatapp/neopush/internal/bus"
 	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/storage"
 )
@@ -45,6 +49,7 @@ const (
 
 // Event represents a single delivery telemetry record sent through Sink.
 type Event struct {
+	EventID   string    `json:"event_id,omitempty"`
 	AppID     int64     `json:"app_id"`
 	TaskID    int64     `json:"task_id"`
 	MsgID     int64     `json:"msg_id"`
@@ -56,6 +61,12 @@ type Event struct {
 	ErrorMsg  string    `json:"error_msg,omitempty"`
 	LatencyMS int       `json:"latency_ms,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+func newEventID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // WebhookTarget resolves an application's webhook endpoint and decrypted HMAC signing secret.
@@ -93,6 +104,9 @@ type Metrics struct {
 	EventsRevoked     atomic.Int64
 	WebhookSuccess    atomic.Int64
 	WebhookDeadLetter atomic.Int64
+	AnalyticsDropped  atomic.Int64
+	BusBackpressure   atomic.Int64
+	BusDLQ            atomic.Int64
 
 	// Vendor dispatch latency histogram buckets (<=50ms, <=200ms, <=500ms, <=2000ms, +Inf).
 	VendorLatLe50   atomic.Int64
@@ -109,10 +123,11 @@ type Metrics struct {
 	HTTPLatSumMS    atomic.Int64
 	HTTPLatCount    atomic.Int64
 
-	mu           sync.RWMutex
-	vendorOK     map[string]int64
-	vendorFailed map[string]int64
-	poolStatsFn  func() PoolStats
+	mu                sync.RWMutex
+	vendorOK          map[string]int64
+	vendorFailed      map[string]int64
+	poolStatsFn       func() PoolStats
+	webhookQueueLenFn func() int
 }
 
 // ObserveVendor records per-vendor dispatch success/failure and latency histogram buckets.
@@ -171,6 +186,13 @@ func (m *Metrics) SetPoolStatsFunc(fn func() PoolStats) {
 	m.mu.Unlock()
 }
 
+// SetWebhookQueueLenFunc registers a callback reporting queued webhook deliveries.
+func (m *Metrics) SetWebhookQueueLenFunc(fn func() int) {
+	m.mu.Lock()
+	m.webhookQueueLenFn = fn
+	m.mu.Unlock()
+}
+
 // ServeHTTP writes Prometheus text exposition format (version 0.0.4) with zero external dependencies.
 func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -191,6 +213,15 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 			"# TYPE neopush_webhooks_total counter\n"+
 			"neopush_webhooks_total{status=\"success\"} %d\n"+
 			"neopush_webhooks_total{status=\"dead_letter\"} %d\n"+
+			"# HELP neopush_analytics_dropped_total Total analytics events dropped after exhausting retries.\n"+
+			"# TYPE neopush_analytics_dropped_total counter\n"+
+			"neopush_analytics_dropped_total %d\n"+
+			"# HELP neopush_bus_backpressure_total Total bus publishes rejected by backpressure.\n"+
+			"# TYPE neopush_bus_backpressure_total counter\n"+
+			"neopush_bus_backpressure_total %d\n"+
+			"# HELP neopush_bus_dlq_total Total bus records moved to a dead-letter queue.\n"+
+			"# TYPE neopush_bus_dlq_total counter\n"+
+			"neopush_bus_dlq_total %d\n"+
 			"# HELP neopush_http_requests_total Total HTTP requests by status class.\n"+
 			"# TYPE neopush_http_requests_total counter\n"+
 			"neopush_http_requests_total{class=\"2xx\"} %d\n"+
@@ -219,6 +250,9 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		m.EventsRevoked.Load(),
 		m.WebhookSuccess.Load(),
 		m.WebhookDeadLetter.Load(),
+		m.AnalyticsDropped.Load(),
+		m.BusBackpressure.Load(),
+		m.BusDLQ.Load(),
 		m.HTTPRequests2xx.Load(),
 		m.HTTPRequests4xx.Load(),
 		m.HTTPRequests5xx.Load(),
@@ -251,7 +285,17 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(w, "neopush_vendor_dispatch_total{vendor=%q,status=\"failed\"} %d\n", v, m.vendorFailed[v])
 	}
 	poolFn := m.poolStatsFn
+	whQLenFn := m.webhookQueueLenFn
 	m.mu.RUnlock()
+
+	if whQLenFn != nil {
+		_, _ = fmt.Fprintf(w,
+			"# HELP neopush_webhook_queue_depth Current queued webhook delivery jobs.\n"+
+				"# TYPE neopush_webhook_queue_depth gauge\n"+
+				"neopush_webhook_queue_depth %d\n",
+			whQLenFn(),
+		)
+	}
 
 	if poolFn != nil {
 		ps := poolFn()
@@ -280,7 +324,28 @@ type funnelAggKey struct {
 	eventType string
 }
 
-// Service implements Sink, Prometheus metrics, batched async DB persistence, and a multi-worker webhook pool.
+type webhookJob struct {
+	ev      Event
+	attempt int
+	nextAt  time.Time
+}
+
+type webhookRetryHeap []webhookJob
+
+func (h webhookRetryHeap) Len() int           { return len(h) }
+func (h webhookRetryHeap) Less(i, j int) bool { return h[i].nextAt.Before(h[j].nextAt) }
+func (h webhookRetryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *webhookRetryHeap) Push(x any)        { *h = append(*h, x.(webhookJob)) }
+func (h *webhookRetryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+// Service implements Sink, Prometheus metrics, batched async DB persistence, optional durable bus ingestion,
+// and a non-blocking multi-worker webhook pool with a dedicated timer-heap retry scheduler.
 type Service struct {
 	store               storage.Store
 	metrics             *Metrics
@@ -288,10 +353,13 @@ type Service struct {
 	httpClient          *http.Client
 	allowUnsafeWebhooks bool
 	batchCh             chan Event
-	webhookCh           chan Event
+	webhookCh           chan webhookJob
+	retryCh             chan webhookJob
 	started             atomic.Bool
 	maxRetries          int
 	baseBackoff         time.Duration
+
+	busQueue atomic.Pointer[bus.Queue]
 
 	pendingMu     sync.RWMutex
 	pendingFunnel map[funnelAggKey]int64
@@ -302,24 +370,40 @@ type Service struct {
 	dlqMu sync.Mutex
 	dlq   []DeadLetter
 
+	retryQueueLen atomic.Int64
+
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
 // NewService creates an analytics Service backed by store. Call Start(ctx) to enable batched writes and async webhooks.
 func NewService(store storage.Store, resolver WebhookResolver) *Service {
-	return &Service{
+	s := &Service{
 		store:           store,
 		metrics:         &Metrics{},
 		webhookResolver: resolver,
 		httpClient:      netguard.NewSafeHTTPClient(5 * time.Second),
 		batchCh:         make(chan Event, 8192),
-		webhookCh:       make(chan Event, 4096),
+		webhookCh:       make(chan webhookJob, 4096),
+		retryCh:         make(chan webhookJob, 4096),
 		pendingFunnel:   make(map[funnelAggKey]int64),
 		appSems:         make(map[int64]chan struct{}),
 		maxRetries:      5,
 		baseBackoff:     500 * time.Millisecond,
 	}
+	s.metrics.SetWebhookQueueLenFunc(func() int {
+		return len(s.webhookCh) + int(s.retryQueueLen.Load())
+	})
+	return s
+}
+
+// SetBus enables durable publishing of analytics events onto bus.LaneAnalytics.
+func (s *Service) SetBus(q bus.Queue) {
+	if q == nil {
+		s.busQueue.Store(nil)
+		return
+	}
+	s.busQueue.Store(&q)
 }
 
 // Metrics returns the Prometheus metrics collector.
@@ -327,7 +411,8 @@ func (s *Service) Metrics() *Metrics {
 	return s.metrics
 }
 
-// Start launches the batched DB persistence worker and bounded multi-worker webhook pool.
+// Start launches the batched DB persistence worker, bounded multi-worker webhook pool,
+// and non-blocking webhook retry scheduler.
 func (s *Service) Start(ctx context.Context) {
 	workerCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -336,11 +421,33 @@ func (s *Service) Start(ctx context.Context) {
 	s.wg.Go(func() {
 		s.batchLoop(workerCtx)
 	})
+	s.wg.Go(func() {
+		s.webhookRetryLoop(workerCtx)
+	})
 	for range webhookWorkerCount {
 		s.wg.Go(func() {
 			s.webhookLoop(workerCtx)
 		})
 	}
+}
+
+// RunBusConsumer consumes durable analytics_event envelopes from bus.LaneAnalytics
+// and feeds them into the local batched DB writer and webhook pool.
+func (s *Service) RunBusConsumer(ctx context.Context, q bus.Queue) {
+	if q == nil {
+		return
+	}
+	_ = q.Consume(ctx, bus.LaneAnalytics, "neopush-analytics", func(c context.Context, env bus.Envelope) error {
+		if env.Kind != "analytics_event" {
+			return nil
+		}
+		var ev Event
+		if err := json.Unmarshal(env.Payload, &ev); err != nil {
+			slog.WarnContext(c, "analytics discard invalid bus envelope", "id", env.ID, "error", err)
+			return nil
+		}
+		return s.ingestLocal(c, ev)
+	})
 }
 
 // Shutdown stops background workers, flushes buffered delivery logs/funnels, and waits for completion.
@@ -358,13 +465,46 @@ func (s *Service) DeadLetters() []DeadLetter {
 	return append([]DeadLetter(nil), s.dlq...)
 }
 
-// Record updates Prometheus metrics, buffers delivery logs & funnel deltas asynchronously (when started),
-// and enqueues an asynchronous webhook notification when configured.
+// Record updates Prometheus metrics, publishes onto the durable analytics bus when configured
+// (falling back to local batched persistence on publish error), and schedules webhook delivery.
 func (s *Service) Record(ctx context.Context, ev Event) error {
+	if ev.EventID == "" {
+		ev.EventID = newEventID()
+	}
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now().UTC()
 	}
 	s.bumpMetric(ev)
+
+	if qp := s.busQueue.Load(); qp != nil {
+		raw, err := json.Marshal(ev)
+		if err == nil {
+			pubErr := (*qp).Publish(ctx, bus.LaneAnalytics, bus.Envelope{
+				Kind:     "analytics_event",
+				AppID:    ev.AppID,
+				TaskID:   ev.TaskID,
+				MsgID:    ev.MsgID,
+				UserID:   ev.UserID,
+				DeviceID: ev.DeviceID,
+				Payload:  raw,
+			})
+			if pubErr == nil {
+				return nil
+			}
+			slog.WarnContext(ctx, "analytics bus publish failed, falling back to local ingest", "app_id", ev.AppID, "msg_id", ev.MsgID, "error", pubErr)
+		}
+	}
+
+	return s.ingestLocal(ctx, ev)
+}
+
+func (s *Service) ingestLocal(ctx context.Context, ev Event) error {
+	if ev.EventID == "" {
+		ev.EventID = newEventID()
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
 
 	if s.started.Load() {
 		if ev.TaskID > 0 {
@@ -378,31 +518,41 @@ func (s *Service) Record(ctx context.Context, ev Event) error {
 		default:
 			slog.WarnContext(ctx, "analytics batch queue full, persisting synchronously", "app_id", ev.AppID, "msg_id", ev.MsgID)
 			if err := s.persistSingle(ctx, ev); err != nil {
+				s.metrics.AnalyticsDropped.Add(1)
+				s.decPending(ev.AppID, ev.TaskID, ev.EventType, 1)
 				return err
 			}
-			if ev.TaskID > 0 {
-				k := funnelAggKey{appID: ev.AppID, taskID: ev.TaskID, eventType: ev.EventType}
-				s.pendingMu.Lock()
-				if s.pendingFunnel[k] > 0 {
-					s.pendingFunnel[k]--
-				}
-				s.pendingMu.Unlock()
-			}
+			s.decPending(ev.AppID, ev.TaskID, ev.EventType, 1)
 		}
 	} else {
 		if err := s.persistSingle(ctx, ev); err != nil {
+			s.metrics.AnalyticsDropped.Add(1)
 			return err
 		}
 	}
 
 	if s.webhookResolver != nil {
 		select {
-		case s.webhookCh <- ev:
+		case s.webhookCh <- webhookJob{ev: ev, attempt: 1}:
 		default:
+			s.metrics.AnalyticsDropped.Add(1)
 			slog.WarnContext(ctx, "webhook queue full, dropping event", "app_id", ev.AppID, "msg_id", ev.MsgID)
 		}
 	}
 	return nil
+}
+
+func (s *Service) decPending(appID, taskID int64, eventType string, delta int64) {
+	if taskID <= 0 || delta <= 0 {
+		return
+	}
+	k := funnelAggKey{appID: appID, taskID: taskID, eventType: eventType}
+	s.pendingMu.Lock()
+	s.pendingFunnel[k] -= delta
+	if s.pendingFunnel[k] <= 0 {
+		delete(s.pendingFunnel, k)
+	}
+	s.pendingMu.Unlock()
 }
 
 func (s *Service) persistSingle(ctx context.Context, ev Event) error {
@@ -433,6 +583,32 @@ func toStorageLog(ev Event) storage.DeliveryLog {
 	}
 }
 
+func (s *Service) flushLogsWithRetry(ctx context.Context, logs []storage.DeliveryLog) {
+	backoffs := []time.Duration{50 * time.Millisecond, 150 * time.Millisecond}
+	var err error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if err = s.store.BatchInsertDeliveryLogs(ctx, logs); err == nil {
+			return
+		}
+		if attempt < len(backoffs) {
+			timer := time.NewTimer(backoffs[attempt])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				break
+			case <-timer.C:
+			}
+		}
+	}
+	slog.WarnContext(ctx, "analytics batch insert failed after retries; falling back to per-record inserts", "count", len(logs), "error", err)
+	for _, l := range logs {
+		if iErr := s.store.InsertDeliveryLog(ctx, l); iErr != nil {
+			s.metrics.AnalyticsDropped.Add(1)
+			slog.WarnContext(ctx, "analytics single delivery log insert failed", "app_id", l.AppID, "msg_id", l.MsgID, "error", iErr)
+		}
+	}
+}
+
 func (s *Service) batchLoop(ctx context.Context) {
 	ticker := time.NewTicker(batchFlushInterval)
 	defer ticker.Stop()
@@ -450,20 +626,19 @@ func (s *Service) batchLoop(ctx context.Context) {
 				funnels[funnelAggKey{appID: ev.AppID, taskID: ev.TaskID, eventType: ev.EventType}]++
 			}
 		}
-		if err := s.store.BatchInsertDeliveryLogs(flushCtx, logs); err != nil {
-			slog.WarnContext(flushCtx, "analytics batch insert failed", "count", len(logs), "error", err)
-		}
+		s.flushLogsWithRetry(flushCtx, logs)
+
 		for k, delta := range funnels {
-			if err := s.store.AddTaskFunnelCount(flushCtx, k.appID, k.taskID, k.eventType, delta); err != nil {
-				slog.WarnContext(flushCtx, "analytics funnel rollup failed", "task_id", k.taskID, "event", k.eventType, "error", err)
-				continue
+			err := s.store.AddTaskFunnelCount(flushCtx, k.appID, k.taskID, k.eventType, delta)
+			if err != nil {
+				// Retry once before dropping so pendingFunnel never leaks upward indefinitely.
+				err = s.store.AddTaskFunnelCount(flushCtx, k.appID, k.taskID, k.eventType, delta)
 			}
-			s.pendingMu.Lock()
-			s.pendingFunnel[k] -= delta
-			if s.pendingFunnel[k] <= 0 {
-				delete(s.pendingFunnel, k)
+			if err != nil {
+				s.metrics.AnalyticsDropped.Add(delta)
+				slog.WarnContext(flushCtx, "analytics funnel rollup failed after retry", "task_id", k.taskID, "event", k.eventType, "delta", delta, "error", err)
 			}
-			s.pendingMu.Unlock()
+			s.decPending(k.appID, k.taskID, k.eventType, delta)
 		}
 		buf = buf[:0]
 	}
@@ -471,7 +646,6 @@ func (s *Service) batchLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Drain remaining queued events with a short bounded shutdown context.
 			for {
 				select {
 				case ev := <-s.batchCh:
@@ -552,15 +726,81 @@ func (s *Service) webhookLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-s.webhookCh:
-			sem := s.tenantSem(ev.AppID)
+		case job := <-s.webhookCh:
+			sem := s.tenantSem(job.ev.AppID)
 			select {
 			case sem <- struct{}{}:
-				s.deliverWebhook(ctx, ev)
+				s.deliverWebhookAttempt(ctx, job)
 				<-sem
 			case <-ctx.Done():
 				return
 			}
+		}
+	}
+}
+
+// webhookRetryLoop schedules webhook backoff retries with a single timer min-heap
+// so slow/failing tenants never block webhook worker goroutines or tenant semaphores.
+func (s *Service) webhookRetryLoop(ctx context.Context) {
+	var pq webhookRetryHeap
+	heap.Init(&pq)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+
+	resetTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		if pq.Len() == 0 {
+			timerC = nil
+			return
+		}
+		wait := max(0, time.Until(pq[0].nextAt))
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		timerC = timer.C
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		s.retryQueueLen.Store(0)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-s.retryCh:
+			heap.Push(&pq, job)
+			s.retryQueueLen.Store(int64(pq.Len()))
+			resetTimer()
+		case <-timerC:
+			now := time.Now()
+			for pq.Len() > 0 && !pq[0].nextAt.After(now) {
+				due := heap.Pop(&pq).(webhookJob)
+				s.retryQueueLen.Store(int64(pq.Len()))
+				select {
+				case s.webhookCh <- due:
+				case <-ctx.Done():
+					return
+				default:
+					// Queue full: re-queue briefly instead of blocking the timer loop.
+					due.nextAt = now.Add(100 * time.Millisecond)
+					heap.Push(&pq, due)
+					s.retryQueueLen.Store(int64(pq.Len()))
+					break
+				}
+			}
+			resetTimer()
 		}
 	}
 }
@@ -574,7 +814,19 @@ func SignWebhook(secret []byte, timestamp string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *Service) deliverWebhook(ctx context.Context, ev Event) {
+func (s *Service) retryDelay(attempt int) time.Duration {
+	delay := s.baseBackoff
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay > 30*time.Second {
+			return 30 * time.Second
+		}
+	}
+	return delay
+}
+
+func (s *Service) deliverWebhookAttempt(ctx context.Context, job webhookJob) {
+	ev := job.ev
 	target, ok := s.webhookResolver(ctx, ev.AppID)
 	if !ok || target.URL == "" {
 		return
@@ -591,50 +843,75 @@ func (s *Service) deliverWebhook(ctx context.Context, ev Event) {
 		}
 	}
 
-	var lastErr string
-	backoff := s.baseBackoff
-	for attempt := 1; attempt <= s.maxRetries; attempt++ {
-		ts := strconv.FormatInt(time.Now().Unix(), 10)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
-		if err != nil {
-			lastErr = err.Error()
-			break
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-NeoPush-Timestamp", ts)
-		if len(target.Secret) > 0 {
-			req.Header.Set("X-NeoPush-Signature", SignWebhook(target.Secret, ts, body))
-		}
+	lastErr, permanent := s.postSignedWebhook(ctx, target, body)
+	if lastErr == "" {
+		s.metrics.WebhookSuccess.Add(1)
+		return
+	}
+	if permanent || job.attempt >= s.maxRetries {
+		s.recordDeadLetter(ctx, ev, target.URL, body, lastErr)
+		return
+	}
+	nextJob := webhookJob{
+		ev:      ev,
+		attempt: job.attempt + 1,
+		nextAt:  time.Now().Add(s.retryDelay(job.attempt)),
+	}
+	select {
+	case s.retryCh <- nextJob:
+	case <-ctx.Done():
+	default:
+		s.recordDeadLetter(ctx, ev, target.URL, body, "retry queue full: "+lastErr)
+	}
+}
 
-		resp, err := s.httpClient.Do(req)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				s.metrics.WebhookSuccess.Add(1)
-				return
-			}
-			lastErr = fmt.Sprintf("http status %d", resp.StatusCode)
-		} else {
-			lastErr = err.Error()
-			if errors.Is(err, netguard.ErrBlockedAddress) || errors.Is(err, netguard.ErrRedirectBlocked) {
-				break
-			}
-		}
-
-		if attempt < s.maxRetries {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			backoff *= 2
-		}
+func (s *Service) postSignedWebhook(ctx context.Context, target WebhookTarget, body []byte) (errMsg string, permanent bool) {
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, bytes.NewReader(body))
+	if err != nil {
+		return err.Error(), true
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-NeoPush-Timestamp", ts)
+	if len(target.Secret) > 0 {
+		req.Header.Set("X-NeoPush-Signature", SignWebhook(target.Secret, ts, body))
 	}
 
-	s.recordDeadLetter(ctx, ev, target.URL, body, lastErr)
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, netguard.ErrBlockedAddress) || errors.Is(err, netguard.ErrRedirectBlocked) {
+			return err.Error(), true
+		}
+		return err.Error(), false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return "", false
+	}
+	return fmt.Sprintf("http status %d", resp.StatusCode), false
+}
+
+// ReplayWebhook performs a single fresh signed POST for a persisted dead-letter record.
+func (s *Service) ReplayWebhook(ctx context.Context, dl storage.WebhookDeadLetter) error {
+	if s.webhookResolver == nil {
+		return errors.New("analytics: webhook resolver not configured")
+	}
+	target, ok := s.webhookResolver(ctx, dl.AppID)
+	if !ok || target.URL == "" {
+		return errors.New("analytics: webhook target not configured for app")
+	}
+	if !s.allowUnsafeWebhooks {
+		if _, err := netguard.ValidateHTTPSURL(target.URL); err != nil {
+			return err
+		}
+	}
+	errMsg, _ := s.postSignedWebhook(ctx, target, dl.Payload)
+	if errMsg != "" {
+		return fmt.Errorf("analytics: replay webhook failed: %s", errMsg)
+	}
+	s.metrics.WebhookSuccess.Add(1)
+	return nil
 }
 
 func (s *Service) recordDeadLetter(ctx context.Context, ev Event, url string, body []byte, lastErr string) {

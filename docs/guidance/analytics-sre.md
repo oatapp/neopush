@@ -55,6 +55,7 @@ Each `POST` sends a JSON-serialized `analytics.Event` ([internal/analytics/analy
 
 ```json
 {
+  "event_id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
   "app_id": 123456789012345678,
   "task_id": 123456789012345679,
   "msg_id": 123456789012345680,
@@ -66,6 +67,8 @@ Each `POST` sends a JSON-serialized `analytics.Event` ([internal/analytics/analy
   "created_at": "2026-12-26T13:15:00Z"
 }
 ```
+
+Use `event_id` to deduplicate replayed or retried deliveries on your consumer side.
 
 > **JavaScript precision note:** Unlike REST API responses (which stringify Snowflake IDs), webhook event payloads currently serialize `app_id`, `task_id`, and `msg_id` as JSON integers (`int64`). In JavaScript/Node.js receivers, parse them with a bigint-aware JSON parser (e.g., `json-bigint`) or regex extraction on the raw body before `JSON.parse` if exact 64-bit IDs are required.
 
@@ -123,8 +126,8 @@ func VerifyWebhook(secret []byte, timestamp, sigHeader string, rawBody []byte) b
 ### Retry policy & Dead-Letter Queue (DLQ)
 
 - Delivered asynchronously by **8 workers** with per-app concurrency capped at **2 in-flight** requests.
-- Retries up to **5 attempts** with exponential backoff starting at **500 ms** on non-2xx responses or transient network errors (SSRF-blocked errors fail immediately).
-- Exhausted deliveries are persisted to PostgreSQL table `webhook_dead_letters`, counted in `neopush_webhooks_total{status="dead_letter"}`, and surfaced as `recent_dlq_count` in the Admin Dashboard (`GET /admin/v1/overview`).
+- Retries up to **5 attempts** with exponential backoff starting at **500 ms** scheduled via a non-blocking timer min-heap (slow/failing tenants never occupy worker goroutines or semaphore slots during backoff). SSRF-blocked errors fail immediately.
+- Exhausted deliveries are persisted to PostgreSQL table `webhook_dead_letters`, counted in `neopush_webhooks_total{status="dead_letter"}`, surfaced as `recent_dlq_count` in `GET /admin/v1/overview`, and can be inspected and replayed via `GET /admin/v1/webhooks/dlq` and `POST /admin/v1/webhooks/dlq/{id}/replay`.
 
 ## Prometheus metrics & health probes
 
@@ -135,6 +138,10 @@ Scrape `GET http://<NEOPUSH_ADMIN_ADDR>/metrics` (Prometheus text format `0.0.4`
 | `neopush_active_connections` | gauge | — | Live WebSocket connections on this gateway |
 | `neopush_events_total` | counter | `event` (`accepted`, `dispatched`, `delivered`, `displayed`, `clicked`, `failed`, `revoked`) | Total funnel & terminal events |
 | `neopush_webhooks_total` | counter | `status` (`success`, `dead_letter`) | Webhook delivery outcomes |
+| `neopush_webhook_queue_depth` | gauge | — | Queued webhook delivery and retry jobs |
+| `neopush_analytics_dropped_total` | counter | — | Analytics events dropped after exhausting retries |
+| `neopush_bus_backpressure_total` | counter | — | Bus publishes rejected by pending-lag backpressure |
+| `neopush_bus_dlq_total` | counter | — | Bus records moved to a dead-letter queue/topic |
 | `neopush_http_requests_total` | counter | `class` (`2xx`, `4xx`, `5xx`) | S2S HTTP response counts |
 | `neopush_http_request_duration_ms_sum` / `_count` | counter | — | S2S HTTP request latency totals |
 | `neopush_vendor_dispatch_total` | counter | `vendor`, `status` (`ok`, `failed`) | Per-vendor push outcomes |

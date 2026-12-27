@@ -117,3 +117,17 @@ func TestSchedulerLeaseExpirationRecovery(t *testing.T) {
 		t.Fatalf("TickOnce after reap = (%d, %v), want (1, nil)", n, err)
 	}
 }
+
+func TestDelayQueueClusterSafeKeysAndAttemptID(t *testing.T) {
+	t.Parallel()
+
+	ready, inflight := delayShardKeys(3)
+	if ready != "np:delay:{3}" || inflight != "np:delay:{3}:inflight" {
+		t.Fatalf("unexpected shard keys: ready=%q inflight=%q", ready, inflight)
+	}
+	id1 := newAttemptID()
+	id2 := newAttemptID()
+	if id1 == "" || id2 == "" || id1 == id2 {
+		t.Fatalf("expected distinct non-empty attempt IDs, got %q and %q", id1, id2)
+	}
+}

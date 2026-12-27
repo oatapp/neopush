@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -280,5 +281,106 @@ func TestGatewayRejectsDeviceImpersonation(t *testing.T) {
 	_ = protocol.UnmarshalPayload(respFrame.Header.Codec, respFrame.Body, &authResp)
 	if authResp.OK {
 		t.Fatalf("expected device_id mismatch to be rejected, got OK=true")
+	}
+}
+
+func TestGatewayOriginAndConnectionLimits(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	rt := router.NewMemoryRouter()
+	be := newStubBackend()
+	gw := New(Options{
+		GatewayID:              "gw-limits",
+		HeartbeatInterval:      2 * time.Second,
+		HeartbeatTimeout:       6 * time.Second,
+		DrainTimeout:           200 * time.Millisecond,
+		AllowedOrigins:         []string{"app.example.com"},
+		MaxConnections:         2,
+		MaxConnsPerUser:        1,
+		MaxUpgradesPerIPPerSec: 0,
+	}, rt, be)
+	gw.Start(ctx)
+	defer gw.Shutdown(ctx)
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// Disallowed cross-origin must be rejected with 403.
+	badHdr := http.Header{"Origin": {"https://evil.example.com"}}
+	if _, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: badHdr}); err == nil {
+		t.Fatal("expected disallowed origin to be rejected")
+	} else if resp != nil && resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disallowed origin status = %d, want 403", resp.StatusCode)
+	}
+
+	// Allowed origin succeeds.
+	okHdr := http.Header{"Origin": {"https://app.example.com"}}
+	c1, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: okHdr})
+	if err != nil {
+		t.Fatalf("allowed origin dial failed (resp=%v): %v", resp, err)
+	}
+	defer c1.CloseNow()
+	tok1, _ := SignClientToken(ClientClaims{AppID: 1, UserID: "u1", DeviceID: "d1", Exp: time.Now().Add(time.Hour).Unix()}, be.secret)
+	body1, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{AppID: 1, Token: tok1, DeviceID: "d1", Platform: "web"})
+	raw1, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdAuthReq, SeqID: 1}, Body: body1})
+	_ = c1.Write(ctx, websocket.MessageBinary, raw1)
+	_, r1, _ := c1.Read(ctx)
+	rf1, _ := protocol.DecodeFrame(r1)
+	var ar1 protocol.AuthResp
+	_ = protocol.UnmarshalPayload(rf1.Header.Codec, rf1.Body, &ar1)
+	if !ar1.OK {
+		t.Fatalf("expected c1 auth OK, got %+v", ar1)
+	}
+
+	// Second device for same user violates MaxConnsPerUser=1.
+	c2, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("c2 dial failed: %v", err)
+	}
+	defer c2.CloseNow()
+	tok2, _ := SignClientToken(ClientClaims{AppID: 1, UserID: "u1", DeviceID: "d2", Exp: time.Now().Add(time.Hour).Unix()}, be.secret)
+	body2, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{AppID: 1, Token: tok2, DeviceID: "d2", Platform: "web"})
+	raw2, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdAuthReq, SeqID: 1}, Body: body2})
+	_ = c2.Write(ctx, websocket.MessageBinary, raw2)
+	_, r2, err := c2.Read(ctx)
+	if err != nil {
+		t.Fatalf("read c2 auth resp failed: %v", err)
+	}
+	rf2, _ := protocol.DecodeFrame(r2)
+	var resp2 protocol.AuthResp
+	_ = protocol.UnmarshalPayload(rf2.Header.Codec, rf2.Body, &resp2)
+	if resp2.OK {
+		t.Fatalf("expected second device for u1 rejected by MaxConnsPerUser=1")
+	}
+
+	// Native client (no Origin) for u2 succeeds, hitting MaxConnections=2.
+	c3, resp3 := dialAndAuth(t, wsURL, 1, "u2", "d3", be.secret)
+	defer c3.CloseNow()
+	if !resp3.OK {
+		t.Fatalf("expected u2 auth OK, got %+v", resp3)
+	}
+
+	// Third concurrent connection must be rejected with 503.
+	if _, resp4, err := websocket.Dial(ctx, wsURL, nil); err == nil {
+		t.Fatal("expected 3rd connection rejected by MaxConnections=2")
+	} else if resp4 != nil && resp4.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("max conns status = %d, want 503", resp4.StatusCode)
+	}
+}
+
+func TestIPUpgradeLimiter(t *testing.T) {
+	t.Parallel()
+	lim := newIPUpgradeLimiter(1)
+	now := time.Now()
+	allowed := 0
+	for range 10 {
+		if lim.allow("10.0.0.1", now) {
+			allowed++
+		}
+	}
+	if allowed != 4 {
+		t.Fatalf("expected burst=4 allowed upgrades, got %d", allowed)
 	}
 }

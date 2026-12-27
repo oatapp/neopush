@@ -113,6 +113,8 @@ NeoPush encrypts `app_secret_enc`, `vendor_configs_enc`, `webhook_secret_enc`, a
 
 - `GET /admin/v1/overview` returns `active_connections`, `tenant_count`, `app_count`, process-wide `funnel_totals`, `recent_dlq_count` (recent webhook dead letters), and `partition_health` (checks whether `user_inbox` or `delivery_logs` DEFAULT catch-all partitions are non-empty, which indicates daily partitions are missing).
 - `GET /admin/v1/audit-logs` returns the latest 100 audit records across platform admins and tenant users (actor, IP, action, tenant/app ID, target, diff).
+- `GET /admin/v1/webhooks/dlq[?app_id=<id>&limit=50]` lists persisted dead-lettered webhook deliveries.
+- `POST /admin/v1/webhooks/dlq/{id}/replay` executes a fresh signed POST for a dead-lettered webhook and deletes the DLQ row on 2xx success (recorded in audit logs as `webhook.dlq.replay`).
 
 ---
 

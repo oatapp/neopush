@@ -138,4 +138,86 @@ func TestConfigProductionGuardsAndStrictParsing(t *testing.T) {
 			t.Fatalf("production must not set bootstrap demo credentials")
 		}
 	})
+
+	t.Run("auto node id and kafka bus validation", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		t.Setenv("NEOPUSH_NODE_ID", "auto")
+		t.Setenv("NEOPUSH_GATEWAY_ID", "gw-prod-auto")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://user:pass@pg:5432/neopush?sslmode=verify-full")
+		t.Setenv("NEOPUSH_REDIS_ADDR", "r1:6379,r2:6379")
+		t.Setenv("NEOPUSH_REDIS_MASTER_NAME", "mymaster")
+		t.Setenv("NEOPUSH_REDIS_TLS_ENABLED", "true")
+		t.Setenv("NEOPUSH_MASTER_KEY", strings.Repeat("cd", 32))
+		t.Setenv("NEOPUSH_KAFKA_BROKERS", "k1:9092, k2:9092")
+		t.Setenv("NEOPUSH_KAFKA_SASL_MECHANISM", "scram-sha-256")
+		t.Setenv("NEOPUSH_KAFKA_SASL_USERNAME", "neopush")
+		t.Setenv("NEOPUSH_KAFKA_SASL_PASSWORD", "secret")
+		t.Setenv("NEOPUSH_WS_ALLOWED_ORIGINS", "https://app.example.com, https://admin.example.com")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("expected valid auto-node/kafka config, got %v", err)
+		}
+		if !cfg.NodeIDAuto {
+			t.Fatalf("expected NodeIDAuto=true")
+		}
+		if got := cfg.EffectiveBusDriver(); got != "kafka" {
+			t.Fatalf("EffectiveBusDriver = %q, want kafka", got)
+		}
+		if !cfg.AnalyticsViaBus {
+			t.Fatalf("expected AnalyticsViaBus=true by default for kafka")
+		}
+		if len(cfg.RedisAddrs()) != 2 || len(cfg.KafkaBrokers) != 2 || len(cfg.WSAllowedOrigins) != 2 {
+			t.Fatalf("expected 2 entries each for redis/kafka/origins")
+		}
+	})
+
+	t.Run("production rejects static admin token and insecure tls", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		t.Setenv("NEOPUSH_NODE_ID", "2")
+		t.Setenv("NEOPUSH_GATEWAY_ID", "gw-prod-2")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://user:pass@pg:5432/neopush")
+		t.Setenv("NEOPUSH_REDIS_ADDR", "redis:6379")
+		t.Setenv("NEOPUSH_MASTER_KEY", strings.Repeat("ab", 32))
+
+		t.Setenv("NEOPUSH_ADMIN_TOKEN", "static-secret")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject NEOPUSH_ADMIN_TOKEN")
+		}
+		t.Setenv("NEOPUSH_ADMIN_TOKEN", "")
+
+		t.Setenv("NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY", "true")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY")
+		}
+		t.Setenv("NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY", "false")
+
+		t.Setenv("NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY", "true")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY")
+		}
+		t.Setenv("NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY", "false")
+
+		t.Setenv("NEOPUSH_BUS_DRIVER", "memory")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject memory bus driver")
+		}
+		t.Setenv("NEOPUSH_BUS_DRIVER", "kafka")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected kafka driver without brokers to fail")
+		}
+	})
+}
+
+func TestBuildTLSConfig(t *testing.T) {
+	t.Parallel()
+	cfg, err := BuildTLSConfig("", false)
+	if err != nil {
+		t.Fatalf("BuildTLSConfig default failed: %v", err)
+	}
+	if cfg.MinVersion == 0 || cfg.InsecureSkipVerify {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+	if _, err := BuildTLSConfig("/nonexistent/ca.pem", false); err == nil {
+		t.Fatalf("expected error for missing CA file")
+	}
 }

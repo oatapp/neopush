@@ -4,6 +4,8 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -21,17 +23,24 @@ type TaskExecutor interface {
 	ExecuteTimezoneRun(ctx context.Context, run storage.TaskTimezoneRun) error
 }
 
-// Options configures scheduler polling cadence, worker concurrency, lease recovery, and partition retention settings.
+// Options configures scheduler polling cadence, worker concurrency, lease recovery,
+// partition retention, optional Redis delay-queue retries, and dead-gateway lane reaping.
 type Options struct {
-	OwnerID           string
-	PollInterval      time.Duration
-	ReapInterval      time.Duration
-	LeaseDuration     time.Duration
-	PartitionInterval time.Duration
-	PartitionAhead    int
-	RetentionDays     int
-	BatchSize         int
-	Workers           int
+	OwnerID                 string
+	PollInterval            time.Duration
+	ReapInterval            time.Duration
+	LeaseDuration           time.Duration
+	PartitionInterval       time.Duration
+	PartitionAhead          int
+	RetentionDays           int
+	BatchSize               int
+	Workers                 int
+	DelayQueue              *RedisDelayQueue
+	RetryHandler            func(ctx context.Context, item RetryItem) error
+	DelayPollInterval       time.Duration
+	DelayLease              time.Duration
+	DeadGatewayReaper       func(ctx context.Context) (int, error)
+	DeadGatewayReapInterval time.Duration
 }
 
 // Scheduler coordinates multi-instance-safe scheduled execution and partition maintenance.
@@ -74,6 +83,15 @@ func New(opts Options, store storage.Store, executor TaskExecutor) *Scheduler {
 	if opts.Workers <= 0 {
 		opts.Workers = 4
 	}
+	if opts.DelayPollInterval <= 0 {
+		opts.DelayPollInterval = time.Second
+	}
+	if opts.DelayLease <= 0 {
+		opts.DelayLease = 30 * time.Second
+	}
+	if opts.DeadGatewayReapInterval <= 0 {
+		opts.DeadGatewayReapInterval = 30 * time.Second
+	}
 	return &Scheduler{
 		opts:     opts,
 		store:    store,
@@ -82,7 +100,8 @@ func New(opts Options, store storage.Store, executor TaskExecutor) *Scheduler {
 	}
 }
 
-// Start launches the task-claiming, lease-reaping, and partition-maintenance background loops.
+// Start launches the task-claiming, lease-reaping, partition-maintenance, and optional
+// delay-queue / dead-gateway-reaper background loops.
 func (s *Scheduler) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -96,6 +115,16 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.wg.Go(func() {
 		s.partitionLoop(runCtx)
 	})
+	if s.opts.DelayQueue != nil && s.opts.RetryHandler != nil {
+		s.wg.Go(func() {
+			s.delayLoop(runCtx)
+		})
+	}
+	if s.opts.DeadGatewayReaper != nil {
+		s.wg.Go(func() {
+			s.deadGatewayLoop(runCtx)
+		})
+	}
 }
 
 // Shutdown stops all scheduler loops and waits for active tasks to finish.
@@ -231,67 +260,247 @@ func (s *Scheduler) partitionLoop(ctx context.Context) {
 	}
 }
 
-// RetryItem represents a short-term delayed vendor retry entry stored in Redis ZSet np:delay:{shard}.
-type RetryItem struct {
-	AppID    int64           `json:"app_id"`
-	TaskID   int64           `json:"task_id"`
-	MsgID    int64           `json:"msg_id"`
-	DeviceID string          `json:"device_id"`
-	Attempt  int             `json:"attempt"`
-	Payload  json.RawMessage `json:"payload"`
+func (s *Scheduler) delayLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.opts.DelayPollInterval)
+	defer ticker.Stop()
+
+	shards := s.opts.DelayQueue.Shards()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := s.nowFunc().UTC()
+			for shard := range shards {
+				if _, err := s.opts.DelayQueue.ReclaimExpired(ctx, shard, now, int64(s.opts.BatchSize)); err != nil && ctx.Err() == nil {
+					slog.WarnContext(ctx, "delay queue reclaim failed", "shard", shard, "error", err)
+				}
+				items, err := s.opts.DelayQueue.ClaimDue(ctx, shard, now, s.opts.DelayLease, int64(s.opts.BatchSize))
+				if err != nil {
+					if ctx.Err() == nil {
+						slog.WarnContext(ctx, "delay queue claim failed", "shard", shard, "error", err)
+					}
+					continue
+				}
+				for _, claimed := range items {
+					if err := s.opts.RetryHandler(ctx, claimed.Item); err == nil {
+						if ackErr := s.opts.DelayQueue.Ack(ctx, claimed.Shard, claimed.Raw); ackErr != nil && ctx.Err() == nil {
+							slog.WarnContext(ctx, "delay queue ack failed", "shard", claimed.Shard, "error", ackErr)
+						}
+					} else if ctx.Err() == nil {
+						slog.WarnContext(ctx, "delay retry handler failed; lease will expire for retry", "msg_id", claimed.Item.MsgID, "attempt_id", claimed.Item.AttemptID, "error", err)
+					}
+				}
+			}
+		}
+	}
 }
 
-// RedisDelayQueue stores short-term vendor backoff retries in Redis ZSet shards.
+func (s *Scheduler) deadGatewayLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.opts.DeadGatewayReapInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reaped, err := s.opts.DeadGatewayReaper(ctx)
+			if err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "dead gateway lane reaper failed", "error", err)
+			} else if reaped > 0 {
+				slog.InfoContext(ctx, "reaped dead gateway bus lanes", "count", reaped)
+			}
+		}
+	}
+}
+
+// RetryItem represents a short-term delayed vendor retry entry stored in Redis ZSet np:delay:{shard}.
+type RetryItem struct {
+	AttemptID string          `json:"attempt_id,omitempty"`
+	AppID     int64           `json:"app_id"`
+	TaskID    int64           `json:"task_id"`
+	MsgID     int64           `json:"msg_id"`
+	DeviceID  string          `json:"device_id"`
+	Attempt   int             `json:"attempt"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// ClaimedRetryItem pairs a decoded RetryItem with its raw ZSet member for Ack.
+type ClaimedRetryItem struct {
+	Item  RetryItem
+	Raw   string
+	Shard int
+}
+
+// All multi-key Lua scripts operate on hash-tagged keys np:delay:{shard} and np:delay:{shard}:inflight
+// so they remain Redis Cluster slot-safe.
+var luaDelayClaim = redis.NewScript(`
+local ready = KEYS[1]
+local inflight = KEYS[2]
+local nowMS = ARGV[1]
+local leaseUntilMS = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local items = redis.call("ZRANGEBYSCORE", ready, "-inf", nowMS, "LIMIT", 0, limit)
+for _, member in ipairs(items) do
+  redis.call("ZREM", ready, member)
+  redis.call("ZADD", inflight, leaseUntilMS, member)
+end
+return items
+`)
+
+var luaDelayReclaim = redis.NewScript(`
+local ready = KEYS[1]
+local inflight = KEYS[2]
+local nowMS = ARGV[1]
+local limit = tonumber(ARGV[2])
+local items = redis.call("ZRANGEBYSCORE", inflight, "-inf", nowMS, "LIMIT", 0, limit)
+for _, member in ipairs(items) do
+  redis.call("ZREM", inflight, member)
+  redis.call("ZADD", ready, tonumber(nowMS), member)
+end
+return #items
+`)
+
+var luaDelayPopAtomic = redis.NewScript(`
+local ready = KEYS[1]
+local nowMS = ARGV[1]
+local limit = tonumber(ARGV[2])
+local items = redis.call("ZRANGEBYSCORE", ready, "-inf", nowMS, "LIMIT", 0, limit)
+for _, member in ipairs(items) do
+  redis.call("ZREM", ready, member)
+end
+return items
+`)
+
+// RedisDelayQueue stores short-term vendor backoff retries in Cluster-safe Redis ZSet shards
+// with atomic lease-based ClaimDue / Ack / ReclaimExpired recovery.
 type RedisDelayQueue struct {
-	client *redis.Client
+	client redis.UniversalClient
 	shards int
 }
 
-// NewRedisDelayQueue creates a RedisDelayQueue with shardCount ZSet keys.
-func NewRedisDelayQueue(client *redis.Client, shardCount int) *RedisDelayQueue {
+// NewRedisDelayQueue creates a RedisDelayQueue with shardCount ZSet shards.
+func NewRedisDelayQueue(client redis.UniversalClient, shardCount int) *RedisDelayQueue {
 	if shardCount <= 0 {
 		shardCount = 8
 	}
 	return &RedisDelayQueue{client: client, shards: shardCount}
 }
 
-func (q *RedisDelayQueue) shardKey(id int64) string {
-	idx := id % int64(q.shards)
+// Shards returns the number of delay queue shards.
+func (q *RedisDelayQueue) Shards() int {
+	return q.shards
+}
+
+func delayShardKeys(shard int) (ready, inflight string) {
+	tag := "{" + strconv.Itoa(shard) + "}"
+	return "np:delay:" + tag, "np:delay:" + tag + ":inflight"
+}
+
+func (q *RedisDelayQueue) shardIndex(id int64) int {
+	idx := int(id % int64(q.shards))
 	if idx < 0 {
 		idx = -idx
 	}
-	return "np:delay:" + strconv.FormatInt(idx, 10)
+	return idx
 }
 
-// Enqueue adds item to the ZSet scheduled for fireAt.
+func newAttemptID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Enqueue adds item to its shard ZSet scheduled for fireAt, assigning a unique AttemptID if empty.
 func (q *RedisDelayQueue) Enqueue(ctx context.Context, item RetryItem, fireAt time.Time) error {
+	if item.AttemptID == "" {
+		item.AttemptID = newAttemptID()
+	}
 	raw, err := json.Marshal(item)
 	if err != nil {
 		return fmt.Errorf("scheduler: marshal retry item: %w", err)
 	}
-	return q.client.ZAdd(ctx, q.shardKey(item.MsgID), redis.Z{
+	readyKey, _ := delayShardKeys(q.shardIndex(item.MsgID))
+	return q.client.ZAdd(ctx, readyKey, redis.Z{
 		Score:  float64(fireAt.UnixMilli()),
 		Member: string(raw),
 	}).Err()
 }
 
-// PopDue atomically pops up to limit due retry items from shard using ZRANGEBYSCORE + ZREM.
+// ClaimDue atomically moves up to limit due items from the ready ZSet into the inflight ZSet with lease.
+func (q *RedisDelayQueue) ClaimDue(ctx context.Context, shard int, now time.Time, lease time.Duration, limit int64) ([]ClaimedRetryItem, error) {
+	if lease <= 0 {
+		lease = 30 * time.Second
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	idx := shard % q.shards
+	if idx < 0 {
+		idx = -idx
+	}
+	readyKey, inflightKey := delayShardKeys(idx)
+	raws, err := luaDelayClaim.Run(ctx, q.client, []string{readyKey, inflightKey},
+		now.UnixMilli(), now.Add(lease).UnixMilli(), limit).StringSlice()
+	if err != nil {
+		return nil, fmt.Errorf("scheduler: claim due shard %d: %w", idx, err)
+	}
+	out := make([]ClaimedRetryItem, 0, len(raws))
+	for _, raw := range raws {
+		var item RetryItem
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			_ = q.Ack(ctx, idx, raw)
+			continue
+		}
+		out = append(out, ClaimedRetryItem{Item: item, Raw: raw, Shard: idx})
+	}
+	return out, nil
+}
+
+// Ack removes a processed raw retry member from the shard's inflight ZSet.
+func (q *RedisDelayQueue) Ack(ctx context.Context, shard int, raw string) error {
+	idx := shard % q.shards
+	if idx < 0 {
+		idx = -idx
+	}
+	_, inflightKey := delayShardKeys(idx)
+	return q.client.ZRem(ctx, inflightKey, raw).Err()
+}
+
+// ReclaimExpired atomically returns expired inflight entries back to the ready ZSet.
+func (q *RedisDelayQueue) ReclaimExpired(ctx context.Context, shard int, now time.Time, limit int64) (int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	idx := shard % q.shards
+	if idx < 0 {
+		idx = -idx
+	}
+	readyKey, inflightKey := delayShardKeys(idx)
+	n, err := luaDelayReclaim.Run(ctx, q.client, []string{readyKey, inflightKey}, now.UnixMilli(), limit).Int()
+	if err != nil {
+		return 0, fmt.Errorf("scheduler: reclaim expired shard %d: %w", idx, err)
+	}
+	return n, nil
+}
+
+// PopDue atomically pops up to limit due retry items from shard using a single Lua script.
 func (q *RedisDelayQueue) PopDue(ctx context.Context, shard int, now time.Time, limit int64) ([]RetryItem, error) {
-	key := "np:delay:" + strconv.Itoa(shard%q.shards)
-	raws, err := q.client.ZRangeByScore(ctx, key, &redis.ZRangeBy{
-		Min:   "-inf",
-		Max:   strconv.FormatInt(now.UnixMilli(), 10),
-		Count: limit,
-	}).Result()
+	if limit <= 0 {
+		limit = 50
+	}
+	idx := shard % q.shards
+	if idx < 0 {
+		idx = -idx
+	}
+	readyKey, _ := delayShardKeys(idx)
+	raws, err := luaDelayPopAtomic.Run(ctx, q.client, []string{readyKey}, now.UnixMilli(), limit).StringSlice()
 	if err != nil {
 		return nil, err
 	}
-	var out []RetryItem
+	out := make([]RetryItem, 0, len(raws))
 	for _, raw := range raws {
-		n, err := q.client.ZRem(ctx, key, raw).Result()
-		if err != nil || n == 0 {
-			continue
-		}
 		var item RetryItem
 		if err := json.Unmarshal([]byte(raw), &item); err == nil {
 			out = append(out, item)

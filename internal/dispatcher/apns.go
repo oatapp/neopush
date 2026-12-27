@@ -119,7 +119,7 @@ func (a *APNsProvider) Send(ctx context.Context, req Request) (Result, error) {
 		Reason string `json:"reason"`
 	}
 	_ = json.Unmarshal(respBytes, &apnsErr)
-	return Result{}, classifyAPNsError(resp.StatusCode, apnsErr.Reason, string(respBytes))
+	return Result{}, classifyAPNsError(resp.StatusCode, apnsErr.Reason, string(respBytes), parseRetryAfter(resp.Header.Get("Retry-After")))
 }
 
 func (a *APNsProvider) getOrMintJWT(cfg *APNsConfig) (string, error) {
@@ -152,12 +152,12 @@ func (a *APNsProvider) getOrMintJWT(cfg *APNsConfig) (string, error) {
 	return tok, nil
 }
 
-func classifyAPNsError(status int, reason, raw string) error {
+func classifyAPNsError(status int, reason, raw string, retryAfter time.Duration) error {
 	switch {
 	case status == http.StatusGone || reason == "Unregistered" || reason == "BadDeviceToken" || reason == "DeviceTokenNotForTopic":
 		return &DispatchError{Kind: ErrKindInvalidToken, Vendor: "apns", StatusCode: status, Code: reason, Message: raw}
 	case status == http.StatusTooManyRequests || status >= 500:
-		return &DispatchError{Kind: ErrKindRetryable, Vendor: "apns", StatusCode: status, Code: reason, Message: raw}
+		return &DispatchError{Kind: ErrKindRetryable, Vendor: "apns", StatusCode: status, Code: reason, Message: raw, RetryAfter: retryAfter}
 	default:
 		return &DispatchError{Kind: ErrKindFatal, Vendor: "apns", StatusCode: status, Code: reason, Message: raw}
 	}

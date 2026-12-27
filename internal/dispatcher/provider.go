@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,7 +35,88 @@ type DispatchError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	RetryAfter time.Duration
 	Err        error
+}
+
+const maxParsedRetryAfter = 60 * time.Second
+
+// parseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date), capped at 60s.
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return min(time.Duration(secs)*time.Second, maxParsedRetryAfter)
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		return min(d, maxParsedRetryAfter)
+	}
+	return 0
+}
+
+type vendorBreaker struct {
+	threshold           int
+	cooldown            time.Duration
+	mu                  sync.Mutex
+	consecutiveFailures int
+	openUntil           time.Time
+	halfOpenProbe       bool
+}
+
+func (b *vendorBreaker) allow(now time.Time) bool {
+	if b == nil || b.threshold <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.openUntil.IsZero() {
+		return true
+	}
+	if now.Before(b.openUntil) {
+		return false
+	}
+	if b.halfOpenProbe {
+		return false
+	}
+	b.halfOpenProbe = true
+	return true
+}
+
+func (b *vendorBreaker) recordSuccess() {
+	if b == nil || b.threshold <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.consecutiveFailures = 0
+	b.openUntil = time.Time{}
+	b.halfOpenProbe = false
+	b.mu.Unlock()
+}
+
+func (b *vendorBreaker) recordRetryableFailure(now time.Time) {
+	if b == nil || b.threshold <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.halfOpenProbe {
+		b.halfOpenProbe = false
+		b.openUntil = now.Add(b.cooldown)
+		return
+	}
+	b.consecutiveFailures++
+	if b.consecutiveFailures >= b.threshold {
+		b.openUntil = now.Add(b.cooldown)
+	}
 }
 
 // Error formats the DispatchError for diagnostics.
@@ -159,22 +242,34 @@ type Hooks struct {
 	OnRetryable     func(ctx context.Context, req Request, attempt int, delay time.Duration)
 }
 
-// Dispatcher routes offline push requests to registered vendor Providers with DryRun and retry support.
+const (
+	defaultBreakerThreshold = 20
+	defaultBreakerCooldown  = 15 * time.Second
+	maxInlineRetryDelay     = 10 * time.Second
+)
+
+// Dispatcher routes offline push requests to registered vendor Providers with DryRun,
+// Retry-After honoring, per-vendor circuit breakers, and retry support.
 type Dispatcher struct {
-	mu          sync.RWMutex
-	providers   map[string]Provider
-	dryRun      bool
-	maxRetries  int
-	baseBackoff time.Duration
-	hooks       Hooks
+	mu               sync.RWMutex
+	providers        map[string]Provider
+	breakers         map[string]*vendorBreaker
+	breakerThreshold int
+	breakerCooldown  time.Duration
+	dryRun           bool
+	maxRetries       int
+	baseBackoff      time.Duration
+	hooks            Hooks
 }
 
-// Options configures Dispatcher behavior, custom HTTP transport, and endpoint guardrails.
+// Options configures Dispatcher behavior, custom HTTP transport, circuit breakers, and endpoint guardrails.
 type Options struct {
-	DryRun               bool
-	AllowCustomEndpoints bool
-	HTTPClient           *http.Client
-	Hooks                Hooks
+	DryRun                  bool
+	AllowCustomEndpoints    bool
+	HTTPClient              *http.Client
+	Hooks                   Hooks
+	CircuitBreakerThreshold int
+	CircuitBreakerCooldown  time.Duration
 }
 
 // NewDispatcher creates a Dispatcher pre-populated with Web Push, APNs, FCM, HMS, and Xiaomi providers
@@ -192,12 +287,23 @@ func NewDispatcherWithOptions(opts Options) *Dispatcher {
 	if client == nil {
 		client = netguard.NewSafeHTTPClient(10 * time.Second)
 	}
+	threshold := opts.CircuitBreakerThreshold
+	if threshold == 0 {
+		threshold = defaultBreakerThreshold
+	}
+	cooldown := opts.CircuitBreakerCooldown
+	if cooldown <= 0 {
+		cooldown = defaultBreakerCooldown
+	}
 	d := &Dispatcher{
-		providers:   make(map[string]Provider),
-		dryRun:      opts.DryRun,
-		maxRetries:  3,
-		baseBackoff: 100 * time.Millisecond,
-		hooks:       opts.Hooks,
+		providers:        make(map[string]Provider),
+		breakers:         make(map[string]*vendorBreaker),
+		breakerThreshold: threshold,
+		breakerCooldown:  cooldown,
+		dryRun:           opts.DryRun,
+		maxRetries:       3,
+		baseBackoff:      100 * time.Millisecond,
+		hooks:            opts.Hooks,
 	}
 	wp := NewWebPushProvider(client)
 	wp.allowUnsafeEndpoints = opts.AllowCustomEndpoints
@@ -222,6 +328,12 @@ func NewDispatcherWithOptions(opts Options) *Dispatcher {
 func (d *Dispatcher) Register(p Provider) {
 	d.mu.Lock()
 	d.providers[p.Name()] = p
+	if _, ok := d.breakers[p.Name()]; !ok {
+		d.breakers[p.Name()] = &vendorBreaker{
+			threshold: d.breakerThreshold,
+			cooldown:  d.breakerCooldown,
+		}
+	}
 	d.mu.Unlock()
 }
 
@@ -233,7 +345,8 @@ func (d *Dispatcher) Supported(vendor string) bool {
 	return ok
 }
 
-// Dispatch delivers req via its configured vendor Provider, handling DryRun, InvalidToken cleanup, and retry backoff.
+// Dispatch delivers req via its configured vendor Provider, handling DryRun, InvalidToken cleanup,
+// per-vendor circuit breaking, and Retry-After / exponential backoff retries.
 func (d *Dispatcher) Dispatch(ctx context.Context, req Request) (Result, error) {
 	if d.dryRun && !hasVendorCreds(req.Vendor, req.Creds) {
 		return Result{VendorMsgID: fmt.Sprintf("dryrun-%s-%d", req.Vendor, req.MsgID), LatencyMS: 1, DryRun: true}, nil
@@ -241,6 +354,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req Request) (Result, error) 
 
 	d.mu.RLock()
 	provider, ok := d.providers[req.Vendor]
+	breaker := d.breakers[req.Vendor]
 	d.mu.RUnlock()
 	if !ok {
 		return Result{}, &DispatchError{
@@ -251,11 +365,22 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req Request) (Result, error) 
 		}
 	}
 
+	if !breaker.allow(time.Now()) {
+		return Result{}, &DispatchError{
+			Kind:       ErrKindRetryable,
+			Vendor:     req.Vendor,
+			Code:       "circuit_open",
+			Message:    "vendor circuit breaker open",
+			RetryAfter: d.breakerCooldown,
+		}
+	}
+
 	var lastErr error
 	backoff := d.baseBackoff
 	for attempt := 1; attempt <= d.maxRetries; attempt++ {
 		res, err := provider.Send(ctx, req)
 		if err == nil {
+			breaker.recordSuccess()
 			return res, nil
 		}
 		lastErr = err
@@ -271,11 +396,23 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req Request) (Result, error) 
 		if !IsRetryable(err) {
 			return Result{}, err
 		}
+		breaker.recordRetryableFailure(time.Now())
+
+		delay := backoff
+		if de, ok := errors.AsType[*DispatchError](err); ok && de.RetryAfter > delay {
+			delay = de.RetryAfter
+		}
+		if delay > maxInlineRetryDelay {
+			if d.hooks.OnRetryable != nil {
+				d.hooks.OnRetryable(ctx, req, attempt, delay)
+			}
+			return Result{}, lastErr
+		}
 		if attempt < d.maxRetries {
 			if d.hooks.OnRetryable != nil {
-				d.hooks.OnRetryable(ctx, req, attempt, backoff)
+				d.hooks.OnRetryable(ctx, req, attempt, delay)
 			}
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()

@@ -66,11 +66,11 @@ return cur
 
 // RedisQPSLimiter enforces distributed per-app QPS limits across multiple replicas via atomic Redis Lua INCR+EXPIRE.
 type RedisQPSLimiter struct {
-	client *redis.Client
+	client redis.UniversalClient
 }
 
-// NewRedisQPSLimiter creates a Redis-backed QPSLimiter.
-func NewRedisQPSLimiter(client *redis.Client) *RedisQPSLimiter {
+// NewRedisQPSLimiter creates a Redis-backed QPSLimiter (standalone, Sentinel, or Cluster).
+func NewRedisQPSLimiter(client redis.UniversalClient) *RedisQPSLimiter {
 	return &RedisQPSLimiter{client: client}
 }
 
