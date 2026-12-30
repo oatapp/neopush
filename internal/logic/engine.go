@@ -244,6 +244,24 @@ func (e *Engine) ResolveWebhookTarget(ctx context.Context, appID int64) (analyti
 	return analytics.WebhookTarget{URL: app.WebhookURL, Secret: secret}, true
 }
 
+// RegisterConnectedDevice auto-registers or touches a device discovered via an authenticated
+// WebSocket connection without overwriting existing vendor tokens, web_push_sub, tags, or DND settings.
+func (e *Engine) RegisterConnectedDevice(ctx context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error {
+	if deviceID == "" {
+		return nil
+	}
+	_, err := e.store.UpsertConnectedDevice(ctx, storage.Device{
+		AppID:      appID,
+		DeviceID:   deviceID,
+		UserID:     userID,
+		Platform:   platform,
+		Locale:     locale,
+		Timezone:   timezone,
+		AppVersion: appVersion,
+	})
+	return err
+}
+
 // GetUserLatestInboxSeq returns the authoritative user inbox sequence cursor from user_seq.
 func (e *Engine) GetUserLatestInboxSeq(ctx context.Context, appID int64, userID string) (int64, error) {
 	return e.store.GetUserLatestInboxSeq(ctx, appID, userID)

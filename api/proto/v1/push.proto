@@ -11,6 +11,9 @@ message AuthReq {
   string device_id = 3;
   string platform = 4;       // web | ios | android
   int64 last_inbox_seq = 5;  // Client's last confirmed inbox_seq for catch-up
+  string locale = 6;         // Optional BCP-47 locale (e.g. en-US)
+  string timezone = 7;       // Optional IANA timezone (e.g. Asia/Shanghai)
+  string app_version = 8;    // Optional client/app version string
 }
 
 // AuthResp acknowledges authentication and reports the latest user inbox cursor.

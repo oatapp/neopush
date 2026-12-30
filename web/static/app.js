@@ -257,6 +257,8 @@
           device_id: deviceId,
           platform: "web",
           last_inbox_seq: lastInboxSeq,
+          locale: navigator.language || "",
+          timezone: (Intl.DateTimeFormat && Intl.DateTimeFormat().resolvedOptions().timeZone) || "",
         }));
         renderAll();
       };

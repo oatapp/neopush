@@ -26,6 +26,9 @@
  * @property {string} wsUrl
  * @property {string} appId 64-bit Snowflake App ID as a decimal string to avoid IEEE-754 precision loss.
  * @property {string} deviceId
+ * @property {string} [locale] Optional BCP-47 locale (defaults to navigator.language).
+ * @property {string} [timezone] Optional IANA timezone (defaults to browser timezone).
+ * @property {string} [appVersion] Optional web app version string.
  * @property {() => Promise<string>} getToken
  * @property {(msg: PushMessage) => void} onMessage
  * @property {(msgId: string, reason: string) => void} [onRevoke]
@@ -98,12 +101,26 @@ export class NeoPushClient {
     ws.onopen = () => {
       if (this._ws !== ws) return;
       this._retryAttempt = 0;
+      const locale =
+        this._opts.locale ??
+        (typeof navigator !== "undefined" && navigator.language ? navigator.language : "");
+      let timezone = this._opts.timezone ?? "";
+      if (!timezone && typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+        try {
+          timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+        } catch {
+          timezone = "";
+        }
+      }
       this._sendFrame(CMD.AUTH_REQ, {
         app_id: this._opts.appId,
         token,
         device_id: this._opts.deviceId,
         platform: "web",
         last_inbox_seq: this._lastInboxSeq,
+        locale,
+        timezone,
+        app_version: this._opts.appVersion || "",
       });
     };
 

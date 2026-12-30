@@ -334,11 +334,24 @@ func TestJSONSnowflakeIDsEncodedAsStringsAndAcceptBothForms(t *testing.T) {
 
 	// Numeric JSON IDs remain accepted for non-JS callers.
 	var fromNum AuthReq
-	if err := UnmarshalPayload(CodecJSON, []byte(`{"app_id":42,"token":"t","device_id":"d1"}`), &fromNum); err != nil {
+	if err := UnmarshalPayload(CodecJSON, []byte(`{"app_id":42,"token":"t","device_id":"d1","platform":"web","locale":"en-US","timezone":"Asia/Shanghai","app_version":"1.2.3"}`), &fromNum); err != nil {
 		t.Fatalf("UnmarshalPayload numeric app_id failed: %v", err)
 	}
-	if fromNum.AppID != 42 {
-		t.Fatalf("fromNum.AppID = %d, want 42", fromNum.AppID)
+	if fromNum.AppID != 42 || fromNum.Locale != "en-US" || fromNum.Timezone != "Asia/Shanghai" || fromNum.AppVersion != "1.2.3" {
+		t.Fatalf("unexpected decoded AuthReq: %+v", fromNum)
+	}
+
+	// Proto3 roundtrip preserves optional device metadata fields on AuthReq.
+	protoRaw, err := MarshalPayload(CodecProto, fromNum)
+	if err != nil {
+		t.Fatalf("MarshalPayload proto AuthReq failed: %v", err)
+	}
+	var fromProto AuthReq
+	if err := UnmarshalPayload(CodecProto, protoRaw, &fromProto); err != nil {
+		t.Fatalf("UnmarshalPayload proto AuthReq failed: %v", err)
+	}
+	if fromProto != fromNum {
+		t.Fatalf("proto AuthReq roundtrip = %+v, want %+v", fromProto, fromNum)
 	}
 }
 

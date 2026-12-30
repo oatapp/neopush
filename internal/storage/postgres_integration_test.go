@@ -64,4 +64,28 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || len(claimed) == 0 {
 		t.Fatalf("ClaimDueScheduledTasks = (%d, %v)", len(claimed), err)
 	}
+
+	// Verify UpsertConnectedDevice inserts new WS devices and preserves vendor/tags/DND on conflict.
+	wsDev, err := st.UpsertConnectedDevice(ctx, Device{
+		AppID: appID, DeviceID: "it-ws-1", UserID: "u1", Platform: "web",
+		Locale: "en-US", Timezone: "Asia/Shanghai", AppVersion: "1.0.0",
+	})
+	if err != nil || wsDev.Status != 1 || wsDev.Vendor != "none" || wsDev.Locale != "en-US" {
+		t.Fatalf("UpsertConnectedDevice new = (%+v, %v)", wsDev, err)
+	}
+	sMin, eMin := int16(1320), int16(480)
+	sub := json.RawMessage(`{"endpoint":"https://push.example/it","keys":{"p256dh":"p","auth":"a"}}`)
+	if _, err := st.RegisterDevice(ctx, Device{
+		AppID: appID, DeviceID: "it-ws-1", UserID: "u1", Platform: "web",
+		Vendor: "webpush", WebPushSub: sub, Tags: []string{"vip"},
+		Locale: "en-US", Timezone: "Asia/Shanghai", DNDStartMin: &sMin, DNDEndMin: &eMin,
+	}); err != nil {
+		t.Fatalf("RegisterDevice it-ws-1 failed: %v", err)
+	}
+	touched, err := st.UpsertConnectedDevice(ctx, Device{
+		AppID: appID, DeviceID: "it-ws-1", UserID: "u1", Platform: "web",
+	})
+	if err != nil || touched.Vendor != "webpush" || len(touched.Tags) != 1 || touched.DNDStartMin == nil || *touched.DNDStartMin != sMin {
+		t.Fatalf("UpsertConnectedDevice clobbered existing fields: (%+v, %v)", touched, err)
+	}
 }

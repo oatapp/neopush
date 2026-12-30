@@ -287,3 +287,89 @@ func TestDeliverToUserRespectsDNDAndTimezoneOnOnlineDevices(t *testing.T) {
 		t.Fatalf("Asia/Shanghai slice should push once to u1:dev-sh, got %v", pusher.pushes)
 	}
 }
+
+func TestWebSocketConnectAutoRegistersDeviceInStore(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ring, err := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("cc", 32)})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	idGen, _ := snowflake.New(4)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(64)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+
+	secret := []byte("ws-autoreg-secret-0123456789abcd")
+	secretEnc, _ := ring.Encrypt(secret)
+	if _, err := st.CreateApp(ctx, storage.App{
+		AppID: 1, AppKey: "app-ws-reg", AppSecretEnc: secretEnc, Name: "WS AutoReg", DailyUserCap: 10, Status: 1,
+	}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+
+	engine := NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+	gw := gateway.New(gateway.Options{
+		GatewayID:         "gw-autoreg-e2e",
+		HeartbeatInterval: 5 * time.Second,
+		HeartbeatTimeout:  15 * time.Second,
+		AllowAnyOrigin:    true,
+	}, rt, engine)
+	engine.SetOnlinePusher(gw)
+	gw.Start(ctx)
+
+	ts := httptest.NewServer(gw)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Connect a web client over WebSocket WITHOUT ever calling POST /v1/devices.
+	tok, err := gateway.SignClientToken(gateway.ClientClaims{
+		AppID: 1, UserID: "u-auto", DeviceID: "web-auto-dev", Exp: time.Now().Add(time.Hour).Unix(),
+	}, secret)
+	if err != nil {
+		t.Fatalf("SignClientToken: %v", err)
+	}
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	authBody, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.AuthReq{
+		AppID:    1,
+		Token:    tok,
+		DeviceID: "web-auto-dev",
+		Platform: "web",
+		Locale:   "en-US",
+		Timezone: "Asia/Shanghai",
+	})
+	raw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdAuthReq, Codec: protocol.CodecJSON, SeqID: 1},
+		Body:   authBody,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, raw); err != nil {
+		t.Fatalf("write AUTH_REQ: %v", err)
+	}
+	_, respBytes, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read AUTH_RESP: %v", err)
+	}
+	rf, _ := protocol.DecodeFrame(respBytes)
+	var authResp protocol.AuthResp
+	if err := protocol.UnmarshalPayload(rf.Header.Codec, rf.Body, &authResp); err != nil || !authResp.OK {
+		t.Fatalf("AUTH_RESP failed: %+v, err=%v", authResp, err)
+	}
+
+	// Device must immediately be visible in storage (which powers Portal /devices and GET /v1/devices).
+	devs, err := st.ListActiveDevicesByApp(ctx, 1, "", 50)
+	if err != nil {
+		t.Fatalf("ListActiveDevicesByApp: %v", err)
+	}
+	if len(devs) != 1 || devs[0].DeviceID != "web-auto-dev" || devs[0].UserID != "u-auto" || devs[0].Platform != "web" || devs[0].Vendor != "none" || devs[0].Locale != "en-US" || devs[0].Timezone != "Asia/Shanghai" {
+		t.Fatalf("expected auto-registered device in store, got %+v", devs)
+	}
+}

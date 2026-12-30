@@ -35,6 +35,7 @@ NeoPush 是一个面向 **Web / iOS / Android** 的高并发推送服务。v1 �
 | `4..7` | 4 B | `BodyLen` | 载荷字节数（不含 16B 帧头与扩展头，上限 `64 KiB`；解压后上限 `256 KiB` 防压缩炸弹；总帧长 `16 + ExtLen*4 + BodyLen`） |
 | `8..15` | 8 B | `SeqID` | 连接内单调递增序列号 |
 
+- **`AUTH_REQ`（`0x01`）鉴权与设备自动注册**：除 `app_id` / `token` / `device_id` / `platform` / `last_inbox_seq` 外，支持可选携带 `locale`、`timezone` 与 `app_version`。鉴权通过后，网关通过 `Backend.RegisterConnectedDevice` 非破坏性地写入/刷新 `devices`（仅新建或更新活跃时间及连接元数据，保留既有离线厂商 Token、`web_push_sub`、标签与免打扰配置），无需业务方额外调用 `POST /v1/devices` 即可在管控台查看设备并接收在线推送。
 - **`PUSH_ACK`（`0x06`）批量确认载荷**：携带 `msg_ids[]` 与设备当前已确认的 `max_inbox_seq`；网关按 `msg_ids[]` 清理在途重试条目并单调推进设备级 ACK 游标。
 - **`REVOKE`（`0x0D`） / `RECEIPT`（`0x0E`） / `ERROR`（`0x0F`）**：分别用于服务端在线撤回（按 `msg_id`）、客户端上报 `displayed`/`clicked`（系统通知场景辅以 REST `/v1/receipts`）及统一协议错误/NACK 响应（携带 `code` 与 `ref_seq_id`）。
 

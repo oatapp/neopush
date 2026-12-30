@@ -169,3 +169,87 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (2, nil)", want, err)
 	}
 }
+
+func TestMemoryStoreUpsertConnectedDevicePreservesMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := NewMemoryStore()
+
+	// 1. Brand-new device connecting over WebSocket (never called RegisterDevice).
+	dev, err := st.UpsertConnectedDevice(ctx, Device{
+		AppID:      1,
+		DeviceID:   "ws-web-1",
+		UserID:     "u1",
+		Platform:   "web",
+		Locale:     "en-US",
+		Timezone:   "Asia/Shanghai",
+		AppVersion: "2.1.0",
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnectedDevice new device failed: %v", err)
+	}
+	if dev.Vendor != "none" || dev.Platform != "web" || dev.UserID != "u1" || dev.Locale != "en-US" || dev.Timezone != "Asia/Shanghai" || dev.AppVersion != "2.1.0" || dev.Status != 1 {
+		t.Fatalf("unexpected new connected device: %+v", dev)
+	}
+
+	// 2. Existing device with vendor web_push_sub, tags, and DND must NOT lose them on WS reconnect.
+	sMin, eMin := int16(1320), int16(480)
+	sub := json.RawMessage(`{"endpoint":"https://push.example/sub1","keys":{"p256dh":"k","auth":"a"}}`)
+	if _, err := st.RegisterDevice(ctx, Device{
+		AppID:       1,
+		DeviceID:    "ws-web-2",
+		UserID:      "u2",
+		Platform:    "web",
+		Vendor:      "webpush",
+		WebPushSub:  sub,
+		Tags:        []string{"vip", "beta"},
+		Locale:      "fr-FR",
+		Timezone:    "Europe/Paris",
+		AppVersion:  "1.0.0",
+		DNDStartMin: &sMin,
+		DNDEndMin:   &eMin,
+	}); err != nil {
+		t.Fatalf("RegisterDevice ws-web-2 failed: %v", err)
+	}
+
+	// Reconnect without optional locale/timezone/app_version and empty user_id -> preserve everything.
+	reconnected, err := st.UpsertConnectedDevice(ctx, Device{
+		AppID:    1,
+		DeviceID: "ws-web-2",
+		Platform: "web",
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnectedDevice reconnect failed: %v", err)
+	}
+	if reconnected.Vendor != "webpush" || string(reconnected.WebPushSub) != string(sub) {
+		t.Fatalf("WS reconnect clobbered webpush config: %+v", reconnected)
+	}
+	if len(reconnected.Tags) != 2 || reconnected.Tags[0] != "vip" || reconnected.Tags[1] != "beta" {
+		t.Fatalf("WS reconnect clobbered tags: %+v", reconnected.Tags)
+	}
+	if reconnected.DNDStartMin == nil || *reconnected.DNDStartMin != sMin || reconnected.DNDEndMin == nil || *reconnected.DNDEndMin != eMin {
+		t.Fatalf("WS reconnect clobbered DND: start=%v end=%v", reconnected.DNDStartMin, reconnected.DNDEndMin)
+	}
+	if reconnected.UserID != "u2" || reconnected.Locale != "fr-FR" || reconnected.Timezone != "Europe/Paris" || reconnected.AppVersion != "1.0.0" {
+		t.Fatalf("WS reconnect clobbered user/locale/tz/version: %+v", reconnected)
+	}
+
+	// 3. Previously invalidated device (status=0) reconnecting via WS is reactivated and stale token cleared.
+	if _, err := st.RegisterDevice(ctx, Device{
+		AppID: 1, DeviceID: "ws-ios-1", UserID: "u3", Platform: "ios", Vendor: "apns", PushToken: "dead-tok",
+	}); err != nil {
+		t.Fatalf("RegisterDevice ws-ios-1 failed: %v", err)
+	}
+	if err := st.MarkDeviceTokenInvalid(ctx, 1, "apns", "dead-tok"); err != nil {
+		t.Fatalf("MarkDeviceTokenInvalid failed: %v", err)
+	}
+	reactivated, err := st.UpsertConnectedDevice(ctx, Device{
+		AppID: 1, DeviceID: "ws-ios-1", UserID: "u3", Platform: "ios",
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnectedDevice reactivate failed: %v", err)
+	}
+	if reactivated.Status != 1 || reactivated.Vendor != "none" || reactivated.PushToken != "" {
+		t.Fatalf("expected reactivated device with cleared stale token, got %+v", reactivated)
+	}
+}

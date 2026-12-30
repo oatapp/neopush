@@ -246,6 +246,41 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 	return out, nil
 }
 
+// UpsertConnectedDevice inserts a new active device on WebSocket connect or refreshes connection
+// metadata on an existing device without overwriting vendor tokens, web_push_sub, tags, or DND settings.
+func (p *PostgresStore) UpsertConnectedDevice(ctx context.Context, dev Device) (Device, error) {
+	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(dev)
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO devices (
+			app_id, device_id, user_id, platform, vendor,
+			tags, locale, timezone, app_version, status, last_active_at
+		) VALUES ($1, $2, $3, $4, 'none', '{}'::TEXT[], $5, $6, $7, 1, NOW())
+		ON CONFLICT (app_id, device_id) DO UPDATE SET
+			user_id        = COALESCE(EXCLUDED.user_id, devices.user_id),
+			platform       = CASE WHEN $8 THEN EXCLUDED.platform ELSE devices.platform END,
+			vendor         = CASE WHEN devices.status = 0 THEN 'none' ELSE devices.vendor END,
+			push_token     = CASE WHEN devices.status = 0 THEN NULL ELSE devices.push_token END,
+			web_push_sub   = CASE WHEN devices.status = 0 THEN NULL ELSE devices.web_push_sub END,
+			locale         = CASE WHEN $9 THEN EXCLUDED.locale ELSE devices.locale END,
+			timezone       = CASE WHEN $10 THEN EXCLUDED.timezone ELSE devices.timezone END,
+			app_version    = COALESCE(EXCLUDED.app_version, devices.app_version),
+			status         = 1,
+			last_active_at = NOW(),
+			updated_at     = NOW()
+		RETURNING app_id, device_id, COALESCE(user_id,''), platform, vendor, COALESCE(push_token,''),
+		          web_push_sub, tags, locale, timezone, COALESCE(app_version,''), dnd_start_min, dnd_end_min,
+		          status, last_active_at, created_at, updated_at
+	`, norm.AppID, norm.DeviceID, nullString(norm.UserID), norm.Platform,
+		norm.Locale, norm.Timezone, nullString(norm.AppVersion),
+		platformProvided, localeProvided, timezoneProvided)
+
+	out, err := scanDevice(row)
+	if err != nil {
+		return Device{}, mapPGError(err)
+	}
+	return out, nil
+}
+
 func nullableJSON(raw []byte) any {
 	if len(raw) == 0 {
 		return nil

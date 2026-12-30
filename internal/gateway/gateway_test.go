@@ -14,6 +14,16 @@ import (
 	"github.com/oatapp/neopush/pkg/protocol"
 )
 
+type registeredConnDevice struct {
+	appID      int64
+	userID     string
+	deviceID   string
+	platform   string
+	locale     string
+	timezone   string
+	appVersion string
+}
+
 type stubBackend struct {
 	mu           sync.Mutex
 	secret       []byte
@@ -23,6 +33,7 @@ type stubBackend struct {
 	delivered    []int64
 	fallbacks    []int64
 	receipts     []protocol.ReceiptReport
+	regDevices   []registeredConnDevice
 	fallbackDone chan int64
 }
 
@@ -36,6 +47,20 @@ func newStubBackend() *stubBackend {
 
 func (s *stubBackend) GetAppSecret(_ context.Context, _ int64) ([]byte, error) {
 	return s.secret, nil
+}
+func (s *stubBackend) RegisterConnectedDevice(_ context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.regDevices = append(s.regDevices, registeredConnDevice{
+		appID:      appID,
+		userID:     userID,
+		deviceID:   deviceID,
+		platform:   platform,
+		locale:     locale,
+		timezone:   timezone,
+		appVersion: appVersion,
+	})
+	return nil
 }
 func (s *stubBackend) GetUserLatestInboxSeq(_ context.Context, _ int64, _ string) (int64, error) {
 	s.mu.Lock()
@@ -382,5 +407,79 @@ func TestIPUpgradeLimiter(t *testing.T) {
 	}
 	if allowed != 4 {
 		t.Fatalf("expected burst=4 allowed upgrades, got %d", allowed)
+	}
+}
+
+func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	rt := router.NewMemoryRouter()
+	be := newStubBackend()
+	gw := New(Options{
+		GatewayID:         "gw-autoreg",
+		HeartbeatInterval: 10 * time.Second,
+		HeartbeatTimeout:  30 * time.Second,
+		AllowAnyOrigin:    true,
+	}, rt, be)
+	gw.Start(ctx)
+
+	ts := httptest.NewServer(gw)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tok, err := SignClientToken(ClientClaims{
+		AppID:    1,
+		UserID:   "user-ws",
+		DeviceID: "web-auto-1",
+		Exp:      time.Now().Add(time.Hour).Unix(),
+	}, be.secret)
+	if err != nil {
+		t.Fatalf("SignClientToken failed: %v", err)
+	}
+
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial failed: %v", err)
+	}
+	defer ws.CloseNow()
+
+	body, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.AuthReq{
+		AppID:      1,
+		Token:      tok,
+		DeviceID:   "web-auto-1",
+		Platform:   "web",
+		Locale:     "en-US",
+		Timezone:   "America/New_York",
+		AppVersion: "3.0.1",
+	})
+	raw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdAuthReq, Codec: protocol.CodecJSON, SeqID: 1},
+		Body:   body,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, raw); err != nil {
+		t.Fatalf("write AUTH_REQ failed: %v", err)
+	}
+	_, respBytes, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read AUTH_RESP failed: %v", err)
+	}
+	rf, err := protocol.DecodeFrame(respBytes)
+	if err != nil {
+		t.Fatalf("decode AUTH_RESP failed: %v", err)
+	}
+	var authResp protocol.AuthResp
+	if err := protocol.UnmarshalPayload(rf.Header.Codec, rf.Body, &authResp); err != nil || !authResp.OK {
+		t.Fatalf("AUTH_RESP failed: %+v, err=%v", authResp, err)
+	}
+
+	be.mu.Lock()
+	defer be.mu.Unlock()
+	if len(be.regDevices) != 1 {
+		t.Fatalf("expected 1 auto-registered device, got %d", len(be.regDevices))
+	}
+	got := be.regDevices[0]
+	if got.appID != 1 || got.userID != "user-ws" || got.deviceID != "web-auto-1" || got.platform != "web" || got.locale != "en-US" || got.timezone != "America/New_York" || got.appVersion != "3.0.1" {
+		t.Fatalf("unexpected auto-registered device payload: %+v", got)
 	}
 }

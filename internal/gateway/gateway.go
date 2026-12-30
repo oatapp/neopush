@@ -40,6 +40,7 @@ type fallbackJob struct {
 // Backend is the consumer-side interface gateway uses to interact with logic/analytics without touching PostgreSQL.
 type Backend interface {
 	GetAppSecret(ctx context.Context, appID int64) ([]byte, error)
+	RegisterConnectedDevice(ctx context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error
 	GetUserLatestInboxSeq(ctx context.Context, appID int64, userID string) (int64, error)
 	SyncUserInbox(ctx context.Context, appID int64, userID, deviceID string, afterSeq int64, limit int) ([]protocol.PushMessage, bool, int64, error)
 	SubscribeTopics(ctx context.Context, appID int64, userID string, topics []string) error
@@ -659,6 +660,11 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 			Platform:  cc.Platform,
 			Timestamp: time.Now().UnixMilli(),
 		})
+	}
+
+	if err := g.backend.RegisterConnectedDevice(connCtx, cc.AppID, cc.UserID, cc.DeviceID, cc.Platform, authReq.Locale, authReq.Timezone, authReq.AppVersion); err != nil {
+		slog.WarnContext(connCtx, "auto-register connected device failed",
+			"app_id", cc.AppID, "user_id", cc.UserID, "device_id", cc.DeviceID, "error", err)
 	}
 
 	var latestSeq int64

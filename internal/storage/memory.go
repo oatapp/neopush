@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -323,6 +324,99 @@ func (m *MemoryStore) RegisterDevice(_ context.Context, dev Device) (Device, err
 	dev.LastActiveAt = now
 	dev.UpdatedAt = now
 	stored := cloneDevice(dev)
+	m.devices[key] = stored
+	return cloneDevice(stored), nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func normalizeConnectedDevice(dev Device) (out Device, platformProvided, localeProvided, timezoneProvided bool) {
+	out = dev
+	switch out.Platform {
+	case "web", "ios", "android":
+		platformProvided = true
+	default:
+		out.Platform = "web"
+	}
+	out.Locale = truncateRunes(out.Locale, 16)
+	if out.Locale != "" {
+		localeProvided = true
+	} else {
+		out.Locale = "zh-CN"
+	}
+	out.Timezone = truncateRunes(out.Timezone, 64)
+	if out.Timezone != "" {
+		timezoneProvided = true
+	} else {
+		out.Timezone = "UTC"
+	}
+	out.AppVersion = truncateRunes(out.AppVersion, 32)
+	return out, platformProvided, localeProvided, timezoneProvided
+}
+
+// UpsertConnectedDevice registers or touches a device discovered via an authenticated WebSocket connection
+// without clobbering existing vendor push tokens, web_push_sub, tags, or DND preferences.
+func (m *MemoryStore) UpsertConnectedDevice(_ context.Context, dev Device) (Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(dev)
+	key := appDeviceKey{appID: norm.AppID, deviceID: norm.DeviceID}
+	if prev, ok := m.devices[key]; ok {
+		if norm.UserID != "" {
+			prev.UserID = norm.UserID
+		}
+		if platformProvided {
+			prev.Platform = norm.Platform
+		}
+		if prev.Status == 0 {
+			prev.Vendor = "none"
+			prev.PushToken = ""
+			prev.WebPushSub = nil
+		}
+		if localeProvided {
+			prev.Locale = norm.Locale
+		}
+		if timezoneProvided {
+			prev.Timezone = norm.Timezone
+		}
+		if norm.AppVersion != "" {
+			prev.AppVersion = norm.AppVersion
+		}
+		prev.Status = 1
+		prev.LastActiveAt = now
+		prev.UpdatedAt = now
+		stored := cloneDevice(prev)
+		m.devices[key] = stored
+		return cloneDevice(stored), nil
+	}
+
+	created := Device{
+		AppID:        norm.AppID,
+		DeviceID:     norm.DeviceID,
+		UserID:       norm.UserID,
+		Platform:     norm.Platform,
+		Vendor:       "none",
+		Locale:       norm.Locale,
+		Timezone:     norm.Timezone,
+		AppVersion:   norm.AppVersion,
+		Status:       1,
+		LastActiveAt: now,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	stored := cloneDevice(created)
 	m.devices[key] = stored
 	return cloneDevice(stored), nil
 }

@@ -57,6 +57,9 @@ type AuthReq struct {
 	DeviceID     string `json:"device_id"`
 	Platform     string `json:"platform"`
 	LastInboxSeq int64  `json:"last_inbox_seq"`
+	Locale       string `json:"locale,omitempty"`
+	Timezone     string `json:"timezone,omitempty"`
+	AppVersion   string `json:"app_version,omitempty"`
 }
 
 // MarshalJSON encodes AppID as a JSON string to preserve 64-bit precision in JS clients.
@@ -67,6 +70,9 @@ func (a AuthReq) MarshalJSON() ([]byte, error) {
 		DeviceID     string    `json:"device_id"`
 		Platform     string    `json:"platform"`
 		LastInboxSeq int64     `json:"last_inbox_seq"`
+		Locale       string    `json:"locale,omitempty"`
+		Timezone     string    `json:"timezone,omitempty"`
+		AppVersion   string    `json:"app_version,omitempty"`
 	}
 	return json.Marshal(wire{
 		AppID:        flexInt64(a.AppID),
@@ -74,6 +80,9 @@ func (a AuthReq) MarshalJSON() ([]byte, error) {
 		DeviceID:     a.DeviceID,
 		Platform:     a.Platform,
 		LastInboxSeq: a.LastInboxSeq,
+		Locale:       a.Locale,
+		Timezone:     a.Timezone,
+		AppVersion:   a.AppVersion,
 	})
 }
 
@@ -85,6 +94,9 @@ func (a *AuthReq) UnmarshalJSON(data []byte) error {
 		DeviceID     string    `json:"device_id"`
 		Platform     string    `json:"platform"`
 		LastInboxSeq int64     `json:"last_inbox_seq"`
+		Locale       string    `json:"locale,omitempty"`
+		Timezone     string    `json:"timezone,omitempty"`
+		AppVersion   string    `json:"app_version,omitempty"`
 	}
 	var w wire
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -95,6 +107,9 @@ func (a *AuthReq) UnmarshalJSON(data []byte) error {
 	a.DeviceID = w.DeviceID
 	a.Platform = w.Platform
 	a.LastInboxSeq = w.LastInboxSeq
+	a.Locale = w.Locale
+	a.Timezone = w.Timezone
+	a.AppVersion = w.AppVersion
 	return nil
 }
 
@@ -376,6 +391,9 @@ func marshalProto(msg any) ([]byte, error) {
 		b = appendString(b, 3, m.DeviceID)
 		b = appendString(b, 4, m.Platform)
 		b = appendInt64(b, 5, m.LastInboxSeq)
+		b = appendString(b, 6, m.Locale)
+		b = appendString(b, 7, m.Timezone)
+		b = appendString(b, 8, m.AppVersion)
 		return b, nil
 	case *AuthResp:
 		return marshalProto(*m)
@@ -519,6 +537,18 @@ func unmarshalProto(raw []byte, dst any) error {
 			case 5:
 				v, err := consumeVarint(typ, val)
 				m.LastInboxSeq = int64(v)
+				return err
+			case 6:
+				s, err := consumeString(typ, val)
+				m.Locale = s
+				return err
+			case 7:
+				s, err := consumeString(typ, val)
+				m.Timezone = s
+				return err
+			case 8:
+				s, err := consumeString(typ, val)
+				m.AppVersion = s
 				return err
 			}
 			return nil

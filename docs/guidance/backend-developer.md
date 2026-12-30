@@ -145,6 +145,8 @@ Response:
 
 ## Device, user, topic & GDPR endpoints
 
+> **Note:** Clients that authenticate over WebSocket (`/ws`) are **automatically registered** (or refreshed) in the `devices` table using the JWT's `app_id`, `user_id`, and `device_id` plus client `platform`/`locale`/`timezone`/`app_version`, without overwriting existing vendor tokens, `web_push_sub`, tags, or DND settings. Call `POST /v1/devices` only when registering offline push tokens (`web_push_sub`, APNs, FCM/HMS/MiPush), server-managed `tags`, or DND windows.
+
 | Method & Path | Purpose | Key request fields |
 | :--- | :--- | :--- |
 | `POST /v1/devices` | Register or update a device | `device_id`, `platform` (`web`\|`ios`\|`android`), optional `user_id`, `vendor`, `push_token`, `web_push_sub`, `tags`, `locale`, `timezone`, `app_version`, `dnd_start_min` (0–1439), `dnd_end_min` (0–1439) |

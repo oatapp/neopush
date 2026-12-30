@@ -269,6 +269,7 @@ type Store interface {
 
 	// Devices
 	RegisterDevice(ctx context.Context, dev Device) (Device, error)
+	UpsertConnectedDevice(ctx context.Context, dev Device) (Device, error)
 	BindDeviceUser(ctx context.Context, appID int64, deviceID, userID string) error
 	UnbindDeviceUser(ctx context.Context, appID int64, deviceID string) error
 	ClearDevicePushToken(ctx context.Context, appID int64, deviceID string) error

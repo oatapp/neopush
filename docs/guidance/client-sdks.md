@@ -13,8 +13,9 @@ NeoPush provides lightweight zero-dependency client SDKs under `sdk/`:
 ```text
 Browser App (neopush.js + sw.js)
   ├── 1. POST /api/push/token      ──► Your Backend ──► POST /v1/auth/token (HMAC)
-  ├── 2. WSS /ws (16B binary)      ◄──► NeoPush Gateway (real-time QoS 1 + SYNC)
-  └── 3. POST /api/push/register   ──► Your Backend ──► POST /v1/devices (web_push_sub)
+  ├── 2. WSS /ws (16B binary)      ◄──► NeoPush Gateway (auto-registers device + real-time QoS 1 + SYNC + RECEIPT)
+  └── 3. (Optional, for offline Web Push / tags / DND):
+         POST /api/push/register   ──► Your Backend ──► POST /v1/devices (web_push_sub)
          POST /api/push/receipt    ──► Your Backend ──► POST /v1/receipts (SW clicks)
 ```
 
@@ -82,6 +83,7 @@ client.reportReceipt(msg.msg_id, msg.task_id, "clicked");
 
 ### What the Web SDK handles automatically
 
+- **Automatic device registration on `AUTH_REQ`:** Sends `device_id`, `platform: "web"`, browser `locale`, `timezone`, and optional `appVersion` during WebSocket handshake. NeoPush automatically creates or refreshes the device record in storage (visible in Tenant Portal & `GET /v1/devices`) without requiring a separate `POST /v1/devices` call, and without overwriting any existing `web_push_sub`, `tags`, or DND settings.
 - **16-byte binary framing** (`Magic 0x9E`, JSON codec) over WebSocket `arraybuffer`.
 - **Keepalive heartbeats:** Sends `PING` at the server-specified `heartbeat_sec` interval.
 - **Full Jitter exponential backoff:** Reconnects automatically between `1s` and `30s` on unexpected disconnect.
@@ -90,9 +92,9 @@ client.reportReceipt(msg.msg_id, msg.task_id, "clicked");
 - **Deduplication:** Maintains a bounded `seenMsgIds` ring (`4,096` entries) so retransmits never fire `onMessage` twice. Combined with server-side `fallback_devices` marking, a message already sent via offline Web Push will not be re-displayed on reconnect.
 - **Graceful server drain (`RECONNECT`) & single-device eviction (`KICK`).**
 
-### Step 2: Register offline Web Push (Service Worker + VAPID/RFC 8291)
+### Step 2 (Optional): Register offline Web Push (Service Worker + VAPID/RFC 8291)
 
-Serve [sdk/web/sw.js](../../sdk/web/sw.js) at your site root (`/sw.js`) so it receives background notifications even when the tab is closed:
+Only needed if you want background browser notifications when all tabs are closed (otherwise Step 1's WebSocket connection already registers the device and handles real-time delivery + receipts). Serve [sdk/web/sw.js](../../sdk/web/sw.js) at your site root (`/sw.js`):
 
 ```js
 function urlBase64ToUint8Array(base64Url) {

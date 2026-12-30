@@ -43,6 +43,28 @@ ON CONFLICT (app_id, device_id) DO UPDATE SET
     updated_at     = NOW()
 RETURNING *;
 
+-- name: UpsertConnectedDevice :one
+INSERT INTO devices (
+    app_id, device_id, user_id, platform, vendor,
+    tags, locale, timezone, app_version, status, last_active_at
+) VALUES (
+    $1, $2, $3, $4, 'none',
+    '{}'::TEXT[], $5, $6, $7, 1, NOW()
+)
+ON CONFLICT (app_id, device_id) DO UPDATE SET
+    user_id        = COALESCE(EXCLUDED.user_id, devices.user_id),
+    platform       = CASE WHEN sqlc.arg(platform_provided)::BOOLEAN THEN EXCLUDED.platform ELSE devices.platform END,
+    vendor         = CASE WHEN devices.status = 0 THEN 'none' ELSE devices.vendor END,
+    push_token     = CASE WHEN devices.status = 0 THEN NULL ELSE devices.push_token END,
+    web_push_sub   = CASE WHEN devices.status = 0 THEN NULL ELSE devices.web_push_sub END,
+    locale         = CASE WHEN sqlc.arg(locale_provided)::BOOLEAN THEN EXCLUDED.locale ELSE devices.locale END,
+    timezone       = CASE WHEN sqlc.arg(timezone_provided)::BOOLEAN THEN EXCLUDED.timezone ELSE devices.timezone END,
+    app_version    = COALESCE(EXCLUDED.app_version, devices.app_version),
+    status         = 1,
+    last_active_at = NOW(),
+    updated_at     = NOW()
+RETURNING *;
+
 -- name: BindDeviceUser :exec
 UPDATE devices
 SET user_id = $3,
