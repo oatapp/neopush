@@ -65,9 +65,9 @@
       '</linearGradient></defs>' +
       '<rect width="600" height="240" fill="url(#g)"/>' +
       '<circle cx="490" cy="50" r="85" fill="#ffffff" fill-opacity="0.06"/>' +
-      '<rect x="34" y="38" width="128" height="24" rx="12" fill="#10b981" fill-opacity="0.2" stroke="#10b981" stroke-opacity="0.45"/>' +
-      `<text x="98" y="54" fill="#6ee7b7" font-family="sans-serif" font-size="11" font-weight="600" text-anchor="middle">${badge}</text>` +
-      `<text x="34" y="114" fill="#fafafa" font-family="sans-serif" font-size="26" font-weight="700">${title}</text>` +
+      '<rect x="34" y="38" width="92" height="22" rx="11" fill="#10b981" fill-opacity="0.2" stroke="#10b981" stroke-opacity="0.45"/>' +
+      `<text x="80" y="53" fill="#6ee7b7" font-family="sans-serif" font-size="11" font-weight="600" text-anchor="middle">${badge}</text>` +
+      `<text x="34" y="114" fill="#fafafa" font-family="sans-serif" font-size="26" font-weight="600">${title}</text>` +
       `<text x="34" y="146" fill="#a1a1aa" font-family="sans-serif" font-size="14">${sub}</text>` +
       '<rect x="34" y="174" width="136" height="32" rx="8" fill="#fafafa"/>' +
       `<text x="102" y="194" fill="#09090b" font-family="sans-serif" font-size="12" font-weight="600" text-anchor="middle">${cta}</text>` +
@@ -78,11 +78,14 @@
   const SAMPLE_BANNER_SVG = getSampleBannerSvg();
 
   let themeChangeCb = null;
+  let lastModalTrigger = null;
+  let lastDrawerTrigger = null;
+  let chartResizeObs = null;
 
   function icon(name, cls) {
     const body = ICONS[name] || ICONS.bell;
     const classes = cls ? `ui-icon ${cls}` : "ui-icon";
-    return `<svg class="${classes}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    return `<svg class="${classes}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }
 
   function escapeHtml(str) {
@@ -98,6 +101,14 @@
     const num = Number(n || 0);
     const locale = getLang() === "zh-CN" ? "zh-CN" : "en-US";
     return Number.isFinite(num) ? num.toLocaleString(locale) : "0";
+  }
+
+  function formatCompact(n) {
+    const num = Number(n || 0);
+    if (!Number.isFinite(num)) return "0";
+    if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+    return String(Math.round(num));
   }
 
   function formatTime(iso) {
@@ -124,7 +135,9 @@
   function applyTheme(theme) {
     const isDark = theme !== "light";
     document.documentElement.classList.toggle("dark", isDark);
-    localStorage.setItem("neopush-theme", isDark ? "dark" : "light");
+    try {
+      localStorage.setItem("neopush-theme", isDark ? "dark" : "light");
+    } catch (_) {}
     document.querySelectorAll(".theme-label").forEach((el) => {
       el.textContent = isDark ? t("shell.themeDark") : t("shell.themeLight");
     });
@@ -132,7 +145,13 @@
 
   function initTheme(onChange) {
     themeChangeCb = onChange || null;
-    const saved = localStorage.getItem("neopush-theme");
+    let saved = null;
+    try {
+      saved = localStorage.getItem("neopush-theme");
+    } catch (_) {}
+    if (!saved && window.matchMedia) {
+      saved = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
     applyTheme(saved || "dark");
     return getTheme();
   }
@@ -144,33 +163,92 @@
     return next;
   }
 
+  // URL state sync
+  function readViewFromUrl(validViews, defaultView) {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const v = params.get("view");
+      if (v && Array.isArray(validViews) && validViews.includes(v)) return v;
+    } catch (_) {}
+    return defaultView;
+  }
+
+  function syncViewToUrl(view, replace) {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("view") === view) return;
+      url.searchParams.set("view", view);
+      if (replace) window.history.replaceState({ view }, "", url.toString());
+      else window.history.pushState({ view }, "", url.toString());
+    } catch (_) {}
+  }
+
   function ensureToastRoot() {
     let root = document.getElementById("toast-root");
     if (!root) {
       root = document.createElement("div");
       root.id = "toast-root";
       root.className = "toast-root";
+      root.setAttribute("aria-live", "polite");
+      root.setAttribute("aria-atomic", "false");
       document.body.appendChild(root);
     }
     return root;
   }
 
-  function toast(title, description, variant) {
+  function toast(title, description, variantOrOpts) {
     const root = ensureToastRoot();
+    const isErr = variantOrOpts === "error" || (variantOrOpts && variantOrOpts.variant === "error");
+    const action = variantOrOpts && typeof variantOrOpts === "object" ? variantOrOpts.action : null;
+    const duration = isErr ? 6500 : (variantOrOpts && variantOrOpts.duration) || (action ? 6000 : 4200);
+
     const el = document.createElement("div");
-    el.className = variant === "error" ? "toast toast-error" : "toast";
+    el.className = isErr ? "toast toast-error" : "toast";
+    if (isErr) el.setAttribute("role", "alert");
     el.innerHTML =
       '<div class="min-w-0">' +
       `<div class="toast-title">${escapeHtml(title)}</div>` +
       (description ? `<div class="toast-desc">${escapeHtml(description)}</div>` : "") +
       "</div>" +
-      `<button type="button" class="toast-close" aria-label="${escapeHtml(t("shell.dismiss"))}">${icon("x", "ui-icon-sm")}</button>`;
+      '<div class="toast-actions">' +
+      (action ? `<button type="button" class="shadcn-btn-outline btn-xs toast-action">${escapeHtml(action.label)}</button>` : "") +
+      `<button type="button" class="toast-close" aria-label="${escapeHtml(t("shell.dismiss"))}">${icon("x", "ui-icon-sm")}</button>` +
+      "</div>";
     root.appendChild(el);
+
+    let timer = null;
+    let remaining = duration;
+    let startedAt = Date.now();
+
     const remove = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
       if (el.parentNode) el.parentNode.removeChild(el);
     };
+    const startTimer = () => {
+      if (timer) clearTimeout(timer);
+      startedAt = Date.now();
+      timer = setTimeout(remove, remaining);
+    };
+    const pauseTimer = () => {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = null;
+      remaining = Math.max(800, remaining - (Date.now() - startedAt));
+    };
+
+    el.addEventListener("mouseenter", pauseTimer);
+    el.addEventListener("mouseleave", startTimer);
+    el.addEventListener("focusin", pauseTimer);
+    el.addEventListener("focusout", startTimer);
     el.querySelector(".toast-close").addEventListener("click", remove);
-    setTimeout(remove, 4200);
+    const actBtn = el.querySelector(".toast-action");
+    if (actBtn && action && typeof action.onClick === "function") {
+      actBtn.addEventListener("click", () => {
+        remove();
+        action.onClick();
+      });
+    }
+    startTimer();
   }
 
   function fallbackCopy(text, label) {
@@ -201,11 +279,22 @@
     }
   }
 
+  function getFocusable(container) {
+    return [...container.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => el.offsetParent !== null);
+  }
+
   function closeModal() {
     const root = document.getElementById("modal-root");
-    if (!root) return;
+    if (!root || root.classList.contains("hidden")) return;
     root.classList.add("hidden");
     root.innerHTML = "";
+    const trigger = lastModalTrigger;
+    lastModalTrigger = null;
+    if (trigger && typeof trigger.focus === "function" && document.contains(trigger)) {
+      trigger.focus();
+    }
   }
 
   function openModal(opts) {
@@ -216,10 +305,13 @@
       root.className = "modal-backdrop hidden";
       document.body.appendChild(root);
     }
+    if (root.classList.contains("hidden")) {
+      lastModalTrigger = document.activeElement;
+    }
     const dialogCls = opts.wide ? "modal-dialog modal-dialog-wide" : "modal-dialog";
     root.innerHTML =
-      `<div class="${dialogCls}" role="dialog" aria-modal="true">` +
-      `<div class="modal-head"><h2 class="modal-title">${escapeHtml(opts.title || "")}</h2>` +
+      `<div class="${dialogCls}" role="dialog" aria-modal="true" aria-labelledby="modal-title-heading">` +
+      `<div class="modal-head"><h2 id="modal-title-heading" class="modal-title">${escapeHtml(opts.title || "")}</h2>` +
       `<button type="button" id="modal-close-x" class="shadcn-btn-ghost btn-icon" aria-label="${escapeHtml(t("common.close"))}">${icon("x", "ui-icon-sm")}</button></div>` +
       `<div class="modal-body">${opts.bodyHtml || ""}</div>` +
       (opts.footerHtml ? `<div class="modal-foot">${opts.footerHtml}</div>` : "") +
@@ -231,14 +323,206 @@
       if (e.target === root) closeModal();
     };
     if (opts.onMount) opts.onMount(root);
+
+    // Move focus to first interactive control inside modal body/footer.
+    const dialog = root.querySelector(".modal-dialog");
+    if (dialog) {
+      const target = dialog.querySelector('.modal-body input:not([disabled]), .modal-body select:not([disabled]), .modal-body textarea:not([disabled])')
+        || dialog.querySelector('.modal-foot button:not([disabled])')
+        || closeBtn;
+      if (target && typeof target.focus === "function") target.focus();
+    }
+  }
+
+  function confirm(opts) {
+    const confirmCls = opts.danger ? "shadcn-btn-confirm-danger btn-xs" : "shadcn-btn-primary btn-xs";
+    openModal({
+      title: opts.title || t("common.confirm"),
+      bodyHtml: opts.description ? `<p class="text-sm text-muted">${escapeHtml(opts.description)}</p>` : "",
+      footerHtml:
+        `<button type="button" id="confirm-cancel" class="shadcn-btn-outline btn-xs">${escapeHtml(t("common.cancel"))}</button>` +
+        `<button type="button" id="confirm-ok" class="${confirmCls}"><span class="btn-label">${escapeHtml(opts.confirmLabel || t("common.confirm"))}</span></button>`,
+      onMount: () => {
+        const cancelBtn = document.getElementById("confirm-cancel");
+        const okBtn = document.getElementById("confirm-ok");
+        cancelBtn.addEventListener("click", closeModal);
+        okBtn.addEventListener("click", async () => {
+          if (typeof opts.onConfirm !== "function") {
+            closeModal();
+            return;
+          }
+          setButtonLoading(okBtn, true);
+          try {
+            await opts.onConfirm();
+            closeModal();
+          } catch (_) {
+            setButtonLoading(okBtn, false);
+          }
+        });
+      },
+    });
   }
 
   document.addEventListener("keydown", (e) => {
+    const modalRoot = document.getElementById("modal-root");
+    const modalOpen = modalRoot && !modalRoot.classList.contains("hidden");
+    if (modalOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      if (e.key === "Tab") {
+        const dialog = modalRoot.querySelector(".modal-dialog");
+        if (!dialog) return;
+        const focusables = getFocusable(dialog);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+
     if (e.key === "Escape") {
-      const root = document.getElementById("modal-root");
-      if (root && !root.classList.contains("hidden")) closeModal();
+      const drawer = document.getElementById("mobile-nav-drawer");
+      if (drawer && !drawer.classList.contains("hidden")) {
+        drawer.classList.add("hidden");
+        if (lastDrawerTrigger && typeof lastDrawerTrigger.focus === "function" && document.contains(lastDrawerTrigger)) {
+          lastDrawerTrigger.focus();
+        }
+        lastDrawerTrigger = null;
+      }
     }
   });
+
+  function setButtonLoading(btn, loading) {
+    if (!btn) return;
+    if (loading) {
+      if (!btn.querySelector(".btn-label")) {
+        const span = document.createElement("span");
+        span.className = "btn-label";
+        while (btn.firstChild) span.appendChild(btn.firstChild);
+        btn.appendChild(span);
+      }
+      if (!btn.querySelector(".btn-spinner")) {
+        const sp = document.createElement("span");
+        sp.className = "btn-spinner";
+        sp.setAttribute("aria-hidden", "true");
+        btn.appendChild(sp);
+      }
+      btn.classList.add("btn-loading");
+      btn.setAttribute("aria-busy", "true");
+      btn.disabled = true;
+    } else {
+      btn.classList.remove("btn-loading");
+      btn.removeAttribute("aria-busy");
+      const sp = btn.querySelector(".btn-spinner");
+      if (sp) sp.remove();
+      btn.disabled = false;
+    }
+  }
+
+  function validateField(input, checkFn, message) {
+    if (!input) return () => true;
+    const errId = `${input.id || "field"}-err`;
+    let errEl = document.getElementById(errId);
+    if (!errEl && input.parentElement) {
+      errEl = document.createElement("p");
+      errEl.id = errId;
+      errEl.className = "field-error";
+      input.parentElement.appendChild(errEl);
+    }
+    if (errEl) input.setAttribute("aria-describedby", errId);
+
+    const run = () => {
+      const ok = Boolean(checkFn(input.value));
+      input.classList.toggle("input-invalid", !ok);
+      if (ok) input.removeAttribute("aria-invalid");
+      else input.setAttribute("aria-invalid", "true");
+      if (errEl) errEl.textContent = ok ? "" : message;
+      return ok;
+    };
+    input.addEventListener("blur", run);
+    input.addEventListener("input", () => {
+      if (input.getAttribute("aria-invalid") === "true") run();
+    });
+    return run;
+  }
+
+  function bindTabKeyboard(root) {
+    const scope = root || document;
+    scope.querySelectorAll('[role="tablist"]').forEach((list) => {
+      list.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+        const tabs = [...list.querySelectorAll('[role="tab"]:not([disabled])')];
+        if (!tabs.length) return;
+        const idx = tabs.indexOf(document.activeElement);
+        if (idx < 0) return;
+        e.preventDefault();
+        let nextIdx = idx;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        tabs[nextIdx].focus();
+        tabs[nextIdx].click();
+      });
+    });
+  }
+
+  function bindClickableRows(root, selector, onActivate) {
+    const scope = root || document;
+    scope.querySelectorAll(selector).forEach((row) => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("button, a, input, select, textarea, label")) return;
+        const sel = window.getSelection ? window.getSelection().toString() : "";
+        if (sel && sel.length > 0) return;
+        onActivate(row, e);
+      });
+      if (row.getAttribute("tabindex") === "0") {
+        row.addEventListener("keydown", (e) => {
+          if (e.target !== row) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onActivate(row, e);
+          }
+        });
+      }
+    });
+  }
+
+  function renderEmptyState(opts) {
+    const actionHtml = opts.actionLabel
+      ? `<button type="button" ${opts.actionId ? `id="${escapeHtml(opts.actionId)}"` : ""} ${opts.actionAttr || ""} class="shadcn-btn-outline btn-xs mt-2">${escapeHtml(opts.actionLabel)}</button>`
+      : "";
+    return (
+      '<div class="empty-state">' +
+      `<p class="empty-state-title">${escapeHtml(opts.title || "")}</p>` +
+      (opts.description ? `<p class="empty-state-desc">${escapeHtml(opts.description)}</p>` : "") +
+      actionHtml +
+      "</div>"
+    );
+  }
+
+  function renderErrorBanner(opts) {
+    return (
+      '<div class="error-banner" role="alert">' +
+      `<span>${escapeHtml(opts.message || t("common.loadFailed"))}</span>` +
+      (opts.retryId ? `<button type="button" id="${escapeHtml(opts.retryId)}" class="shadcn-btn-outline btn-xs">${escapeHtml(t("common.retry"))}</button>` : "") +
+      "</div>"
+    );
+  }
+
+  function renderSkeleton(heightClass) {
+    return `<div class="skeleton-block ${escapeHtml(heightClass || "skeleton-h-table")}" aria-hidden="true"></div>`;
+  }
 
   function taskStatusLabel(status) {
     if (status === 0 || status === "0") return "Pending";
@@ -249,23 +533,36 @@
     return String(status || "Unknown");
   }
 
+  // Exception-only status display: normal states render as plain muted text,
+  // live/transient states show a quiet dot, roles use outline tags, and
+  // exceptions/warnings use tinted badges.
   function statusBadge(status) {
     const label = typeof status === "number" || /^[0-4]$/.test(String(status))
       ? taskStatusLabel(status)
       : String(status || "—");
+    if (label === "—") return '<span class="status-plain">—</span>';
     const key = label.toLowerCase();
-    let cls = "badge-outline";
-    if (["completed", "active", "ok", "delivered", "displayed", "clicked", "online", "configured", "healthy"].includes(key)) {
-      cls = "badge-emerald";
-    } else if (["scheduled", "running", "dispatched", "accepted", "owner"].includes(key)) {
-      cls = "badge-blue";
-    } else if (["pending", "draining", "operator", "warning"].includes(key)) {
-      cls = "badge-amber";
-    } else if (["failed", "error", "cancelled", "canceled", "suspended", "disabled", "revoked", "unregistered", "disconnected"].includes(key)) {
-      cls = "badge-red";
+    const displayLabel = I18n.translateStatus(key, label);
+
+    if (["completed", "active", "ok", "delivered", "displayed", "clicked", "configured", "healthy", "default", "accepted", "dispatched"].includes(key)) {
+      return `<span class="status-plain">${escapeHtml(displayLabel)}</span>`;
     }
-    const displayLabel = label === "—" ? label : I18n.translateStatus(key, label);
-    return `<span class="badge ${cls}">${escapeHtml(displayLabel)}</span>`;
+    if (key === "online") {
+      return `<span class="status-inline"><span class="status-dot"></span>${escapeHtml(displayLabel)}</span>`;
+    }
+    if (["pending", "running", "scheduled", "draining"].includes(key)) {
+      return `<span class="status-inline"><span class="status-dot status-dot-info"></span>${escapeHtml(displayLabel)}</span>`;
+    }
+    if (["owner", "operator", "viewer"].includes(key)) {
+      return `<span class="badge badge-outline">${escapeHtml(displayLabel)}</span>`;
+    }
+    if (key === "warning") {
+      return `<span class="badge badge-amber">${escapeHtml(displayLabel)}</span>`;
+    }
+    if (["failed", "error", "cancelled", "canceled", "suspended", "disabled", "revoked", "unregistered", "disconnected"].includes(key)) {
+      return `<span class="badge badge-red">${escapeHtml(displayLabel)}</span>`;
+    }
+    return `<span class="status-plain">${escapeHtml(displayLabel)}</span>`;
   }
 
   function prepCanvas(canvas) {
@@ -282,169 +579,271 @@
     return { ctx, w, h };
   }
 
+  function ensureChartTooltip(canvas) {
+    const wrap = canvas.parentElement;
+    if (!wrap) return null;
+    let tip = wrap.querySelector(".chart-tooltip");
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.className = "chart-tooltip hidden";
+      wrap.appendChild(tip);
+    }
+    return tip;
+  }
+
+  function observeCanvasResize(canvas, redraw) {
+    if (typeof ResizeObserver === "undefined" || !canvas || !canvas.parentElement) return;
+    if (chartResizeObs) {
+      chartResizeObs.disconnect();
+    }
+    let timer = null;
+    chartResizeObs = new ResizeObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (document.contains(canvas)) redraw();
+      }, 100);
+    });
+    chartResizeObs.observe(canvas.parentElement);
+  }
+
   function drawLineAreaChart(canvas, opts) {
-    const ready = prepCanvas(canvas);
-    if (!ready) return;
-    const { ctx, w, h } = ready;
-    const isDark = opts.isDark !== false;
-    const labels = opts.labels || [];
-    const datasets = opts.datasets || [];
-    const pad = { top: 28, right: 16, bottom: 28, left: 48 };
-    const cw = Math.max(40, w - pad.left - pad.right);
-    const ch = Math.max(40, h - pad.top - pad.bottom);
+    const render = () => {
+      const ready = prepCanvas(canvas);
+      if (!ready) return;
+      const { ctx, w, h } = ready;
+      const isDark = opts.isDark !== false;
+      const labels = opts.labels || [];
+      const datasets = opts.datasets || [];
+      const pad = { top: 28, right: 16, bottom: 28, left: 48 };
+      const cw = Math.max(40, w - pad.left - pad.right);
+      const ch = Math.max(40, h - pad.top - pad.bottom);
 
-    let maxVal = 1;
-    datasets.forEach((ds) => (ds.data || []).forEach((v) => { if (v > maxVal) maxVal = v; }));
-    maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
+      let maxVal = 0;
+      datasets.forEach((ds) => (ds.data || []).forEach((v) => { if (v > maxVal) maxVal = v; }));
+      const empty = maxVal === 0;
+      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
 
-    const gridColor = isDark ? "rgba(63,63,70,0.45)" : "rgba(228,228,231,0.9)";
-    const textColor = isDark ? "#a1a1aa" : "#71717a";
-    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
-    ctx.textBaseline = "middle";
+      const gridColor = isDark ? "rgba(63,63,70,0.4)" : "rgba(228,228,231,0.9)";
+      const textColor = isDark ? "#a1a1aa" : "#5f5f6a";
+      ctx.font = '11px ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = "middle";
 
-    // Legend
-    let lx = w - pad.right;
-    for (let i = datasets.length - 1; i >= 0; i--) {
-      const ds = datasets[i];
-      const tw = ctx.measureText(ds.label || "").width;
-      lx -= tw;
-      ctx.fillStyle = textColor;
-      ctx.textAlign = "left";
-      ctx.fillText(ds.label || "", lx, 11);
-      lx -= 14;
-      ctx.fillStyle = ds.color || (isDark ? "#fafafa" : "#18181b");
-      ctx.fillRect(lx, 7, 10, 8);
-      lx -= 14;
-    }
-
-    // Y gridlines
-    const ticks = 4;
-    for (let i = 0; i <= ticks; i++) {
-      const y = pad.top + ch - (ch * i) / ticks;
-      const val = Math.round((maxVal * i) / ticks);
-      ctx.strokeStyle = gridColor;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(pad.left, y);
-      ctx.lineTo(w - pad.right, y);
-      ctx.stroke();
-      ctx.fillStyle = textColor;
-      ctx.textAlign = "right";
-      ctx.fillText(formatNumber(val), pad.left - 8, y);
-    }
-
-    // X labels
-    const step = labels.length > 1 ? cw / (labels.length - 1) : 0;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    labels.forEach((lbl, i) => {
-      const x = labels.length > 1 ? pad.left + i * step : pad.left + cw / 2;
-      ctx.fillStyle = textColor;
-      ctx.fillText(String(lbl), x, h - pad.bottom + 8);
-    });
-
-    // Series
-    datasets.forEach((ds) => {
-      const pts = (ds.data || []).map((v, i) => ({
-        x: labels.length > 1 ? pad.left + i * step : pad.left + cw / 2,
-        y: pad.top + ch - (Math.max(0, v) / maxVal) * ch,
-      }));
-      if (!pts.length) return;
-      ctx.beginPath();
-      pts.forEach((p, i) => {
-        if (i === 0) ctx.moveTo(p.x, p.y);
-        else {
-          const prev = pts[i - 1];
-          const cx = (prev.x + p.x) / 2;
-          ctx.bezierCurveTo(cx, prev.y, cx, p.y, p.x, p.y);
-        }
-      });
-      ctx.strokeStyle = ds.color || (isDark ? "#fafafa" : "#18181b");
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      if (pts.length > 1) {
-        ctx.lineTo(pts[pts.length - 1].x, pad.top + ch);
-        ctx.lineTo(pts[0].x, pad.top + ch);
-        ctx.closePath();
-        ctx.fillStyle = ds.fill || (isDark ? "rgba(250,250,250,0.08)" : "rgba(24,24,27,0.07)");
-        ctx.fill();
+      // Legend
+      let lx = w - pad.right;
+      for (let i = datasets.length - 1; i >= 0; i--) {
+        const ds = datasets[i];
+        const tw = ctx.measureText(ds.label || "").width;
+        lx -= tw;
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "left";
+        ctx.fillText(ds.label || "", lx, 11);
+        lx -= 14;
+        ctx.fillStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
+        ctx.fillRect(lx, 7, 10, 8);
+        lx -= 14;
       }
-      pts.forEach((p) => {
+
+      // Y gridlines
+      const ticks = 4;
+      for (let i = 0; i <= ticks; i++) {
+        const y = pad.top + ch - (ch * i) / ticks;
+        const val = (maxVal * i) / ticks;
+        ctx.strokeStyle = gridColor;
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-        ctx.fillStyle = ds.color || (isDark ? "#fafafa" : "#18181b");
-        ctx.fill();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "right";
+        ctx.fillText(formatCompact(val), pad.left - 8, y);
+      }
+
+      if (empty) {
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(t("chart.empty"), pad.left + cw / 2, pad.top + ch / 2);
+      }
+
+      // X labels
+      const step = labels.length > 1 ? cw / (labels.length - 1) : 0;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      labels.forEach((lbl, i) => {
+        const x = labels.length > 1 ? pad.left + i * step : pad.left + cw / 2;
+        ctx.fillStyle = textColor;
+        ctx.fillText(String(lbl), x, h - pad.bottom + 8);
       });
-    });
+
+      // Series
+      datasets.forEach((ds) => {
+        const pts = (ds.data || []).map((v, i) => ({
+          x: labels.length > 1 ? pad.left + i * step : pad.left + cw / 2,
+          y: pad.top + ch - (Math.max(0, v) / maxVal) * ch,
+        }));
+        if (!pts.length) return;
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+          if (i === 0) ctx.moveTo(p.x, p.y);
+          else {
+            const prev = pts[i - 1];
+            const cx = (prev.x + p.x) / 2;
+            ctx.bezierCurveTo(cx, prev.y, cx, p.y, p.x, p.y);
+          }
+        });
+        ctx.strokeStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        pts.forEach((p) => {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+          ctx.fillStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
+          ctx.fill();
+        });
+      });
+
+      // Accessible summary
+      const summary = labels.map((lbl, i) =>
+        `${lbl}: ${datasets.map((ds) => `${ds.label} ${formatNumber((ds.data || [])[i] || 0)}`).join(", ")}`
+      ).join("; ");
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", summary || t("chart.empty"));
+
+      // Hover tooltip
+      const tip = ensureChartTooltip(canvas);
+      canvas.onmousemove = (e) => {
+        if (!tip || !labels.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        let closest = 0;
+        let best = Infinity;
+        labels.forEach((_, i) => {
+          const x = labels.length > 1 ? pad.left + i * step : pad.left + cw / 2;
+          const d = Math.abs(mx - x);
+          if (d < best) { best = d; closest = i; }
+        });
+        const px = labels.length > 1 ? pad.left + closest * step : pad.left + cw / 2;
+        const clampedX = Math.max(52, Math.min(w - 52, px));
+        const lines = datasets.map((ds) => `${escapeHtml(ds.label || "")}: ${formatNumber((ds.data || [])[closest] || 0)}`).join(" · ");
+        tip.innerHTML = `<div class="chart-tooltip-label">${escapeHtml(labels[closest])}</div><div class="chart-tooltip-value">${lines}</div>`;
+        tip.style.left = `${clampedX}px`;
+        tip.style.top = `${pad.top + 16}px`;
+        tip.classList.remove("hidden");
+      };
+      canvas.onmouseleave = () => { if (tip) tip.classList.add("hidden"); };
+    };
+
+    render();
+    observeCanvasResize(canvas, render);
   }
 
   function drawBarChart(canvas, opts) {
-    const ready = prepCanvas(canvas);
-    if (!ready) return;
-    const { ctx, w, h } = ready;
-    const isDark = opts.isDark !== false;
-    const labels = opts.labels || [];
-    const values = opts.values || [];
-    const colors = opts.colors || [];
-    const pad = { top: 18, right: 16, bottom: 30, left: 48 };
-    const cw = Math.max(40, w - pad.left - pad.right);
-    const ch = Math.max(40, h - pad.top - pad.bottom);
+    const render = () => {
+      const ready = prepCanvas(canvas);
+      if (!ready) return;
+      const { ctx, w, h } = ready;
+      const isDark = opts.isDark !== false;
+      const labels = opts.labels || [];
+      const values = opts.values || [];
+      const colors = opts.colors || [];
+      const pad = { top: 20, right: 16, bottom: 30, left: 48 };
+      const cw = Math.max(40, w - pad.left - pad.right);
+      const ch = Math.max(40, h - pad.top - pad.bottom);
 
-    let maxVal = 1;
-    values.forEach((v) => { if (v > maxVal) maxVal = v; });
-    maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
+      let maxVal = 0;
+      values.forEach((v) => { if (v > maxVal) maxVal = v; });
+      const empty = maxVal === 0;
+      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
 
-    const gridColor = isDark ? "rgba(63,63,70,0.45)" : "rgba(228,228,231,0.9)";
-    const textColor = isDark ? "#a1a1aa" : "#71717a";
-    const defaultBar = isDark ? "#fafafa" : "#18181b";
-    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+      const gridColor = isDark ? "rgba(63,63,70,0.4)" : "rgba(228,228,231,0.9)";
+      const textColor = isDark ? "#a1a1aa" : "#5f5f6a";
+      const defaultBar = isDark ? "#e4e4e7" : "#18181b";
+      ctx.font = '11px ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
 
-    for (let i = 0; i <= 4; i++) {
-      const y = pad.top + ch - (ch * i) / 4;
-      const val = Math.round((maxVal * i) / 4);
-      ctx.strokeStyle = gridColor;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(pad.left, y);
-      ctx.lineTo(w - pad.right, y);
-      ctx.stroke();
-      ctx.fillStyle = textColor;
-      ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(formatNumber(val), pad.left - 8, y);
-    }
-
-    const slot = labels.length ? cw / labels.length : cw;
-    const barW = Math.min(48, Math.max(12, slot * 0.56));
-    labels.forEach((lbl, i) => {
-      const v = Math.max(0, Number(values[i] || 0));
-      const bh = (v / maxVal) * ch;
-      const x = pad.left + i * slot + (slot - barW) / 2;
-      const y = pad.top + ch - bh;
-      ctx.fillStyle = colors[i] || defaultBar;
-      const r = Math.min(5, bh / 2, barW / 2);
-      ctx.beginPath();
-      if (bh > 0) {
-        ctx.moveTo(x, pad.top + ch);
-        ctx.lineTo(x, y + r);
-        ctx.quadraticCurveTo(x, y, x + r, y);
-        ctx.lineTo(x + barW - r, y);
-        ctx.quadraticCurveTo(x + barW, y, x + barW, y + r);
-        ctx.lineTo(x + barW, pad.top + ch);
-        ctx.closePath();
-        ctx.fill();
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.top + ch - (ch * i) / 4;
+        const val = (maxVal * i) / 4;
+        ctx.strokeStyle = gridColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(formatCompact(val), pad.left - 8, y);
       }
-      ctx.fillStyle = textColor;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "top";
-      ctx.fillText(String(lbl), x + barW / 2, h - pad.bottom + 8);
-      if (v > 0 && bh > 14) {
-        ctx.fillStyle = isDark ? "#fafafa" : "#09090b";
-        ctx.textBaseline = "bottom";
-        ctx.fillText(formatNumber(v), x + barW / 2, y - 4);
+
+      if (empty) {
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(t("chart.empty"), pad.left + cw / 2, pad.top + ch / 2);
       }
-    });
+
+      const slot = labels.length ? cw / labels.length : cw;
+      const barW = Math.min(48, Math.max(12, slot * 0.56));
+      const bars = [];
+      labels.forEach((lbl, i) => {
+        const v = Math.max(0, Number(values[i] || 0));
+        const bh = (v / maxVal) * ch;
+        const x = pad.left + i * slot + (slot - barW) / 2;
+        const y = pad.top + ch - bh;
+        bars.push({ lbl, v, x, y, w: barW, h: bh, cx: x + barW / 2 });
+        ctx.fillStyle = colors[i] || defaultBar;
+        const r = Math.min(4, bh / 2, barW / 2);
+        ctx.beginPath();
+        if (bh > 0) {
+          ctx.moveTo(x, pad.top + ch);
+          ctx.lineTo(x, y + r);
+          ctx.quadraticCurveTo(x, y, x + r, y);
+          ctx.lineTo(x + barW - r, y);
+          ctx.quadraticCurveTo(x + barW, y, x + barW, y + r);
+          ctx.lineTo(x + barW, pad.top + ch);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(String(lbl), x + barW / 2, h - pad.bottom + 8);
+        if (v > 0 && bh > 14) {
+          ctx.fillStyle = isDark ? "#f4f4f5" : "#09090b";
+          ctx.textBaseline = "bottom";
+          ctx.fillText(formatCompact(v), x + barW / 2, y - 4);
+        }
+      });
+
+      const summary = labels.map((lbl, i) => `${lbl}: ${formatNumber(values[i] || 0)}`).join(", ");
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", summary || t("chart.empty"));
+
+      const tip = ensureChartTooltip(canvas);
+      canvas.onmousemove = (e) => {
+        if (!tip || !bars.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const idx = Math.floor((mx - pad.left) / slot);
+        if (idx < 0 || idx >= bars.length) {
+          tip.classList.add("hidden");
+          return;
+        }
+        const b = bars[idx];
+        const clampedX = Math.max(48, Math.min(w - 48, b.cx));
+        const clampedY = Math.max(36, b.y);
+        tip.innerHTML = `<div class="chart-tooltip-label">${escapeHtml(b.lbl)}</div><div class="chart-tooltip-value">${escapeHtml(formatNumber(b.v))}</div>`;
+        tip.style.left = `${clampedX}px`;
+        tip.style.top = `${clampedY}px`;
+        tip.classList.remove("hidden");
+      };
+      canvas.onmouseleave = () => { if (tip) tip.classList.add("hidden"); };
+    };
+
+    render();
+    observeCanvasResize(canvas, render);
   }
 
   function renderDevicePreview(opts) {
@@ -458,10 +857,10 @@
       '<div class="preview-header">' +
       `<span class="text-sm font-medium">${escapeHtml(t("preview.title"))}</span>` +
       '<div class="row">' +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-preview-plat="ios" data-active="${p === "ios"}">iOS</button>` +
-      `<button type="button" class="shadcn-tab" data-preview-plat="android" data-active="${p === "android"}">Android</button>` +
-      `<button type="button" class="shadcn-tab" data-preview-plat="web" data-active="${p === "web"}">Web</button>` +
+      '<div class="shadcn-tabs-list" role="tablist">' +
+      `<button type="button" role="tab" aria-selected="${p === "ios"}" class="shadcn-tab" data-preview-plat="ios" data-active="${p === "ios"}">iOS</button>` +
+      `<button type="button" role="tab" aria-selected="${p === "android"}" class="shadcn-tab" data-preview-plat="android" data-active="${p === "android"}">Android</button>` +
+      `<button type="button" role="tab" aria-selected="${p === "web"}" class="shadcn-tab" data-preview-plat="web" data-active="${p === "web"}">Web</button>` +
       "</div>" +
       `<button type="button" id="btn-toggle-expand" class="shadcn-btn-outline btn-xs">${escapeHtml(exp ? t("preview.expanded") : t("preview.compact"))}</button>` +
       "</div></div>" +
@@ -495,7 +894,7 @@
       const badgeVal = typeof item.badge === "function" ? item.badge() : item.badge;
       const badgeCls = item.badgeOk ? "nav-badge nav-badge-ok" : "nav-badge";
       return (
-        `<button type="button" class="nav-item" data-nav="${escapeHtml(item.id)}" data-active="${active}">` +
+        `<button type="button" class="nav-item" data-nav="${escapeHtml(item.id)}" data-active="${active}" ${active ? 'aria-current="page"' : ""}>` +
         `<span class="nav-item-label">${icon(item.icon)}<span>${escapeHtml(item.label)}</span></span>` +
         (badgeVal ? `<span class="${badgeCls}">${escapeHtml(badgeVal)}</span>` : "") +
         "</button>"
@@ -509,75 +908,72 @@
     const navHtml = renderNavButtons(cfg.navItems || [], cfg.activeView);
     const brandIcon = icon(cfg.brandIcon || "bell");
     const statusDotCls = cfg.statusTone === "err" ? "status-dot status-dot-err" : cfg.statusTone === "warn" ? "status-dot status-dot-warn" : "status-dot";
-    const breadcrumbHtml = (cfg.breadcrumb || [])
-      .map((part, i, arr) => {
-        const cls = i < arr.length - 1 ? "text-muted" : "";
-        return `<span class="${cls}">${escapeHtml(part)}</span>${i < arr.length - 1 ? '<span class="breadcrumb-sep">/</span>' : ""}`;
-      })
-      .join("");
 
-    const actionButtons = (showNewTest) => {
+    const crumbs = cfg.breadcrumb || [];
+    const breadcrumbHtml = crumbs.length >= 3
+      ? crumbs.map((part, i, arr) => {
+          const cls = i < arr.length - 1 ? "text-muted" : "";
+          return `<span class="${cls}">${escapeHtml(part)}</span>${i < arr.length - 1 ? '<span class="breadcrumb-sep">/</span>' : ""}`;
+        }).join("")
+      : (crumbs.length ? `<span>${escapeHtml(crumbs[crumbs.length - 1])}</span>` : "");
+
+    const actionButtons = (showTest, showNew) => {
       let out = "";
-      if (cfg.showTest !== false && showNewTest) {
+      if (cfg.showTest === true && showTest) {
         out += `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="test">${icon("terminal", "ui-icon-xs")}${escapeHtml(t("common.test"))}</button>`;
       }
-      if (cfg.showNew !== false && showNewTest) {
+      if (cfg.showNew === true && showNew) {
         out += `<button type="button" class="shadcn-btn-primary btn-xs" data-shell-action="new">${icon("plus", "ui-icon-xs")}${escapeHtml(cfg.newLabel || t("common.new"))}</button>`;
       }
       return out;
     };
 
-    const topbarLangBtn =
-      `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="lang" aria-label="${escapeHtml(t("shell.switchLang"))}" title="${escapeHtml(t("shell.switchLang"))}">` +
-      `${icon("globe", "ui-icon-xs")}<span class="lang-label">${escapeHtml(langLabel)}</span>` +
-      "</button>";
-
     const footerActions =
-      `<button type="button" class="shadcn-btn-outline btn-justify-between btn-xs" data-shell-action="lang">` +
+      `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-shell-action="lang">` +
       `<span class="row">${icon("globe", "ui-icon-xs")}${escapeHtml(t("shell.language"))}</span>` +
-      `<span class="lang-label mono text-muted">${escapeHtml(langLabel)}</span>` +
+      `<span class="lang-label text-muted">${escapeHtml(langLabel)}</span>` +
       "</button>" +
-      `<button type="button" class="shadcn-btn-outline btn-justify-between btn-xs" data-shell-action="theme">` +
+      `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-shell-action="theme">` +
       `<span class="row">${icon("sun-moon", "ui-icon-xs")}${escapeHtml(t("shell.appearance"))}</span>` +
-      `<span class="theme-label mono text-muted">${escapeHtml(themeLabel)}</span>` +
+      `<span class="theme-label text-muted">${escapeHtml(themeLabel)}</span>` +
       "</button>" +
       (cfg.footerHtml || "");
 
     return (
       '<div class="app-shell">' +
+      `<a href="#view-root" class="skip-link">${escapeHtml(t("shell.skipToContent"))}</a>` +
       '<header class="mobile-topbar">' +
       '<div class="mobile-brand">' +
       `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-open" aria-label="${escapeHtml(t("shell.openMenu"))}">${icon("menu")}</button>` +
       `<div class="brand-mark brand-mark-sm">${brandIcon}</div>` +
       `<span class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</span>` +
       "</div>" +
-      `<div class="mobile-actions">${actionButtons(true)}</div>` +
+      `<div class="mobile-actions">${actionButtons(true, true)}</div>` +
       "</header>" +
-      '<div id="mobile-nav-drawer" class="drawer-backdrop hidden">' +
+      '<div id="mobile-nav-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true">' +
       '<div class="drawer-panel">' +
       '<div class="drawer-head">' +
       `<div class="row"><div class="brand-mark">${brandIcon}</div><div><div class="brand-title">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
       `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-close" aria-label="${escapeHtml(t("shell.closeMenu"))}">${icon("x")}</button>` +
       "</div>" +
       (cfg.sidebarTopHtml ? `<div class="stack-sm">${cfg.sidebarTopHtml}</div>` : "") +
-      `<nav class="sidebar-nav">${navHtml}</nav>` +
+      `<nav class="sidebar-nav" aria-label="Main navigation">${navHtml}</nav>` +
       `<div class="sidebar-footer">${footerActions}</div>` +
       "</div></div>" +
       '<aside class="sidebar">' +
       `<div class="sidebar-head"><div class="brand-mark">${brandIcon}</div><div class="min-w-0"><div class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub truncate">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
       (cfg.sidebarTopHtml ? `<div class="sidebar-selectors">${cfg.sidebarTopHtml}</div>` : "") +
-      `<nav class="sidebar-nav">${navHtml}</nav>` +
+      `<nav class="sidebar-nav" aria-label="Main navigation">${navHtml}</nav>` +
       `<div class="sidebar-footer">${footerActions}</div>` +
       "</aside>" +
       '<div class="main-area">' +
       '<div class="desktop-topbar">' +
       `<div class="breadcrumb">${breadcrumbHtml}</div>` +
       '<div class="topbar-right">' +
-      (cfg.statusText ? `<span class="status-pill"><span class="${statusDotCls}"></span>${escapeHtml(cfg.statusText)}</span>` : "") +
-      topbarLangBtn +
-      actionButtons(true) +
+      (cfg.statusText ? `<span id="shell-status-pill" class="status-pill"><span id="shell-status-dot" class="${statusDotCls}"></span><span id="shell-status-text">${escapeHtml(cfg.statusText)}</span></span>` : "") +
+      actionButtons(true, true) +
       "</div></div>" +
-      '<main class="content-container"><div id="view-root"></div></main>' +
+      '<main class="content-container"><div id="view-root" tabindex="-1"></div></main>' +
       "</div></div>"
     );
   }
@@ -599,19 +995,34 @@
     document.querySelectorAll('[data-shell-action="menu-open"]').forEach((btn) => {
       btn.addEventListener("click", () => {
         const d = document.getElementById("mobile-nav-drawer");
-        if (d) d.classList.remove("hidden");
+        if (d) {
+          lastDrawerTrigger = btn;
+          d.classList.remove("hidden");
+          const closeB = d.querySelector('[data-shell-action="menu-close"]');
+          if (closeB) closeB.focus();
+        }
       });
     });
     document.querySelectorAll('[data-shell-action="menu-close"]').forEach((btn) => {
       btn.addEventListener("click", () => {
         const d = document.getElementById("mobile-nav-drawer");
         if (d) d.classList.add("hidden");
+        if (lastDrawerTrigger && typeof lastDrawerTrigger.focus === "function" && document.contains(lastDrawerTrigger)) {
+          lastDrawerTrigger.focus();
+        }
+        lastDrawerTrigger = null;
       });
     });
     const drawer = document.getElementById("mobile-nav-drawer");
     if (drawer) {
       drawer.addEventListener("click", (e) => {
-        if (e.target === drawer) drawer.classList.add("hidden");
+        if (e.target === drawer) {
+          drawer.classList.add("hidden");
+          if (lastDrawerTrigger && typeof lastDrawerTrigger.focus === "function" && document.contains(lastDrawerTrigger)) {
+            lastDrawerTrigger.focus();
+          }
+          lastDrawerTrigger = null;
+        }
       });
     }
     document.querySelectorAll('[data-shell-action="test"]').forEach((btn) => {
@@ -638,15 +1049,26 @@
     icon,
     escapeHtml,
     formatNumber,
+    formatCompact,
     formatTime,
     parseJSONSafe,
     getTheme,
     initTheme,
     toggleTheme,
+    readViewFromUrl,
+    syncViewToUrl,
     toast,
     copyText,
     openModal,
     closeModal,
+    confirm,
+    setButtonLoading,
+    validateField,
+    bindTabKeyboard,
+    bindClickableRows,
+    renderEmptyState,
+    renderErrorBanner,
+    renderSkeleton,
     taskStatusLabel,
     statusBadge,
     drawLineAreaChart,

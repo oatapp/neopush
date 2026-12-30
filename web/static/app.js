@@ -20,6 +20,7 @@
     REVOKE: 0x0d, RECEIPT: 0x0e, ERROR: 0x0f,
   };
   const PAYLOAD_MAX_BYTES = 4096;
+  const VALID_VIEWS = ["overview", "campaigns", "compose", "audiences", "devices", "templates", "receipts", "settings"];
   const DEFAULT_CFG = {
     appKey: "demo_app_key",
     appSecret: "demo_app_secret_change_me_32bytes",
@@ -55,9 +56,10 @@
   let lastInboxSeq = 0;
 
   const state = {
-    activeView: "overview",
+    activeView: UI.readViewFromUrl(VALID_VIEWS, "overview"),
     healthOk: false,
     activeConns: 0,
+    loadError: "",
     cfg: Object.assign({}, DEFAULT_CFG, loadJson(CFG_KEY, {})),
 
     tasks: [],
@@ -139,6 +141,20 @@
       lastResult: null,
     },
   };
+
+  function setView(view, replace) {
+    state.activeView = VALID_VIEWS.includes(view) ? view : "overview";
+    UI.syncViewToUrl(state.activeView, replace);
+    renderAll();
+  }
+
+  window.addEventListener("popstate", () => {
+    const next = UI.readViewFromUrl(VALID_VIEWS, "overview");
+    if (next !== state.activeView) {
+      state.activeView = next;
+      renderAll();
+    }
+  });
 
   // ---------- Crypto & Signed API ----------
   async function sha256Hex(str) {
@@ -296,6 +312,23 @@
   }
 
   // ---------- Data Loading ----------
+  function updateStatusPillInPlace() {
+    const dot = document.getElementById("shell-status-dot");
+    const txt = document.getElementById("shell-status-text");
+    if (dot) {
+      dot.className = state.healthOk ? "status-dot" : "status-dot status-dot-err";
+    }
+    if (txt) {
+      txt.textContent = state.healthOk
+        ? t("static.statusOnline", { count: state.activeConns })
+        : t("static.statusUnreachable");
+    }
+    const wsFoot = document.getElementById("ov-devices-foot");
+    if (wsFoot) {
+      wsFoot.textContent = t("static.overview.kpiDevicesFoot", { count: fmt(state.activeConns), tasks: fmt(state.tasks.length) });
+    }
+  }
+
   async function refreshHealth() {
     try {
       const resp = await fetch("/healthz");
@@ -306,6 +339,7 @@
     } catch (_) {
       state.healthOk = false;
     }
+    updateStatusPillInPlace();
   }
 
   async function refreshData() {
@@ -317,10 +351,11 @@
       ]);
       state.tasks = taskRes.tasks || [];
       state.devices = devRes.devices || [];
-    } catch (_) {
-      // Keep existing state if credentials are temporarily invalid.
+      state.loadError = "";
+    } catch (err) {
+      state.loadError = err.message || t("common.loadFailedDesc");
     }
-    if (!isTypingInInput()) renderAll();
+    if (!isTypingInInput()) renderViewContent();
   }
 
   function isTypingInInput() {
@@ -426,6 +461,19 @@
     return hasAll && hasAny && hasNot;
   }
 
+  function pageHeaderHtml(title, subtitle, actionHtml) {
+    return (
+      '<div class="page-header">' +
+      `<div><h1 class="page-title">${esc(title)}</h1>${subtitle ? `<p class="page-subtitle">${subtitle}</p>` : ""}</div>` +
+      (actionHtml ? `<div class="page-actions">${actionHtml}</div>` : "") +
+      "</div>"
+    );
+  }
+
+  function renderErrorIfAny() {
+    return state.loadError ? UI.renderErrorBanner({ message: state.loadError, retryId: "btn-retry-load" }) : "";
+  }
+
   // ---------- Views ----------
   function getNavItems() {
     return [
@@ -449,21 +497,24 @@
     const f = state.funnelTotals || computeFunnelTotals();
     const deliveryRate = f.accepted > 0 ? ((f.delivered / f.accepted) * 100).toFixed(1) : "0.0";
     const clickRate = f.displayed > 0 ? ((f.clicked / f.displayed) * 100).toFixed(1) : "0.0";
-    const recent = state.tasks.slice(0, 4);
+    const recent = state.tasks.slice(0, 5);
 
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.overview.title"))}</h1>` +
-      `<p class="page-subtitle">${esc(t("static.overview.subtitle"))}</p></div>` +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">${esc(t("static.overview.tabFunnel"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">${esc(t("static.overview.tabTasks"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.overview.title"),
+        esc(t("static.overview.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.overviewChart === "funnel"}" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">${esc(t("static.overview.tabFunnel"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.overviewChart === "tasks"}" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">${esc(t("static.overview.tabTasks"))}</button>` +
+          "</div>" +
+          `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.overview.composeBtn"))}</button>`
+      ) +
+      renderErrorIfAny() +
       '<div class="kpi-grid">' +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.delivered)}</span><span class="kpi-chip kpi-chip-emerald">${deliveryRate}%</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDeliveredFoot", { accepted: fmt(f.accepted), dispatched: fmt(f.dispatched) }))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.displayed)}</span><span class="kpi-chip kpi-chip-blue">${esc(t("static.overview.kpiCtrChip", { ctr: clickRate }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDisplayedFoot", { clicked: fmt(f.clicked) }))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.failed)}</span><span class="kpi-chip ${f.failed > 0 ? "kpi-chip-red" : ""}">${esc(t("static.overview.kpiRevokedChip", { revoked: fmt(f.revoked) }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiFailedFoot"))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.devices.length)}</span><span class="kpi-chip kpi-chip-emerald">${esc(t("static.overview.kpiWsChip", { count: fmt(state.activeConns) }))}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDevicesFoot", { tasks: fmt(state.tasks.length) }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.delivered)}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDeliveredFoot", { accepted: fmt(f.accepted), rate: deliveryRate }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.displayed)}</span></div><p class="kpi-foot">${esc(t("static.overview.kpiDisplayedFoot", { clicked: fmt(f.clicked), ctr: clickRate }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(f.failed)}</span>${f.failed > 0 ? `<span class="kpi-chip kpi-chip-red">${esc(t("status.failed"))}</span>` : ""}</div><p class="kpi-foot">${esc(t("static.overview.kpiFailedFoot", { revoked: fmt(f.revoked) }))}</p></div>` +
+      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("static.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.devices.length)}</span></div><p id="ov-devices-foot" class="kpi-foot">${esc(t("static.overview.kpiDevicesFoot", { count: fmt(state.activeConns), tasks: fmt(state.tasks.length) }))}</p></div>` +
       "</div>" +
       '<div class="overview-grid">' +
       '<div class="shadcn-card card-pad">' +
@@ -473,29 +524,29 @@
       `<button type="button" id="btn-refresh-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button></div>` +
       '<div class="chart-wrap"><canvas id="overview-chart" class="chart-canvas"></canvas></div>' +
       "</div>" +
-      '<div class="shadcn-card card-pad flex-col-between">' +
-      `<div><div class="card-head"><h2 class="card-title">${esc(t("static.overview.recentTasks"))}</h2>` +
+      '<div class="shadcn-card card-pad">' +
+      `<div class="card-head"><h2 class="card-title">${esc(t("static.overview.recentTasks"))}</h2>` +
       `<button type="button" class="shadcn-btn-ghost btn-xs" data-jump="campaigns">${esc(t("common.viewAll"))}</button></div>` +
-      '<div class="stack-sm">' +
       (recent.length
-        ? recent.map((task) => {
+        ? '<div class="list-group">' +
+          recent.map((task) => {
             const p = UI.parseJSONSafe(task.payload, {});
             return (
-              '<div class="issue-item">' +
-              `<div class="row-between"><span class="font-medium truncate">${esc(p.title || task.template_code || t("static.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
-              `<div class="row-between text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div>` +
-              "</div>"
+              `<button type="button" class="list-row" data-inspect-task="${esc(task.task_id)}">` +
+              `<div class="row-between w-full"><span class="text-xs font-medium truncate">${esc(p.title || task.template_code || t("static.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
+              `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div>` +
+              "</button>"
             );
-          }).join("")
-        : `<div class="issue-item text-muted">${esc(t("static.overview.noTasks"))}</div>`) +
-      "</div></div>" +
-      `<button type="button" class="shadcn-btn-primary w-full" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.overview.composeBtn"))}</button>` +
+          }).join("") +
+          "</div>"
+        : `<p class="text-xs text-muted">${esc(t("static.overview.noTasks"))}</p>`) +
       "</div></div>"
     );
   }
 
-  function renderCampaigns() {
+  function renderCampaignRows() {
     const q = state.campaignSearch.toLowerCase();
+    const hasFilter = Boolean(q) || state.campaignStatusFilter !== "All";
     const filtered = state.tasks.filter((task) => {
       const label = UI.taskStatusLabel(task.status);
       const matchSt = state.campaignStatusFilter === "All" || label === state.campaignStatusFilter;
@@ -503,57 +554,75 @@
       const matchQ = !q || String(task.task_id).includes(q) || String(task.target_type).toLowerCase().includes(q) || String(p.title || "").toLowerCase().includes(q);
       return matchSt && matchQ;
     });
+    if (!filtered.length) {
+      if (state.tasks.length > 0 && hasFilter) {
+        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-cmp-filters",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        title: t("static.campaigns.empty"),
+        description: t("static.campaigns.emptyDesc"),
+        actionLabel: t("static.campaigns.newBtn"),
+        actionAttr: 'data-jump="compose"',
+      })}</td></tr>`;
+    }
+    return filtered.map((task) => {
+      const p = UI.parseJSONSafe(task.payload, {});
+      const stLabel = UI.taskStatusLabel(task.status);
+      return (
+        `<tr class="row-clickable" tabindex="0" data-inspect-task="${esc(task.task_id)}">` +
+        `<td><div class="font-medium">${esc(p.title || task.template_code || t("static.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted tabular-nums">${esc(task.task_id)}</div></td>` +
+        `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+        `<td class="tabular-nums text-muted">QoS ${esc(task.qos)}</td>` +
+        `<td>${UI.statusBadge(task.status)}</td>` +
+        `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(task.created_at))}</td>` +
+        '<td class="text-right whitespace-nowrap">' +
+        `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(task.task_id)}">${esc(t("common.inspect"))}</button>` +
+        `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(task.task_id)}">${esc(t("common.duplicate"))}</button>` +
+        (stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(task.task_id)}">${esc(t("common.cancel"))}</button>` : "") +
+        "</td></tr>"
+      );
+    }).join("");
+  }
+
+  function renderCampaigns() {
     const tabs = ["All", "Completed", "Pending", "Running", "Cancelled", "Failed"];
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.campaigns.title"))}</h1><p class="page-subtitle">${th("static.campaigns.subtitle", { endpoint: "<code>GET /v1/tasks</code>" })}</p></div>` +
-      '<div class="page-actions">' +
-      `<button type="button" id="btn-refresh-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
-      `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.campaigns.newBtn"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.campaigns.title"),
+        esc(t("static.campaigns.subtitle")),
+        `<button type="button" id="btn-refresh-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+          `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("static.campaigns.newBtn"))}</button>`
+      ) +
+      renderErrorIfAny() +
       '<div class="shadcn-card">' +
       '<div class="table-toolbar">' +
-      `<input id="inp-cmp-search" class="shadcn-input input-max-xs" value="${esc(state.campaignSearch)}" placeholder="${esc(t("static.campaigns.searchPlaceholder"))}" />` +
-      '<div class="shadcn-tabs-list">' +
-      tabs.map((st) => `<button type="button" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`).join("") +
+      `<input id="inp-cmp-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("static.campaigns.searchPlaceholder"))}" value="${esc(state.campaignSearch)}" placeholder="${esc(t("static.campaigns.searchPlaceholder"))}" />` +
+      '<div class="shadcn-tabs-list" role="tablist">' +
+      tabs.map((st) => `<button type="button" role="tab" aria-selected="${state.campaignStatusFilter === st}" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`).join("") +
       "</div></div>" +
       '<div class="table-wrap"><table><thead><tr>' +
       `<th>${esc(t("static.campaigns.colTask"))}</th><th>${esc(t("static.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
-      "</tr></thead><tbody>" +
-      (filtered.length
-        ? filtered.map((task) => {
-            const p = UI.parseJSONSafe(task.payload, {});
-            const stLabel = UI.taskStatusLabel(task.status);
-            return (
-              "<tr>" +
-              `<td><div class="font-medium">${esc(p.title || task.template_code || t("static.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted">${esc(task.task_id)}</div></td>` +
-              `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
-              `<td><span class="badge badge-outline">QoS ${esc(task.qos)}</span></td>` +
-              `<td>${UI.statusBadge(task.status)}</td>` +
-              `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(task.created_at))}</td>` +
-              '<td class="text-right whitespace-nowrap">' +
-              `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(task.task_id)}">${esc(t("common.inspect"))}</button>` +
-              `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(task.task_id)}">${esc(t("common.duplicate"))}</button>` +
-              (stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(task.task_id)}">${esc(t("common.cancel"))}</button>` : "") +
-              "</td></tr>"
-            );
-          }).join("")
-        : `<tr><td colspan="6" class="td-empty">${esc(t("static.campaigns.empty"))}</td></tr>`) +
-      "</tbody></table></div></div>"
+      `</tr></thead><tbody id="campaigns-tbody">${renderCampaignRows()}</tbody></table></div></div>`
     );
   }
 
   function renderAudiences() {
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.audiences.title"))}</h1><p class="page-subtitle">${th("static.audiences.subtitle", { ops: "<code>all / any / not</code>" })}</p></div>` +
-      '<div class="page-actions">' +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">${esc(t("static.audiences.tabSegments", { count: state.segments.length }))}</button>` +
-      `<button type="button" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">${esc(t("static.audiences.tabTopics", { count: state.topics.length }))}</button>` +
-      "</div>" +
-      `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(state.audienceTab === "segments" ? t("static.audiences.newSegment") : t("static.audiences.subscribeUser"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.audiences.title"),
+        esc(t("static.audiences.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.audienceTab === "segments"}" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">${esc(t("static.audiences.tabSegments", { count: state.segments.length }))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.audienceTab === "topics"}" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">${esc(t("static.audiences.tabTopics", { count: state.topics.length }))}</button>` +
+          "</div>" +
+          `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(state.audienceTab === "segments" ? t("static.audiences.newSegment") : t("static.audiences.subscribeUser"))}</button>`
+      ) +
+      renderErrorIfAny() +
       (state.audienceTab === "segments"
         ? '<div class="card-grid-3">' +
           state.segments.map((seg) => {
@@ -562,7 +631,7 @@
             return (
               '<div class="shadcn-card card-pad flex-col-between">' +
               '<div class="stack-sm">' +
-              `<div class="row-start-between"><div class="text-sm font-semibold">${esc(seg.name)}</div><button type="button" class="shadcn-btn-danger btn-xs" data-del-seg="${esc(seg.id)}" title="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button></div>` +
+              `<div class="row-start-between"><div class="card-title">${esc(seg.name)}</div><button type="button" class="shadcn-btn-danger btn-icon" data-del-seg="${esc(seg.id)}" aria-label="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button></div>` +
               `<div class="inset-box mono text-11 text-muted break-all">${esc(expr)}</div>` +
               "</div>" +
               '<div class="row-between border-top">' +
@@ -581,7 +650,7 @@
             `<td class="mono font-medium">${esc(tp)}</td>` +
             `<td class="text-muted">${th("static.audiences.mgmtDesc", { endpoint: "<code>POST /v1/topics/subscribe</code>" })}</td>` +
             '<td class="text-right whitespace-nowrap">' +
-            `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">${esc(t("common.sendPush"))}</button>` +
+            `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">${esc(t("common.sendPush"))}</button> ` +
             `<button type="button" class="shadcn-btn-ghost btn-xs" data-unsub-topic="${esc(tp)}">${esc(t("static.audiences.unsubUserBtn"))}</button>` +
             "</td></tr>"
           )).join("") +
@@ -589,150 +658,188 @@
     );
   }
 
-  function renderDevices() {
+  function renderDeviceRows() {
     const q = state.deviceSearch.toLowerCase();
+    const hasFilter = Boolean(q) || state.devicePlatformFilter !== "All" || state.deviceVendorFilter !== "All";
     const filtered = state.devices.filter((d) => {
       const mQ = !q || d.device_id.toLowerCase().includes(q) || (d.user_id || "").toLowerCase().includes(q) || (d.push_token || "").toLowerCase().includes(q);
       const mP = state.devicePlatformFilter === "All" || d.platform === state.devicePlatformFilter;
       const mV = state.deviceVendorFilter === "All" || d.vendor === state.deviceVendorFilter;
       return mQ && mP && mV;
     });
+    if (!filtered.length) {
+      if (state.devices.length > 0 && hasFilter) {
+        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-dev-filters",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        title: t("static.devices.empty"),
+        description: t("static.devices.emptyDesc"),
+        actionLabel: t("static.devices.registerBtn"),
+        actionAttr: 'data-open-reg-dev="1"',
+      })}</td></tr>`;
+    }
+    return filtered.map((d) => (
+      "<tr>" +
+      `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
+      `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
+      `<td><div class="row-wrap">${(d.tags || []).length ? d.tags.map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") : '<span class="text-muted">—</span>'}</div></td>` +
+      `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
+      `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(d.last_active_at))}</td>` +
+      '<td class="text-right whitespace-nowrap">' +
+      `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">${esc(t("common.test"))}</button>` +
+      `<button type="button" class="shadcn-btn-ghost btn-xs" data-tags-dev="${esc(d.device_id)}">${esc(t("common.tags"))}</button>` +
+      `<button type="button" class="shadcn-btn-ghost btn-icon" data-copy-dev="${esc(d.device_id)}" aria-label="${esc(t("static.devices.copyIdTitle"))}">${icon("copy", "ui-icon-xs")}</button>` +
+      `<button type="button" class="shadcn-btn-danger btn-icon" data-del-dev="${esc(d.device_id)}" aria-label="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button>` +
+      "</td></tr>"
+    )).join("");
+  }
+
+  function renderDevices() {
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.devices.title"))}</h1><p class="page-subtitle">${th("static.devices.subtitle", { endpoint: "<code>GET /v1/devices</code>" })}</p></div>` +
-      '<div class="page-actions">' +
-      `<button type="button" id="btn-refresh-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
-      `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.devices.registerBtn"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.devices.title"),
+        esc(t("static.devices.subtitle")),
+        `<button type="button" id="btn-refresh-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+          `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.devices.registerBtn"))}</button>`
+      ) +
+      renderErrorIfAny() +
       '<div class="shadcn-card">' +
       '<div class="table-toolbar">' +
-      `<input id="inp-dev-search" class="shadcn-input input-max-xs mono" value="${esc(state.deviceSearch)}" placeholder="${esc(t("static.devices.searchPlaceholder"))}" />` +
+      `<input id="inp-dev-search" type="search" class="shadcn-input input-max-xs mono" aria-label="${esc(t("static.devices.searchPlaceholder"))}" value="${esc(state.deviceSearch)}" placeholder="${esc(t("static.devices.searchPlaceholder"))}" />` +
       '<div class="row">' +
-      '<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto">' +
+      `<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.platform"))}">` +
       ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
       "</select>" +
-      '<select id="sel-dev-vendor" class="shadcn-select shadcn-select-auto">' +
+      `<select id="sel-dev-vendor" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.vendor"))}">` +
       ["All", "none", "apns", "fcm", "webpush", "hms", "xiaomi"].map((v) => `<option value="${v}" ${state.deviceVendorFilter === v ? "selected" : ""}>${esc(v === "All" ? t("common.allVendors") : v)}</option>`).join("") +
       "</select></div></div>" +
       '<div class="table-wrap"><table><thead><tr>' +
       `<th>${esc(t("static.devices.colDeviceUser"))}</th><th>${esc(t("static.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("static.devices.colLastActive"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
-      "</tr></thead><tbody>" +
-      (filtered.length
-        ? filtered.map((d) => (
-            "<tr>" +
-            `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
-            `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
-            `<td><div class="row-wrap">${(d.tags || []).length ? d.tags.map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") : '<span class="text-muted">—</span>'}</div></td>` +
-            `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
-            `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(d.last_active_at))}</td>` +
-            '<td class="text-right whitespace-nowrap">' +
-            `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">${esc(t("common.test"))}</button>` +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-tags-dev="${esc(d.device_id)}">${esc(t("common.tags"))}</button>` +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-copy-dev="${esc(d.device_id)}" title="${esc(t("static.devices.copyIdTitle"))}">${icon("copy", "ui-icon-xs")}</button>` +
-            `<button type="button" class="shadcn-btn-danger btn-xs" data-del-dev="${esc(d.device_id)}" title="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button>` +
-            "</td></tr>"
-          )).join("")
-        : `<tr><td colspan="6" class="td-empty">${esc(t("static.devices.empty"))}</td></tr>`) +
-      "</tbody></table></div></div>"
+      `</tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`
     );
   }
 
-  function renderTemplates() {
+  function renderTemplateCards() {
     const q = state.templateSearch.toLowerCase();
     const filtered = state.templates.filter((tpl) =>
       !q || tpl.template_code.toLowerCase().includes(q) || (tpl.title_tpl || "").toLowerCase().includes(q)
     );
+    if (!filtered.length) {
+      return (
+        `<div class="shadcn-card">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: q ? t("common.clearFilters") : "",
+          actionId: "btn-clear-tpl-search",
+        })}</div>`
+      );
+    }
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.templates.title"))}</h1><p class="page-subtitle">${th("static.templates.subtitle", { endpoint: "<code>POST /v1/templates</code>" })}</p></div>` +
-      `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.templates.newBtn"))}</button>` +
-      "</div>" +
-      `<div class="mb-4"><input id="inp-tpl-search" class="shadcn-input input-max-sm" value="${esc(state.templateSearch)}" placeholder="${esc(t("static.templates.searchPlaceholder"))}" /></div>` +
       '<div class="card-grid-2">' +
       filtered.map((tpl) => (
         '<div class="shadcn-card card-pad flex-col-between">' +
         '<div class="stack-sm">' +
-        `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(tpl.template_code)}</div><div class="text-11 text-muted">${esc(t("static.templates.localeLine", { locale: tpl.locale || "en-US" }))}</div></div><span class="badge badge-outline">v${esc(tpl.version || 1)}</span></div>` +
+        `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(tpl.template_code)}</div><div class="text-11 text-muted">${esc(t("static.templates.localeLine", { locale: tpl.locale || "en-US" }))}</div></div><span class="badge badge-outline tabular-nums">v${esc(tpl.version || 1)}</span></div>` +
         `<div class="inset-box"><div class="text-xs font-semibold">${esc(tpl.title_tpl)}</div><div class="text-xs text-muted mt-1">${esc(tpl.body_tpl)}</div></div>` +
         "</div>" +
         '<div class="row-between border-top">' +
         `<button type="button" class="shadcn-btn-danger btn-xs" data-del-tpl="${esc(tpl.template_code)}">${esc(t("common.remove"))}</button>` +
-        `<button type="button" class="shadcn-btn-primary btn-xs" data-use-tpl="${esc(tpl.template_code)}">${esc(t("static.templates.useBtn"))}</button>` +
+        `<button type="button" class="shadcn-btn-outline btn-xs" data-use-tpl="${esc(tpl.template_code)}">${esc(t("static.templates.useBtn"))}</button>` +
         "</div></div>"
       )).join("") +
       "</div>"
     );
   }
 
+  function renderTemplates() {
+    return (
+      pageHeaderHtml(
+        t("static.templates.title"),
+        esc(t("static.templates.subtitle")),
+        `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.templates.newBtn"))}</button>`
+      ) +
+      `<div class="mb-4"><input id="inp-tpl-search" type="search" class="shadcn-input input-max-sm" aria-label="${esc(t("static.templates.searchPlaceholder"))}" value="${esc(state.templateSearch)}" placeholder="${esc(t("static.templates.searchPlaceholder"))}" /></div>` +
+      `<div id="templates-grid">${renderTemplateCards()}</div>`
+    );
+  }
+
   function renderReceiptsAndWS() {
     const wsBadge = state.wsState === "online" ? UI.statusBadge("Online") : UI.statusBadge("Disconnected");
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.receipts.title"))}</h1><p class="page-subtitle">${esc(t("static.receipts.subtitle"))}</p></div>` +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-rcpt-tab="trace" data-active="${state.receiptsTab === "trace"}">${esc(t("static.receipts.tabTrace"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-rcpt-tab="ws" data-active="${state.receiptsTab === "ws"}">${esc(t("static.receipts.tabWs"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.receipts.title"),
+        esc(t("static.receipts.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.receiptsTab === "trace"}" class="shadcn-tab" data-rcpt-tab="trace" data-active="${state.receiptsTab === "trace"}">${esc(t("static.receipts.tabTrace"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.receiptsTab === "ws"}" class="shadcn-tab" data-rcpt-tab="ws" data-active="${state.receiptsTab === "ws"}">${esc(t("static.receipts.tabWs"))}</button>` +
+          "</div>"
+      ) +
       (state.receiptsTab === "trace"
         ? '<div class="stack-lg">' +
           '<div class="shadcn-card card-pad">' +
           `<div class="card-head"><h2 class="card-title">${esc(t("static.receipts.lookupTitle"))}</h2><span class="text-xs text-muted mono">GET /v1/messages/{msg_id}/trace</span></div>` +
-          '<div class="row-wrap">' +
-          `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" value="${esc(state.traceMsgId)}" placeholder="${esc(t("static.receipts.msgIdPlaceholder"))}" />` +
-          `<button type="button" id="btn-trace-go" class="shadcn-btn-primary btn-xs">${esc(t("static.receipts.traceBtn"))}</button>` +
+          '<form id="trace-form" class="row-wrap">' +
+          `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" aria-label="${esc(t("static.receipts.msgIdPlaceholder"))}" value="${esc(state.traceMsgId)}" placeholder="${esc(t("static.receipts.msgIdPlaceholder"))}" />` +
+          `<button type="submit" id="btn-trace-go" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("static.receipts.traceBtn"))}</span></button>` +
           `<button type="button" id="btn-report-displayed" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.reportDisplayed"))}</button>` +
           `<button type="button" id="btn-report-clicked" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.reportClicked"))}</button>` +
           `<button type="button" id="btn-revoke-msg" class="shadcn-btn-danger btn-xs">${esc(t("static.receipts.revokeBtn"))}</button>` +
-          "</div>" +
+          "</form>" +
           (state.traceEvents.length
-            ? `<div class="table-wrap mt-4"><table><thead><tr><th>${esc(t("common.event"))}</th><th>${esc(t("common.channel"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.latency"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.json"))}</th></tr></thead><tbody>` +
+            ? `<div class="table-wrap mt-4"><table><thead><tr><th>${esc(t("common.event"))}</th><th>${esc(t("common.channel"))}</th><th>${esc(t("common.device"))}</th><th class="text-right">${esc(t("common.latency"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.json"))}</th></tr></thead><tbody>` +
               state.traceEvents.map((ev, i) => (
-                "<tr>" +
+                `<tr class="row-clickable" tabindex="0" data-trace-json="${i}">` +
                 `<td>${UI.statusBadge(ev.event_type)}</td>` +
                 `<td class="mono text-11">${esc(ev.channel || "—")}</td>` +
                 `<td class="mono text-11">${esc(ev.device_id || "—")}</td>` +
-                `<td class="mono text-11">${esc(ev.latency_ms ? ev.latency_ms + "ms" : "—")}</td>` +
-                `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(ev.created_at))}</td>` +
+                `<td class="text-right mono text-11 tabular-nums">${esc(ev.latency_ms ? ev.latency_ms + "ms" : "—")}</td>` +
+                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(ev.created_at))}</td>` +
                 `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-trace-json="${i}">${esc(t("common.json"))}</button></td></tr>`
               )).join("") +
               "</tbody></table></div>"
             : `<p class="text-xs text-muted mt-3">${esc(t("static.receipts.emptyTrace"))}</p>`) +
           "</div>" +
           '<div class="shadcn-card">' +
-          `<div class="table-toolbar"><span class="text-sm font-semibold">${esc(t("static.receipts.capturedTitle"))}</span>` +
-          `<button type="button" id="btn-clear-captured" class="shadcn-btn-ghost btn-xs">${esc(t("common.clear"))}</button></div>` +
+          `<div class="table-toolbar"><span class="card-title">${esc(t("static.receipts.capturedTitle"))}</span>` +
+          (state.capturedEvents.length ? `<button type="button" id="btn-clear-captured" class="shadcn-btn-ghost btn-xs">${esc(t("common.clear"))}</button>` : "") +
+          "</div>" +
           `<div class="table-wrap"><table><thead><tr><th>${esc(t("static.receipts.colMsgId"))}</th><th>${esc(t("static.receipts.colTaskId"))}</th><th>${esc(t("common.event"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.inspect"))}</th></tr></thead><tbody>` +
           (state.capturedEvents.length
             ? state.capturedEvents.map((ev, i) => (
-                "<tr>" +
+                `<tr class="row-clickable" tabindex="0" data-cap-json="${i}">` +
                 `<td class="mono text-11">${esc(ev.msg_id)}</td>` +
                 `<td class="mono text-11">${esc(ev.task_id)}</td>` +
                 `<td>${UI.statusBadge("delivered")}</td>` +
                 `<td class="mono text-11">${esc(ev.device_id)}</td>` +
-                `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(ev.timestamp))}</td>` +
+                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(ev.timestamp))}</td>` +
                 `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-cap-json="${i}">${esc(t("common.json"))}</button></td></tr>`
               )).join("")
-            : `<tr><td colspan="6" class="td-empty">${esc(t("static.receipts.emptyCaptured"))}</td></tr>`) +
+            : `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({ title: t("static.receipts.emptyCaptured") })}</td></tr>`) +
           "</tbody></table></div></div></div>"
         : '<div class="card-grid-2">' +
           '<div class="shadcn-card card-pad stack-md">' +
           `<div class="row-between"><h2 class="card-title">${esc(t("static.receipts.wsClientTitle"))}</h2>${wsBadge}</div>` +
           `<p class="card-sub">${th("static.receipts.wsClientDesc", { endpoint: "<code>/ws</code>" })}</p>` +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("common.user"))}</label><input id="ws-user-inp" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-          `<div><label class="field-label">${esc(t("common.device"))}</label><input id="ws-dev-inp" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
+          `<div><label class="field-label" for="ws-user-inp">${esc(t("common.user"))}</label><input id="ws-user-inp" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
+          `<div><label class="field-label" for="ws-dev-inp">${esc(t("common.device"))}</label><input id="ws-dev-inp" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
           "</div>" +
-          `<div class="row-wrap">` +
+          '<div class="row-wrap">' +
           `<button type="button" id="btn-ws-connect" class="shadcn-btn-primary btn-xs">${esc(state.wsState === "online" ? t("static.receipts.wsReconnect") : t("static.receipts.wsConnect"))}</button>` +
           `<button type="button" id="btn-ws-disconnect" class="shadcn-btn-outline btn-xs" ${state.wsState !== "online" ? "disabled" : ""}>${esc(t("static.receipts.wsDisconnect"))}</button>` +
           `<button type="button" id="btn-ws-sync" class="shadcn-btn-outline btn-xs">${esc(t("static.receipts.wsSync"))}</button>` +
           "</div>" +
           '<div class="border-top stack-sm">' +
-          `<label class="field-label">${esc(t("static.receipts.wsSubLabel"))}</label>` +
+          `<label class="field-label" for="ws-topic-inp">${esc(t("static.receipts.wsSubLabel"))}</label>` +
           `<div class="row"><input id="ws-topic-inp" class="shadcn-input mono" value="${esc(state.wsTopicDraft)}" /><button type="button" id="btn-ws-sub" class="shadcn-btn-outline btn-xs">${esc(t("common.subscribe"))}</button></div>` +
           "</div></div>" +
           '<div class="shadcn-card card-pad stack-sm">' +
-          `<div class="row-between"><h2 class="card-title">${esc(t("static.receipts.wsFrameLogTitle"))}</h2><span class="mono text-11 text-muted">last_inbox_seq: ${lastInboxSeq}</span></div>` +
+          `<div class="row-between"><h2 class="card-title">${esc(t("static.receipts.wsFrameLogTitle"))}</h2><span class="mono text-11 text-muted tabular-nums">last_inbox_seq: ${lastInboxSeq}</span></div>` +
           `<pre id="ws-log-box" class="code-block log-box">${esc(state.wsLogs.join("\n"))}</pre>` +
           "</div></div>")
     );
@@ -740,24 +847,25 @@
 
   function renderSettings() {
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.settings.title"))}</h1><p class="page-subtitle">${th("static.settings.subtitle", { storage: "<code>localStorage</code>" })}</p></div>` +
-      `<a class="shadcn-btn-outline btn-xs" href="/portal/">${icon("external-link", "ui-icon-xs")}${esc(t("static.settings.openPortal"))}</a>` +
-      "</div>" +
+      pageHeaderHtml(
+        t("static.settings.title"),
+        th("static.settings.subtitle", { storage: "<code>localStorage</code>" }),
+        `<a class="shadcn-btn-outline btn-xs" href="/portal/">${icon("external-link", "ui-icon-xs")}${esc(t("static.settings.openPortal"))}</a>`
+      ) +
       '<div class="card-grid-2">' +
-      '<div class="shadcn-card card-pad stack-md">' +
+      '<form id="cfg-form" class="shadcn-card card-pad stack-md">' +
       `<h2 class="card-title">${esc(t("static.settings.hmacTitle"))}</h2>` +
-      `<div><label class="field-label">${esc(t("common.appKey"))}</label><input id="cfg-key" class="shadcn-input mono" value="${esc(state.cfg.appKey)}" /></div>` +
-      `<div><label class="field-label">${esc(t("static.settings.appSecretLabel"))}</label><input id="cfg-secret" type="password" class="shadcn-input mono" value="${esc(state.cfg.appSecret)}" /></div>` +
-      `<div><label class="field-label">${esc(t("static.settings.appIdLabel"))}</label><input id="cfg-appid" class="shadcn-input mono" value="${esc(state.cfg.appId)}" placeholder="${esc(t("static.settings.appIdPlaceholder"))}" /></div>` +
+      `<div><label class="field-label" for="cfg-key">${esc(t("common.appKey"))}</label><input id="cfg-key" class="shadcn-input mono" value="${esc(state.cfg.appKey)}" /></div>` +
+      `<div><label class="field-label" for="cfg-secret">${esc(t("static.settings.appSecretLabel"))}</label><input id="cfg-secret" type="password" class="shadcn-input mono" value="${esc(state.cfg.appSecret)}" /></div>` +
+      `<div><label class="field-label" for="cfg-appid">${esc(t("static.settings.appIdLabel"))}</label><input id="cfg-appid" class="shadcn-input mono" value="${esc(state.cfg.appId)}" placeholder="${esc(t("static.settings.appIdPlaceholder"))}" /></div>` +
       '<div class="row-wrap">' +
-      `<button type="button" id="btn-cfg-save" class="shadcn-btn-primary btn-xs">${esc(t("static.settings.saveVerify"))}</button>` +
+      `<button type="submit" id="btn-cfg-save" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("static.settings.saveVerify"))}</span></button>` +
       `<button type="button" id="btn-cfg-reset" class="shadcn-btn-outline btn-xs">${esc(t("static.settings.resetDefaults"))}</button>` +
-      "</div></div>" +
+      "</div></form>" +
       '<div class="shadcn-card card-pad stack-md">' +
       `<h2 class="card-title">${esc(t("static.settings.defaultWsTitle"))}</h2>` +
-      `<div><label class="field-label">${esc(t("common.user"))}</label><input id="cfg-ws-user" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-      `<div><label class="field-label">${esc(t("common.device"))}</label><input id="cfg-ws-dev" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
+      `<div><label class="field-label" for="cfg-ws-user">${esc(t("common.user"))}</label><input id="cfg-ws-user" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
+      `<div><label class="field-label" for="cfg-ws-dev">${esc(t("common.device"))}</label><input id="cfg-ws-dev" class="shadcn-input mono" value="${esc(state.cfg.wsDevice)}" /></div>` +
       `<div class="inset-box text-xs text-muted">${th("static.settings.prodNote", {
         portal: `<strong>${esc(t("static.settings.prodNotePortal"))}</strong>`,
         admin: `<strong>${esc(t("static.settings.prodNoteAdmin"))}</strong>`,
@@ -770,10 +878,9 @@
     const c = state.composer;
     const bytes = getPayloadBytes();
     const over = bytes > PAYLOAD_MAX_BYTES;
-    const acc = (key, num, title, sub) => (
-      `<button type="button" class="accordion-trigger" data-acc="${key}">` +
-      `<div class="row min-w-0"><span class="accordion-step">${num}</span>` +
-      `<div class="min-w-0"><div class="text-sm font-medium">${esc(title)}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div></div>` +
+    const acc = (key, title, sub) => (
+      `<button type="button" class="accordion-trigger" data-acc="${key}" aria-expanded="${Boolean(state.openSections[key])}">` +
+      `<div class="min-w-0"><div class="text-sm font-medium">${esc(title)}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div>` +
       icon(state.openSections[key] ? "chevron-up" : "chevron-down", "ui-icon-sm") +
       "</button>"
     );
@@ -785,81 +892,81 @@
       t("static.compose.targetBroadcast");
 
     const formHtml =
-      '<div class="stack-lg">' +
-      '<div class="shadcn-card">' +
-      acc("payload", "1", t("static.compose.secPayload"), c.title || c.templateCode || t("static.compose.untitled")) +
+      '<div class="shadcn-card accordion-group">' +
+      '<div class="accordion-section">' +
+      acc("payload", t("static.compose.secPayload"), c.title || c.templateCode || t("static.compose.untitled")) +
       (state.openSections.payload
         ? '<div class="accordion-body">' +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("common.title"))}</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.subtitleLabel"))}</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
+          `<div><label class="field-label" for="c-title">${esc(t("common.title"))}</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
+          `<div><label class="field-label" for="c-subtitle">${esc(t("static.compose.subtitleLabel"))}</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
           "</div>" +
-          `<div><label class="field-label">${esc(t("common.body"))}</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
+          `<div><label class="field-label" for="c-body">${esc(t("common.body"))}</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("static.compose.deepLinkLabel"))}</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.templateCodeOpt"))}</label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
+          `<div><label class="field-label" for="c-deeplink">${esc(t("static.compose.deepLinkLabel"))}</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
+          `<div><label class="field-label" for="c-tplcode">${esc(t("static.compose.templateCodeOpt"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
           "</div>" +
           `<label class="shadcn-checkbox-row"><input id="c-chk-img" type="checkbox" ${c.includeImage ? "checked" : ""} /> ${esc(t("static.compose.attachImage"))}</label>` +
           `<div><div class="row-between mb-1"><span class="field-label">${esc(t("static.compose.customExtra"))}</span><button type="button" id="btn-add-extra" class="shadcn-btn-ghost btn-xs">${esc(t("common.add"))}</button></div>` +
           '<div class="stack-sm">' +
           c.extraRows.map((r) => (
             '<div class="kv-row">' +
-            `<input class="shadcn-input mono" data-ekey="${esc(r.id)}" value="${esc(r.key)}" placeholder="${esc(t("common.key"))}" />` +
-            `<input class="shadcn-input mono" data-eval="${esc(r.id)}" value="${esc(r.value)}" placeholder="${esc(t("common.value"))}" />` +
-            `<button type="button" class="shadcn-btn-ghost btn-icon" data-edel="${esc(r.id)}">${icon("trash-2", "ui-icon-xs")}</button>` +
+            `<input class="shadcn-input mono" data-ekey="${esc(r.id)}" aria-label="${esc(t("common.key"))}" value="${esc(r.key)}" placeholder="${esc(t("common.key"))}" />` +
+            `<input class="shadcn-input mono" data-eval="${esc(r.id)}" aria-label="${esc(t("common.value"))}" value="${esc(r.value)}" placeholder="${esc(t("common.value"))}" />` +
+            `<button type="button" class="shadcn-btn-ghost btn-icon" data-edel="${esc(r.id)}" aria-label="${esc(t("common.remove"))}">${icon("trash-2", "ui-icon-xs")}</button>` +
             "</div>"
           )).join("") +
           "</div></div></div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("target", "2", t("static.compose.secTarget"), targetSummary) +
+      '<div class="accordion-section">' +
+      acc("target", t("static.compose.secTarget"), targetSummary) +
       (state.openSections.target
         ? '<div class="accordion-body">' +
-          '<div class="shadcn-tabs-list tabs-grid-5">' +
+          '<div class="shadcn-tabs-list tabs-grid-5" role="tablist">' +
           ["user", "device", "topic", "tag", "broadcast"].map((tt) => (
-            `<button type="button" class="shadcn-tab" data-t-type="${tt}" data-active="${c.targetType === tt}">${tt}</button>`
+            `<button type="button" role="tab" aria-selected="${c.targetType === tt}" class="shadcn-tab" data-t-type="${tt}" data-active="${c.targetType === tt}">${tt}</button>`
           )).join("") +
           "</div>" +
           (c.targetType === "user"
-            ? `<div><label class="field-label">${esc(t("static.compose.userIdsLabel"))}</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" placeholder="user-1, user-2" /></div>`
+            ? `<div><label class="field-label" for="c-users">${esc(t("static.compose.userIdsLabel"))}</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" placeholder="user-1, user-2" /></div>`
             : c.targetType === "device"
-            ? `<div><label class="field-label">${esc(t("static.compose.deviceIdsLabel"))}</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" placeholder="dev-1, dev-2" /></div>`
+            ? `<div><label class="field-label" for="c-devices">${esc(t("static.compose.deviceIdsLabel"))}</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" placeholder="dev-1, dev-2" /></div>`
             : c.targetType === "topic"
-            ? `<div><label class="field-label">${esc(t("common.topic"))}</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" placeholder="order-updates" /></div>`
+            ? `<div><label class="field-label" for="c-topic">${esc(t("common.topic"))}</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" placeholder="order-updates" /></div>`
             : c.targetType === "tag"
             ? '<div class="form-grid-2">' +
-              `<div><label class="field-label">ALL (AND)</label><input id="c-tag-all" class="shadcn-input mono" value="${esc(c.tagAll)}" placeholder="vip, pro" /></div>` +
-              `<div><label class="field-label">ANY (OR)</label><input id="c-tag-any" class="shadcn-input mono" value="${esc(c.tagAny)}" placeholder="beta, ios" /></div>` +
-              `<div><label class="field-label">NOT</label><input id="c-tag-not" class="shadcn-input mono" value="${esc(c.tagNot)}" placeholder="muted" /></div>` +
+              `<div><label class="field-label" for="c-tag-all">ALL (AND)</label><input id="c-tag-all" class="shadcn-input mono" value="${esc(c.tagAll)}" placeholder="vip, pro" /></div>` +
+              `<div><label class="field-label" for="c-tag-any">ANY (OR)</label><input id="c-tag-any" class="shadcn-input mono" value="${esc(c.tagAny)}" placeholder="beta, ios" /></div>` +
+              `<div><label class="field-label" for="c-tag-not">NOT</label><input id="c-tag-not" class="shadcn-input mono" value="${esc(c.tagNot)}" placeholder="muted" /></div>` +
               "</div>"
-            : `<div class="inset-box text-xs text-muted">${esc(t("static.compose.broadcastNote"))}</div>`) +
+            : `<p class="text-xs text-muted">${esc(t("static.compose.broadcastNote"))}</p>`) +
           "</div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("delivery", "3", t("static.compose.secDelivery"), t("static.compose.deliverySub", { qos: c.qos, ttl: c.ttlSec, collapse: c.collapseKey || t("common.none") })) +
+      '<div class="accordion-section">' +
+      acc("delivery", t("static.compose.secDelivery"), t("static.compose.deliverySub", { qos: c.qos, ttl: c.ttlSec })) +
       (state.openSections.delivery
         ? '<div class="accordion-body"><div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("static.compose.qosLevelLabel"))}</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>${esc(t("static.compose.qos1Opt"))}</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>${esc(t("static.compose.qos0Opt"))}</option></select></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.ttlLabel"))}</label><input id="c-ttl" type="number" min="0" max="2419200" class="shadcn-input mono" value="${esc(c.ttlSec)}" /></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.collapseKeyLabel"))}</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.rateLimitLabel"))}</label><input id="c-qps" type="number" min="0" class="shadcn-input mono" value="${esc(c.rateLimitQps)}" /></div>` +
-          `<div><label class="field-label">${esc(t("static.compose.bizMsgIdLabel"))}</label><input id="c-bizid" class="shadcn-input mono" value="${esc(c.bizMsgId)}" /></div>` +
+          `<div><label class="field-label" for="c-qos">${esc(t("static.compose.qosLevelLabel"))}</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>${esc(t("static.compose.qos1Opt"))}</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>${esc(t("static.compose.qos0Opt"))}</option></select></div>` +
+          `<div><label class="field-label" for="c-ttl">${esc(t("static.compose.ttlLabel"))}</label><input id="c-ttl" type="number" min="0" max="2419200" class="shadcn-input mono tabular-nums" value="${esc(c.ttlSec)}" /></div>` +
+          `<div><label class="field-label" for="c-collapse">${esc(t("static.compose.collapseKeyLabel"))}</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
+          `<div><label class="field-label" for="c-qps">${esc(t("static.compose.rateLimitLabel"))}</label><input id="c-qps" type="number" min="0" class="shadcn-input mono tabular-nums" value="${esc(c.rateLimitQps)}" /></div>` +
+          `<div><label class="field-label" for="c-bizid">${esc(t("static.compose.bizMsgIdLabel"))}</label><input id="c-bizid" class="shadcn-input mono" value="${esc(c.bizMsgId)}" /></div>` +
           "</div></div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("schedule", "4", t("static.compose.secSchedule"), c.scheduleMode === "now" ? t("static.compose.sendImmediately") : t("static.compose.scheduledSub", { time: c.scheduleAt || t("static.compose.pickTime") })) +
+      '<div class="accordion-section">' +
+      acc("schedule", t("static.compose.secSchedule"), c.scheduleMode === "now" ? t("static.compose.sendImmediately") : t("static.compose.scheduledSub", { time: c.scheduleAt || t("static.compose.pickTime") })) +
       (state.openSections.schedule
         ? '<div class="accordion-body">' +
-          '<div class="shadcn-tabs-list">' +
-          `<button type="button" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">${esc(t("static.compose.sendNow"))}</button>` +
-          `<button type="button" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">${esc(t("static.compose.scheduled"))}</button>` +
+          '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${c.scheduleMode === "now"}" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">${esc(t("static.compose.sendNow"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${c.scheduleMode === "scheduled"}" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">${esc(t("static.compose.scheduled"))}</button>` +
           "</div>" +
           (c.scheduleMode === "scheduled"
             ? '<div class="form-grid-2">' +
-              `<div><label class="field-label">${esc(t("static.compose.fireAtLabel"))}</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div>` +
+              `<div><label class="field-label" for="c-sched-at">${esc(t("static.compose.fireAtLabel"))}</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div>` +
               `<label class="shadcn-checkbox-row"><input id="c-respect-tz" type="checkbox" ${c.respectTimezone ? "checked" : ""} /> ${esc(t("static.compose.respectTimezone"))}</label>` +
               "</div>"
             : "") +
@@ -869,7 +976,7 @@
 
     const jsonHtml =
       '<div class="shadcn-card card-pad stack-md">' +
-      `<div class="row-between"><span class="text-sm font-medium">${esc(t("static.compose.rawJsonTitle"))}</span><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
+      `<div class="row-between"><label class="text-sm font-medium" for="raw-json-ed">${esc(t("static.compose.rawJsonTitle"))}</label><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
       `<textarea id="raw-json-ed" class="shadcn-textarea shadcn-textarea-code" rows="16">${esc(JSON.stringify(buildPushRequest(), null, 2))}</textarea>` +
       `<div class="row-between"><span class="text-xs text-muted">${esc(t("static.compose.syncsDesc"))}</span><button type="button" id="btn-apply-json" class="shadcn-btn-primary btn-xs">${esc(t("static.compose.applyToForm"))}</button></div>` +
       "</div>";
@@ -881,19 +988,21 @@
       "</div>";
 
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("static.compose.title"))}</h1><p class="page-subtitle">${esc(t("static.compose.subtitle"))}</p></div>` +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">${esc(t("static.compose.tabForm"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">${esc(t("static.compose.tabJson"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-comp-tab="curl" data-active="${state.composerTab === "curl"}">${esc(t("static.compose.tabCurl"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("static.compose.title"),
+        esc(t("static.compose.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.composerTab === "form"}" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">${esc(t("static.compose.tabForm"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.composerTab === "json"}" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">${esc(t("static.compose.tabJson"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.composerTab === "curl"}" class="shadcn-tab" data-comp-tab="curl" data-active="${state.composerTab === "curl"}">${esc(t("static.compose.tabCurl"))}</button>` +
+          "</div>"
+      ) +
       '<div class="compose-grid">' +
       '<div class="stack-lg">' +
       (state.composerTab === "form" ? formHtml : state.composerTab === "json" ? jsonHtml : curlHtml) +
       '<div class="shadcn-card compose-footer">' +
-      `<div class="row"><span class="mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}">${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B</span>` +
-      `<progress class="byte-meter ${over ? "over" : ""}" value="${Math.min(bytes, PAYLOAD_MAX_BYTES)}" max="${PAYLOAD_MAX_BYTES}"></progress></div>` +
+      `<div class="row"><span id="compose-byte-count" class="mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}">${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B</span>` +
+      `<progress id="compose-byte-meter" class="byte-meter ${over ? "over" : ""}" value="${Math.min(bytes, PAYLOAD_MAX_BYTES)}" max="${PAYLOAD_MAX_BYTES}"></progress></div>` +
       '<div class="row">' +
       `<button type="button" class="shadcn-btn-outline btn-xs" data-jump="campaigns">${esc(t("common.cancel"))}</button>` +
       `<button type="button" id="btn-review-push" class="shadcn-btn-primary btn-xs" ${over ? "disabled" : ""}>${esc(t("static.compose.reviewPublish"))}</button>` +
@@ -920,37 +1029,60 @@
       }) +
       '<div class="shadcn-card card-pad stack-sm">' +
       `<div class="row-between"><span class="text-sm font-medium">${esc(t("static.compose.sideWsTitle"))}</span>${UI.statusBadge(state.wsState === "online" ? "Online" : "Disconnected")}</div>` +
-      `<p class="text-xs text-muted">${th("static.compose.sideWsStats", {
+      `<p class="text-xs text-muted tabular-nums">${th("static.compose.sideWsStats", {
         conns: `<strong class="mono">${fmt(state.activeConns)}</strong>`,
         seq: `<strong class="mono">${lastInboxSeq}</strong>`,
       })}</p>` +
       '<div class="row">' +
       `<button type="button" id="btn-side-ws" class="shadcn-btn-outline btn-xs">${esc(state.wsState === "online" ? t("static.compose.openWsLog") : t("static.compose.connectWs"))}</button>` +
-      `<button type="button" id="btn-side-test" class="shadcn-btn-primary btn-xs">${esc(t("static.compose.quickTestBtn"))}</button>` +
+      `<button type="button" id="btn-side-test" class="shadcn-btn-outline btn-xs">${esc(t("static.compose.quickTestBtn"))}</button>` +
       "</div></div>"
     );
   }
 
   // ---------- Modals ----------
+  async function openInspectTaskModal(taskId) {
+    const task = state.tasks.find((x) => String(x.task_id) === String(taskId));
+    let funnel = {};
+    try { funnel = (await signedFetch("GET", `/v1/tasks/${encodeURIComponent(taskId)}/stats`)).funnel || {}; } catch (_) {}
+    UI.openModal({
+      title: t("static.campaigns.inspectTitle", { id: taskId }),
+      wide: true,
+      bodyHtml:
+        '<div class="metric-strip">' +
+        ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
+          `<div class="metric-strip-item"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="metric-strip-value">${fmt(funnel[k] || 0)}</div></div>`
+        ).join("") +
+        "</div>" +
+        `<div class="text-xs text-muted tabular-nums">${esc(t("static.campaigns.inspectSummary", { clicked: fmt(funnel.clicked || 0), failed: fmt(funnel.failed || 0), revoked: fmt(funnel.revoked || 0) }))}</div>` +
+        `<pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
+      footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+      onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
+    });
+  }
+
   function openQuickTestModal(prefillTarget, prefillType) {
     if (prefillTarget) state.quickTest.target = prefillTarget;
     if (prefillType) state.quickTest.targetType = prefillType;
     UI.openModal({
       title: t("static.quickTest.modalTitle"),
       bodyHtml:
+        '<form id="qt-form" class="stack-md">' +
         '<div class="form-grid-2">' +
-        `<div><label class="field-label">${esc(t("common.targetType"))}</label><select id="qt-type" class="shadcn-select"><option value="user" ${state.quickTest.targetType === "user" ? "selected" : ""}>${esc(t("static.quickTest.optUser"))}</option><option value="device" ${state.quickTest.targetType === "device" ? "selected" : ""}>${esc(t("static.quickTest.optDevice"))}</option><option value="topic" ${state.quickTest.targetType === "topic" ? "selected" : ""}>${esc(t("static.quickTest.optTopic"))}</option><option value="broadcast" ${state.quickTest.targetType === "broadcast" ? "selected" : ""}>${esc(t("static.quickTest.optBroadcast"))}</option></select></div>` +
-        `<div><label class="field-label">${esc(t("static.quickTest.targetLabel"))}</label><input id="qt-target" class="shadcn-input mono" value="${esc(state.quickTest.target)}" /></div>` +
+        `<div><label class="field-label" for="qt-type">${esc(t("common.targetType"))}</label><select id="qt-type" class="shadcn-select"><option value="user" ${state.quickTest.targetType === "user" ? "selected" : ""}>${esc(t("static.quickTest.optUser"))}</option><option value="device" ${state.quickTest.targetType === "device" ? "selected" : ""}>${esc(t("static.quickTest.optDevice"))}</option><option value="topic" ${state.quickTest.targetType === "topic" ? "selected" : ""}>${esc(t("static.quickTest.optTopic"))}</option><option value="broadcast" ${state.quickTest.targetType === "broadcast" ? "selected" : ""}>${esc(t("static.quickTest.optBroadcast"))}</option></select></div>` +
+        `<div><label class="field-label" for="qt-target">${esc(t("static.quickTest.targetLabel"))}</label><input id="qt-target" class="shadcn-input mono" value="${esc(state.quickTest.target)}" /></div>` +
         "</div>" +
-        `<div><label class="field-label">${esc(t("common.title"))}</label><input id="qt-title" class="shadcn-input" value="${esc(state.quickTest.title)}" /></div>` +
-        `<div><label class="field-label">${esc(t("common.body"))}</label><input id="qt-body" class="shadcn-input" value="${esc(state.quickTest.body)}" /></div>` +
+        `<div><label class="field-label" for="qt-title">${esc(t("common.title"))}</label><input id="qt-title" class="shadcn-input" value="${esc(state.quickTest.title)}" /></div>` +
+        `<div><label class="field-label" for="qt-body">${esc(t("common.body"))}</label><input id="qt-body" class="shadcn-input" value="${esc(state.quickTest.body)}" /></div>` +
+        "</form>" +
         (state.quickTest.lastResult ? `<pre class="code-block code-block-soft">${esc(JSON.stringify(state.quickTest.lastResult, null, 2))}</pre>` : ""),
       footerHtml:
         `<button type="button" id="qt-cancel" class="shadcn-btn-outline btn-xs">${esc(t("common.close"))}</button>` +
-        `<button type="button" id="qt-send" class="shadcn-btn-primary btn-xs">${esc(t("static.quickTest.sendBtn"))}</button>`,
+        `<button type="submit" form="qt-form" id="qt-send" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("static.quickTest.sendBtn"))}</span></button>`,
       onMount: () => {
         document.getElementById("qt-cancel").addEventListener("click", UI.closeModal);
-        document.getElementById("qt-send").addEventListener("click", async () => {
+        document.getElementById("qt-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
           const tt = document.getElementById("qt-type").value;
           const tg = document.getElementById("qt-target").value.trim();
           const title = document.getElementById("qt-title").value;
@@ -960,6 +1092,8 @@
           if (tt === "user") req.user_ids = [tg];
           if (tt === "device") req.device_ids = [tg];
           if (tt === "topic") req.topic = tg;
+          const btn = document.getElementById("qt-send");
+          UI.setButtonLoading(btn, true);
           try {
             const res = await signedFetch("POST", "/v1/push", req);
             state.quickTest.lastResult = res;
@@ -967,6 +1101,7 @@
             UI.toast(t("static.quickTest.acceptedToast"), `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
             await refreshData();
           } catch (err) {
+            UI.setButtonLoading(btn, false);
             UI.toast(t("static.quickTest.failedToast"), err.message, "error");
           }
         });
@@ -974,87 +1109,311 @@
     });
   }
 
+  function openRegisterDeviceModal() {
+    UI.openModal({
+      title: t("static.devices.regTitle"),
+      bodyHtml:
+        '<form id="rd-form" class="stack-md" novalidate>' +
+        '<div class="form-grid-2">' +
+        `<div><label class="field-label" for="rd-id">${esc(t("common.device"))}</label><input id="rd-id" class="shadcn-input mono" placeholder="dev-ios-1" required /></div>` +
+        `<div><label class="field-label" for="rd-user">${esc(t("common.user"))}</label><input id="rd-user" class="shadcn-input mono" placeholder="user-1" /></div>` +
+        `<div><label class="field-label" for="rd-plat">${esc(t("common.platform"))}</label><select id="rd-plat" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>` +
+        `<div><label class="field-label" for="rd-vendor">${esc(t("common.vendor"))}</label><select id="rd-vendor" class="shadcn-select"><option value="none">none</option><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option></select></div>` +
+        "</div>" +
+        `<div><label class="field-label" for="rd-tok">${esc(t("static.devices.pushTokenOpt"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="rd-tok" class="shadcn-input mono" /></div>` +
+        `<div><label class="field-label" for="rd-tags">${esc(t("static.devices.tagsComma"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>` +
+        "</form>",
+      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="rd-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.register"))}</span></button>`,
+      onMount: () => {
+        const idEl = document.getElementById("rd-id");
+        const checkId = UI.validateField(idEl, (v) => v.trim().length > 0, t("common.requiredField"));
+        document.getElementById("m-c").addEventListener("click", UI.closeModal);
+        document.getElementById("rd-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (!checkId()) return idEl.focus();
+          const btn = document.getElementById("m-s");
+          UI.setButtonLoading(btn, true);
+          try {
+            await signedFetch("POST", "/v1/devices", {
+              device_id: idEl.value.trim(),
+              user_id: document.getElementById("rd-user").value.trim(),
+              platform: document.getElementById("rd-plat").value,
+              vendor: document.getElementById("rd-vendor").value,
+              push_token: document.getElementById("rd-tok").value.trim(),
+              tags: splitCSV(document.getElementById("rd-tags").value),
+            });
+            UI.closeModal();
+            UI.toast(t("static.devices.regToast"), t("static.devices.regDesc"));
+            await refreshData();
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("static.devices.regFailed"), err.message, "error");
+          }
+        });
+      },
+    });
+  }
+
+  function showJsonModal(title, jsonStr) {
+    UI.openModal({
+      title,
+      wide: true,
+      bodyHtml: `<pre class="code-block code-block-soft">${esc(jsonStr)}</pre>`,
+      footerHtml: `<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">${esc(t("common.copyJson"))}</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+      onMount: () => {
+        document.getElementById("m-cp").addEventListener("click", () => UI.copyText(jsonStr));
+        document.getElementById("m-ok").addEventListener("click", UI.closeModal);
+      },
+    });
+  }
+
+  function bindCampaignRowActions() {
+    document.querySelectorAll('[data-jump="compose"]').forEach((b) =>
+      b.addEventListener("click", () => setView("compose"))
+    );
+    const clr = document.getElementById("btn-clear-cmp-filters");
+    if (clr) clr.addEventListener("click", () => {
+      state.campaignSearch = "";
+      state.campaignStatusFilter = "All";
+      renderViewContent();
+    });
+    UI.bindClickableRows(document, "tr[data-inspect-task]", (row) => openInspectTaskModal(row.getAttribute("data-inspect-task")));
+    document.querySelectorAll("button[data-inspect-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openInspectTaskModal(b.getAttribute("data-inspect-task"));
+      })
+    );
+    document.querySelectorAll("[data-dup-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
+        if (!task) return;
+        const p = UI.parseJSONSafe(task.payload, {});
+        state.composer.title = p.title || "";
+        state.composer.body = p.body || "";
+        state.composer.deepLink = p.deep_link || "";
+        state.composer.targetType = task.target_type || "user";
+        state.composer.qos = Number(task.qos || 0);
+        setView("compose");
+        UI.toast(t("static.campaigns.dupToast"), t("static.campaigns.dupDesc"));
+      })
+    );
+    document.querySelectorAll("[data-cancel-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = b.getAttribute("data-cancel-task");
+        UI.confirm({
+          title: t("confirm.cancelTaskTitle", { id }),
+          description: t("confirm.cancelTaskDesc"),
+          confirmLabel: t("common.cancel"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              const res = await signedFetch("POST", `/v1/tasks/${encodeURIComponent(id)}/cancel`, {});
+              UI.toast(res.cancelled ? t("static.campaigns.cancelledToast") : t("static.campaigns.alreadyCompletedToast"), `task_id=${id}`);
+              await refreshData();
+            } catch (err) {
+              UI.toast(t("static.campaigns.cancelFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
+      })
+    );
+  }
+
+  function updateCampaignsTable() {
+    const tbody = document.getElementById("campaigns-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = renderCampaignRows();
+    bindCampaignRowActions();
+  }
+
+  function bindDeviceRowActions() {
+    document.querySelectorAll("[data-open-reg-dev]").forEach((b) =>
+      b.addEventListener("click", openRegisterDeviceModal)
+    );
+    const clr = document.getElementById("btn-clear-dev-filters");
+    if (clr) clr.addEventListener("click", () => {
+      state.deviceSearch = "";
+      state.devicePlatformFilter = "All";
+      state.deviceVendorFilter = "All";
+      renderViewContent();
+    });
+    document.querySelectorAll("[data-test-dev]").forEach((b) =>
+      b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev"), "device"))
+    );
+    document.querySelectorAll("[data-copy-dev]").forEach((b) =>
+      b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("static.devices.copiedToast")))
+    );
+    document.querySelectorAll("[data-tags-dev]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const id = b.getAttribute("data-tags-dev");
+        const d = state.devices.find((x) => x.device_id === id);
+        UI.openModal({
+          title: t("static.devices.editTagsTitle", { id }),
+          bodyHtml: `<form id="et-form"><label class="field-label" for="et-tags">${esc(t("static.devices.tagsComma"))}</label><input id="et-tags" class="shadcn-input mono" value="${esc((d?.tags || []).join(", "))}" /></form>`,
+          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="et-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("static.devices.saveTagsBtn"))}</span></button>`,
+          onMount: () => {
+            document.getElementById("m-c").addEventListener("click", UI.closeModal);
+            document.getElementById("et-form").addEventListener("submit", async (e) => {
+              e.preventDefault();
+              const btn = document.getElementById("m-s");
+              UI.setButtonLoading(btn, true);
+              try {
+                await signedFetch("PUT", `/v1/devices/${encodeURIComponent(id)}/tags`, { tags: splitCSV(document.getElementById("et-tags").value) });
+                UI.closeModal();
+                UI.toast(t("static.devices.tagsUpdatedToast"), id);
+                await refreshData();
+              } catch (err) {
+                UI.setButtonLoading(btn, false);
+                UI.toast(t("static.devices.tagsFailed"), err.message, "error");
+              }
+            });
+          },
+        });
+      })
+    );
+    document.querySelectorAll("[data-del-dev]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const id = b.getAttribute("data-del-dev");
+        UI.confirm({
+          title: t("confirm.deleteDeviceTitle", { id }),
+          description: t("confirm.deleteDeviceDesc"),
+          confirmLabel: t("common.delete"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              await signedFetch("DELETE", `/v1/devices/${encodeURIComponent(id)}`);
+              UI.toast(t("static.devices.deletedToast"), id);
+              await refreshData();
+            } catch (err) {
+              UI.toast(t("static.devices.deleteFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
+      })
+    );
+  }
+
+  function updateDevicesTable() {
+    const tbody = document.getElementById("devices-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = renderDeviceRows();
+    bindDeviceRowActions();
+  }
+
+  function bindTemplateCardActions() {
+    const clr = document.getElementById("btn-clear-tpl-search");
+    if (clr) clr.addEventListener("click", () => {
+      state.templateSearch = "";
+      const inp = document.getElementById("inp-tpl-search");
+      if (inp) { inp.value = ""; inp.focus(); }
+      updateTemplatesGrid();
+    });
+    document.querySelectorAll("[data-use-tpl]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const tpl = state.templates.find((x) => x.template_code === b.getAttribute("data-use-tpl"));
+        if (!tpl) return;
+        state.composer.templateCode = tpl.template_code;
+        state.composer.title = tpl.title_tpl;
+        state.composer.body = tpl.body_tpl;
+        setView("compose");
+        UI.toast(t("static.templates.loadedToast"), tpl.template_code);
+      })
+    );
+    document.querySelectorAll("[data-del-tpl]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const code = b.getAttribute("data-del-tpl");
+        const idx = state.templates.findIndex((x) => x.template_code === code);
+        if (idx < 0) return;
+        const removed = state.templates[idx];
+        state.templates = state.templates.filter((x) => x.template_code !== code);
+        saveJson(TPL_KEY, state.templates);
+        updateTemplatesGrid();
+        UI.toast(t("common.deletedUndo"), code, {
+          action: {
+            label: t("common.undo"),
+            onClick: () => {
+              state.templates.splice(idx, 0, removed);
+              saveJson(TPL_KEY, state.templates);
+              if (state.activeView === "templates") updateTemplatesGrid();
+            },
+          },
+        });
+      })
+    );
+  }
+
+  function updateTemplatesGrid() {
+    const grid = document.getElementById("templates-grid");
+    if (!grid) return;
+    grid.innerHTML = renderTemplateCards();
+    bindTemplateCardActions();
+  }
+
   // ---------- Event Binding ----------
   function bindView() {
+    UI.bindTabKeyboard(document.getElementById("view-root"));
+
+    const retryBtn = document.getElementById("btn-retry-load");
+    if (retryBtn) retryBtn.addEventListener("click", async () => { await refreshData(); await loadAggregateFunnel(); renderViewContent(); });
+
     document.querySelectorAll("[data-jump]").forEach((b) =>
-      b.addEventListener("click", () => { state.activeView = b.getAttribute("data-jump"); renderAll(); })
+      b.addEventListener("click", () => setView(b.getAttribute("data-jump")))
     );
 
     if (state.activeView === "overview") {
       document.querySelectorAll("[data-ov-chart]").forEach((b) =>
-        b.addEventListener("click", () => { state.overviewChart = b.getAttribute("data-ov-chart"); renderAll(); })
+        b.addEventListener("click", () => { state.overviewChart = b.getAttribute("data-ov-chart"); renderViewContent(); })
+      );
+      document.querySelectorAll("button.list-row[data-inspect-task]").forEach((b) =>
+        b.addEventListener("click", () => openInspectTaskModal(b.getAttribute("data-inspect-task")))
       );
       const rf = document.getElementById("btn-refresh-ov");
-      if (rf) rf.addEventListener("click", async () => { await refreshData(); await loadAggregateFunnel(); renderAll(); });
+      if (rf) rf.addEventListener("click", async () => { await refreshData(); await loadAggregateFunnel(); renderViewContent(); });
       drawOverviewChart();
     }
 
     if (state.activeView === "campaigns") {
       const s = document.getElementById("inp-cmp-search");
-      if (s) s.addEventListener("input", (e) => { state.campaignSearch = e.target.value; renderAll(); restoreFocus("inp-cmp-search", e.target.value.length); });
+      if (s) s.addEventListener("input", (e) => {
+        state.campaignSearch = e.target.value;
+        updateCampaignsTable();
+      });
       document.querySelectorAll("[data-cmp-filter]").forEach((b) =>
-        b.addEventListener("click", () => { state.campaignStatusFilter = b.getAttribute("data-cmp-filter"); renderAll(); })
+        b.addEventListener("click", () => { state.campaignStatusFilter = b.getAttribute("data-cmp-filter"); renderViewContent(); })
       );
       const rf = document.getElementById("btn-refresh-tasks");
       if (rf) rf.addEventListener("click", () => refreshData());
-      document.querySelectorAll("[data-inspect-task]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-inspect-task");
-          const task = state.tasks.find((x) => String(x.task_id) === id);
-          let funnel = {};
-          try { funnel = (await signedFetch("GET", `/v1/tasks/${encodeURIComponent(id)}/stats`)).funnel || {}; } catch (_) {}
-          UI.openModal({
-            title: t("static.campaigns.inspectTitle", { id }),
-            wide: true,
-            bodyHtml:
-              '<div class="kpi-grid">' +
-              ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
-                `<div class="shadcn-card card-pad-sm"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="kpi-value">${fmt(funnel[k] || 0)}</div></div>`
-              ).join("") +
-              "</div>" +
-              `<div class="text-xs text-muted">${esc(t("static.campaigns.inspectSummary", { clicked: fmt(funnel.clicked || 0), failed: fmt(funnel.failed || 0), revoked: fmt(funnel.revoked || 0) }))}</div>` +
-              `<pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
-            footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
-            onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
-          });
-        })
-      );
-      document.querySelectorAll("[data-dup-task]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
-          if (!task) return;
-          const p = UI.parseJSONSafe(task.payload, {});
-          state.composer.title = p.title || "";
-          state.composer.body = p.body || "";
-          state.composer.deepLink = p.deep_link || "";
-          state.composer.targetType = task.target_type || "user";
-          state.composer.qos = Number(task.qos || 0);
-          state.activeView = "compose";
-          renderAll();
-          UI.toast(t("static.campaigns.dupToast"), t("static.campaigns.dupDesc"));
-        })
-      );
-      document.querySelectorAll("[data-cancel-task]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-cancel-task");
-          try {
-            const res = await signedFetch("POST", `/v1/tasks/${encodeURIComponent(id)}/cancel`, {});
-            UI.toast(res.cancelled ? t("static.campaigns.cancelledToast") : t("static.campaigns.alreadyCompletedToast"), `task_id=${id}`);
-            await refreshData();
-          } catch (err) { UI.toast(t("static.campaigns.cancelFailed"), err.message, "error"); }
-        })
-      );
+      bindCampaignRowActions();
     }
 
     if (state.activeView === "audiences") {
       document.querySelectorAll("[data-aud-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.audienceTab = b.getAttribute("data-aud-tab"); renderAll(); })
+        b.addEventListener("click", () => { state.audienceTab = b.getAttribute("data-aud-tab"); renderViewContent(); })
       );
       document.querySelectorAll("[data-del-seg]").forEach((b) =>
         b.addEventListener("click", () => {
-          state.segments = state.segments.filter((s) => s.id !== b.getAttribute("data-del-seg"));
+          const id = b.getAttribute("data-del-seg");
+          const idx = state.segments.findIndex((s) => s.id === id);
+          if (idx < 0) return;
+          const removed = state.segments[idx];
+          state.segments = state.segments.filter((s) => s.id !== id);
           saveJson(SEG_KEY, state.segments);
-          renderAll();
+          renderViewContent();
+          UI.toast(t("common.deletedUndo"), removed.name, {
+            action: {
+              label: t("common.undo"),
+              onClick: () => {
+                state.segments.splice(idx, 0, removed);
+                saveJson(SEG_KEY, state.segments);
+                if (state.activeView === "audiences") renderViewContent();
+              },
+            },
+          });
         })
       );
       document.querySelectorAll("[data-target-seg]").forEach((b) =>
@@ -1065,16 +1424,14 @@
           state.composer.tagAll = s.all.join(", ");
           state.composer.tagAny = s.any.join(", ");
           state.composer.tagNot = s.not.join(", ");
-          state.activeView = "compose";
-          renderAll();
+          setView("compose");
         })
       );
       document.querySelectorAll("[data-send-topic]").forEach((b) =>
         b.addEventListener("click", () => {
           state.composer.targetType = "topic";
           state.composer.topic = b.getAttribute("data-send-topic");
-          state.activeView = "compose";
-          renderAll();
+          setView("compose");
         })
       );
       document.querySelectorAll("[data-unsub-topic]").forEach((b) =>
@@ -1082,16 +1439,25 @@
           const tp = b.getAttribute("data-unsub-topic");
           UI.openModal({
             title: t("static.audiences.unsubTitle", { topic: tp }),
-            bodyHtml: `<div><label class="field-label">${esc(t("common.user"))}</label><input id="unsub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-go" class="shadcn-btn-primary btn-xs">${esc(t("common.unsubscribe"))}</button>`,
+            bodyHtml: `<form id="unsub-form"><label class="field-label" for="unsub-u">${esc(t("common.user"))}</label><input id="unsub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" required /></form>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="unsub-form" id="m-go" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.unsubscribe"))}</span></button>`,
             onMount: () => {
+              const uEl = document.getElementById("unsub-u");
+              const checkU = UI.validateField(uEl, (v) => v.trim().length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-go").addEventListener("click", async () => {
+              document.getElementById("unsub-form").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!checkU()) return uEl.focus();
+                const btn = document.getElementById("m-go");
+                UI.setButtonLoading(btn, true);
                 try {
-                  await signedFetch("POST", "/v1/topics/unsubscribe", { user_id: document.getElementById("unsub-u").value.trim(), topics: [tp] });
+                  await signedFetch("POST", "/v1/topics/unsubscribe", { user_id: uEl.value.trim(), topics: [tp] });
                   UI.closeModal();
                   UI.toast(t("static.audiences.unsubToast"), t("static.audiences.unsubDesc", { topic: tp }));
-                } catch (err) { UI.toast(t("static.audiences.unsubFailed"), err.message, "error"); }
+                } catch (err) {
+                  UI.setButtonLoading(btn, false);
+                  UI.toast(t("static.audiences.unsubFailed"), err.message, "error");
+                }
               });
             },
           });
@@ -1103,16 +1469,21 @@
           UI.openModal({
             title: t("static.audiences.createSegTitle"),
             bodyHtml:
-              `<div><label class="field-label">${esc(t("static.audiences.segNameLabel"))}</label><input id="ns-name" class="shadcn-input" placeholder="${esc(t("static.audiences.segNamePlaceholder"))}" /></div>` +
-              `<div><label class="field-label">${esc(t("static.audiences.segAllLabel"))}</label><input id="ns-all" class="shadcn-input mono" placeholder="vip, pro" /></div>` +
-              `<div><label class="field-label">${esc(t("static.audiences.segAnyLabel"))}</label><input id="ns-any" class="shadcn-input mono" placeholder="ios, android" /></div>` +
-              `<div><label class="field-label">${esc(t("static.audiences.segNotLabel"))}</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.audiences.saveSegBtn"))}</button>`,
+              '<form id="ns-form" class="stack-md" novalidate>' +
+              `<div><label class="field-label" for="ns-name">${esc(t("static.audiences.segNameLabel"))}</label><input id="ns-name" class="shadcn-input" placeholder="${esc(t("static.audiences.segNamePlaceholder"))}" required /></div>` +
+              `<div><label class="field-label" for="ns-all">${esc(t("static.audiences.segAllLabel"))}</label><input id="ns-all" class="shadcn-input mono" placeholder="vip, pro" /></div>` +
+              `<div><label class="field-label" for="ns-any">${esc(t("static.audiences.segAnyLabel"))}</label><input id="ns-any" class="shadcn-input mono" placeholder="ios, android" /></div>` +
+              `<div><label class="field-label" for="ns-not">${esc(t("static.audiences.segNotLabel"))}</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>` +
+              "</form>",
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="ns-form" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.audiences.saveSegBtn"))}</button>`,
             onMount: () => {
+              const nameEl = document.getElementById("ns-name");
+              const checkName = UI.validateField(nameEl, (v) => v.trim().length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", () => {
-                const name = document.getElementById("ns-name").value.trim();
-                if (!name) return;
+              document.getElementById("ns-form").addEventListener("submit", (e) => {
+                e.preventDefault();
+                if (!checkName()) return nameEl.focus();
+                const name = nameEl.value.trim();
                 state.segments.unshift({
                   id: "seg_" + Date.now(),
                   name,
@@ -1122,7 +1493,7 @@
                 });
                 saveJson(SEG_KEY, state.segments);
                 UI.closeModal();
-                renderAll();
+                renderViewContent();
                 UI.toast(t("static.audiences.segSavedToast"), name);
               });
             },
@@ -1131,23 +1502,36 @@
           UI.openModal({
             title: t("static.audiences.subTitle"),
             bodyHtml:
-              `<div><label class="field-label">${esc(t("common.user"))}</label><input id="sub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" /></div>` +
-              `<div><label class="field-label">${esc(t("static.audiences.topicsLabel"))}</label><input id="sub-t" class="shadcn-input mono" placeholder="order-updates, alerts" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.subscribe"))}</button>`,
+              '<form id="sub-form" class="stack-md" novalidate>' +
+              `<div><label class="field-label" for="sub-u">${esc(t("common.user"))}</label><input id="sub-u" class="shadcn-input mono" value="${esc(state.cfg.wsUser)}" required /></div>` +
+              `<div><label class="field-label" for="sub-t">${esc(t("static.audiences.topicsLabel"))}</label><input id="sub-t" class="shadcn-input mono" placeholder="order-updates, alerts" required /></div>` +
+              "</form>",
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="sub-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.subscribe"))}</span></button>`,
             onMount: () => {
+              const uEl = document.getElementById("sub-u");
+              const tEl = document.getElementById("sub-t");
+              const checkU = UI.validateField(uEl, (v) => v.trim().length > 0, t("common.requiredField"));
+              const checkT = UI.validateField(tEl, (v) => splitCSV(v).length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", async () => {
-                const userId = document.getElementById("sub-u").value.trim();
-                const topics = splitCSV(document.getElementById("sub-t").value);
-                if (!userId || !topics.length) return;
+              document.getElementById("sub-form").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!checkU()) return uEl.focus();
+                if (!checkT()) return tEl.focus();
+                const userId = uEl.value.trim();
+                const topics = splitCSV(tEl.value);
+                const btn = document.getElementById("m-s");
+                UI.setButtonLoading(btn, true);
                 try {
                   await signedFetch("POST", "/v1/topics/subscribe", { user_id: userId, topics });
                   topics.forEach((tp) => { if (!state.topics.includes(tp)) state.topics.unshift(tp); });
                   saveJson(TOPIC_KEY, state.topics);
                   UI.closeModal();
-                  renderAll();
+                  renderViewContent();
                   UI.toast(t("static.audiences.subToast"), `${userId} → ${topics.join(", ")}`);
-                } catch (err) { UI.toast(t("static.audiences.subFailed"), err.message, "error"); }
+                } catch (err) {
+                  UI.setButtonLoading(btn, false);
+                  UI.toast(t("static.audiences.subFailed"), err.message, "error");
+                }
               });
             },
           });
@@ -1157,130 +1541,60 @@
 
     if (state.activeView === "devices") {
       const ds = document.getElementById("inp-dev-search");
-      if (ds) ds.addEventListener("input", (e) => { state.deviceSearch = e.target.value; renderAll(); restoreFocus("inp-dev-search", e.target.value.length); });
+      if (ds) ds.addEventListener("input", (e) => {
+        state.deviceSearch = e.target.value;
+        updateDevicesTable();
+      });
       const sp = document.getElementById("sel-dev-plat");
-      if (sp) sp.addEventListener("change", (e) => { state.devicePlatformFilter = e.target.value; renderAll(); });
+      if (sp) sp.addEventListener("change", (e) => { state.devicePlatformFilter = e.target.value; updateDevicesTable(); });
       const sv = document.getElementById("sel-dev-vendor");
-      if (sv) sv.addEventListener("change", (e) => { state.deviceVendorFilter = e.target.value; renderAll(); });
+      if (sv) sv.addEventListener("change", (e) => { state.deviceVendorFilter = e.target.value; updateDevicesTable(); });
       const rf = document.getElementById("btn-refresh-devs");
       if (rf) rf.addEventListener("click", () => refreshData());
       const reg = document.getElementById("btn-reg-dev");
-      if (reg) reg.addEventListener("click", () => {
-        UI.openModal({
-          title: t("static.devices.regTitle"),
-          bodyHtml:
-            '<div class="form-grid-2">' +
-            `<div><label class="field-label">${esc(t("common.device"))}</label><input id="rd-id" class="shadcn-input mono" placeholder="dev-ios-1" /></div>` +
-            `<div><label class="field-label">${esc(t("common.user"))}</label><input id="rd-user" class="shadcn-input mono" placeholder="user-1" /></div>` +
-            `<div><label class="field-label">${esc(t("common.platform"))}</label><select id="rd-plat" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>` +
-            `<div><label class="field-label">${esc(t("common.vendor"))}</label><select id="rd-vendor" class="shadcn-select"><option value="none">none</option><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option></select></div>` +
-            "</div>" +
-            `<div><label class="field-label">${esc(t("static.devices.pushTokenOpt"))}</label><input id="rd-tok" class="shadcn-input mono" /></div>` +
-            `<div><label class="field-label">${esc(t("static.devices.tagsComma"))}</label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>`,
-          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.register"))}</button>`,
-          onMount: () => {
-            document.getElementById("m-c").addEventListener("click", UI.closeModal);
-            document.getElementById("m-s").addEventListener("click", async () => {
-              try {
-                await signedFetch("POST", "/v1/devices", {
-                  device_id: document.getElementById("rd-id").value.trim(),
-                  user_id: document.getElementById("rd-user").value.trim(),
-                  platform: document.getElementById("rd-plat").value,
-                  vendor: document.getElementById("rd-vendor").value,
-                  push_token: document.getElementById("rd-tok").value.trim(),
-                  tags: splitCSV(document.getElementById("rd-tags").value),
-                });
-                UI.closeModal();
-                UI.toast(t("static.devices.regToast"), t("static.devices.regDesc"));
-                await refreshData();
-              } catch (err) { UI.toast(t("static.devices.regFailed"), err.message, "error"); }
-            });
-          },
-        });
-      });
-      document.querySelectorAll("[data-test-dev]").forEach((b) =>
-        b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev"), "device"))
-      );
-      document.querySelectorAll("[data-copy-dev]").forEach((b) =>
-        b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("static.devices.copiedToast")))
-      );
-      document.querySelectorAll("[data-tags-dev]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const id = b.getAttribute("data-tags-dev");
-          const d = state.devices.find((x) => x.device_id === id);
-          UI.openModal({
-            title: t("static.devices.editTagsTitle", { id }),
-            bodyHtml: `<div><label class="field-label">${esc(t("static.devices.tagsComma"))}</label><input id="et-tags" class="shadcn-input mono" value="${esc((d?.tags || []).join(", "))}" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.devices.saveTagsBtn"))}</button>`,
-            onMount: () => {
-              document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", async () => {
-                try {
-                  await signedFetch("PUT", `/v1/devices/${encodeURIComponent(id)}/tags`, { tags: splitCSV(document.getElementById("et-tags").value) });
-                  UI.closeModal();
-                  UI.toast(t("static.devices.tagsUpdatedToast"), id);
-                  await refreshData();
-                } catch (err) { UI.toast(t("static.devices.tagsFailed"), err.message, "error"); }
-              });
-            },
-          });
-        })
-      );
-      document.querySelectorAll("[data-del-dev]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-del-dev");
-          try {
-            await signedFetch("DELETE", `/v1/devices/${encodeURIComponent(id)}`);
-            UI.toast(t("static.devices.deletedToast"), id);
-            await refreshData();
-          } catch (err) { UI.toast(t("static.devices.deleteFailed"), err.message, "error"); }
-        })
-      );
+      if (reg) reg.addEventListener("click", openRegisterDeviceModal);
+      bindDeviceRowActions();
     }
 
     if (state.activeView === "templates") {
       const s = document.getElementById("inp-tpl-search");
-      if (s) s.addEventListener("input", (e) => { state.templateSearch = e.target.value; renderAll(); restoreFocus("inp-tpl-search", e.target.value.length); });
-      document.querySelectorAll("[data-use-tpl]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const tpl = state.templates.find((x) => x.template_code === b.getAttribute("data-use-tpl"));
-          if (!tpl) return;
-          state.composer.templateCode = tpl.template_code;
-          state.composer.title = tpl.title_tpl;
-          state.composer.body = tpl.body_tpl;
-          state.activeView = "compose";
-          renderAll();
-          UI.toast(t("static.templates.loadedToast"), tpl.template_code);
-        })
-      );
-      document.querySelectorAll("[data-del-tpl]").forEach((b) =>
-        b.addEventListener("click", () => {
-          state.templates = state.templates.filter((x) => x.template_code !== b.getAttribute("data-del-tpl"));
-          saveJson(TPL_KEY, state.templates);
-          renderAll();
-        })
-      );
+      if (s) s.addEventListener("input", (e) => {
+        state.templateSearch = e.target.value;
+        updateTemplatesGrid();
+      });
+      bindTemplateCardActions();
       const nt = document.getElementById("btn-new-tpl");
       if (nt) nt.addEventListener("click", () => {
         UI.openModal({
           title: t("static.templates.modalTitle"),
           bodyHtml:
+            '<form id="nt-form" class="stack-md" novalidate>' +
             '<div class="form-grid-2">' +
-            `<div><label class="field-label">${esc(t("static.templates.codeLabel"))}</label><input id="nt-code" class="shadcn-input mono" placeholder="promo_drop" /></div>` +
-            `<div><label class="field-label">${esc(t("common.locale"))}</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div>` +
+            `<div><label class="field-label" for="nt-code">${esc(t("static.templates.codeLabel"))}</label><input id="nt-code" class="shadcn-input mono" placeholder="promo_drop" required /></div>` +
+            `<div><label class="field-label" for="nt-loc">${esc(t("common.locale"))}</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div>` +
             "</div>" +
-            `<div><label class="field-label">${esc(t("static.templates.titleLabel"))}</label><input id="nt-title" class="shadcn-input" placeholder="Hello {{name}}" /></div>` +
-            `<div><label class="field-label">${esc(t("static.templates.bodyLabel"))}</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>`,
-          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("static.templates.upsertBtn"))}</button>`,
+            `<div><label class="field-label" for="nt-title">${esc(t("static.templates.titleLabel"))}</label><input id="nt-title" class="shadcn-input" placeholder="Hello {{name}}" required /></div>` +
+            `<div><label class="field-label" for="nt-body">${esc(t("static.templates.bodyLabel"))}</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>` +
+            "</form>",
+          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="nt-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("static.templates.upsertBtn"))}</span></button>`,
           onMount: () => {
+            const codeEl = document.getElementById("nt-code");
+            const titleEl = document.getElementById("nt-title");
+            const checkCode = UI.validateField(codeEl, (v) => v.trim().length > 0, t("common.requiredField"));
+            const checkTitle = UI.validateField(titleEl, (v) => v.trim().length > 0, t("common.requiredField"));
             document.getElementById("m-c").addEventListener("click", UI.closeModal);
-            document.getElementById("m-s").addEventListener("click", async () => {
+            document.getElementById("nt-form").addEventListener("submit", async (e) => {
+              e.preventDefault();
+              if (!checkCode()) return codeEl.focus();
+              if (!checkTitle()) return titleEl.focus();
               const body = {
-                template_code: document.getElementById("nt-code").value.trim(),
+                template_code: codeEl.value.trim(),
                 locale: document.getElementById("nt-loc").value.trim() || "en-US",
-                title_tpl: document.getElementById("nt-title").value,
+                title_tpl: titleEl.value,
                 body_tpl: document.getElementById("nt-body").value,
               };
+              const btn = document.getElementById("m-s");
+              UI.setButtonLoading(btn, true);
               try {
                 const res = await signedFetch("POST", "/v1/templates", body);
                 state.templates = [Object.assign({}, body, { version: res.version || 1 })].concat(
@@ -1288,9 +1602,12 @@
                 );
                 saveJson(TPL_KEY, state.templates);
                 UI.closeModal();
-                renderAll();
+                renderViewContent();
                 UI.toast(t("static.templates.savedToast"), `${body.template_code} v${res.version || 1}`);
-              } catch (err) { UI.toast(t("static.templates.errorToast"), err.message, "error"); }
+              } catch (err) {
+                UI.setButtonLoading(btn, false);
+                UI.toast(t("static.templates.errorToast"), err.message, "error");
+              }
             });
           },
         });
@@ -1299,20 +1616,26 @@
 
     if (state.activeView === "receipts") {
       document.querySelectorAll("[data-rcpt-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.receiptsTab = b.getAttribute("data-rcpt-tab"); renderAll(); })
+        b.addEventListener("click", () => { state.receiptsTab = b.getAttribute("data-rcpt-tab"); renderViewContent(); })
       );
       const tid = document.getElementById("inp-trace-id");
       if (tid) tid.addEventListener("input", (e) => { state.traceMsgId = e.target.value; });
-      const go = document.getElementById("btn-trace-go");
-      if (go) go.addEventListener("click", async () => {
+      const traceForm = document.getElementById("trace-form");
+      if (traceForm) traceForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
         const id = state.traceMsgId.trim();
-        if (!id) return;
+        if (!id) return tid && tid.focus();
+        const btn = document.getElementById("btn-trace-go");
+        UI.setButtonLoading(btn, true);
         try {
           const res = await signedFetch("GET", `/v1/messages/${encodeURIComponent(id)}/trace`);
           state.traceEvents = res.events || [];
-          renderAll();
+          renderViewContent();
           UI.toast(t("static.receipts.traceLoaded"), t("static.receipts.traceLoadedDesc", { count: state.traceEvents.length }));
-        } catch (err) { UI.toast(t("static.receipts.traceFailed"), err.message, "error"); }
+        } catch (err) {
+          UI.setButtonLoading(btn, false);
+          UI.toast(t("static.receipts.traceFailed"), err.message, "error");
+        }
       });
       const sendRcpt = async (eventType) => {
         const id = state.traceMsgId.trim();
@@ -1327,26 +1650,44 @@
       const bc = document.getElementById("btn-report-clicked");
       if (bc) bc.addEventListener("click", () => sendRcpt("clicked"));
       const rv = document.getElementById("btn-revoke-msg");
-      if (rv) rv.addEventListener("click", async () => {
+      if (rv) rv.addEventListener("click", () => {
         const id = state.traceMsgId.trim();
-        if (!id) return;
-        try {
-          await signedFetch("POST", "/v1/push/revoke", { msg_id: id, reason: "console_revoke" });
-          UI.toast(t("static.receipts.revokedToast"), id);
-        } catch (err) { UI.toast(t("static.receipts.revokeFailed"), err.message, "error"); }
+        if (!id) return UI.toast(t("static.receipts.msgIdRequired"), t("static.receipts.msgIdRequiredDesc"), "error");
+        UI.confirm({
+          title: t("confirm.revokeMsgTitle", { id }),
+          description: t("confirm.revokeMsgDesc"),
+          confirmLabel: t("static.receipts.revokeBtn"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              await signedFetch("POST", "/v1/push/revoke", { msg_id: id, reason: "console_revoke" });
+              UI.toast(t("static.receipts.revokedToast"), id);
+            } catch (err) {
+              UI.toast(t("static.receipts.revokeFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
       });
       const cc = document.getElementById("btn-clear-captured");
-      if (cc) cc.addEventListener("click", () => { state.capturedEvents = []; renderAll(); });
-      document.querySelectorAll("[data-trace-json]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const j = JSON.stringify(state.traceEvents[Number(b.getAttribute("data-trace-json"))], null, 2);
-          showJsonModal(t("static.receipts.traceEventTitle"), j);
+      if (cc) cc.addEventListener("click", () => { state.capturedEvents = []; renderViewContent(); });
+
+      UI.bindClickableRows(document, "tr[data-trace-json]", (row) => {
+        showJsonModal(t("static.receipts.traceEventTitle"), JSON.stringify(state.traceEvents[Number(row.getAttribute("data-trace-json"))], null, 2));
+      });
+      document.querySelectorAll("button[data-trace-json]").forEach((b) =>
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          showJsonModal(t("static.receipts.traceEventTitle"), JSON.stringify(state.traceEvents[Number(b.getAttribute("data-trace-json"))], null, 2));
         })
       );
-      document.querySelectorAll("[data-cap-json]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const j = JSON.stringify(state.capturedEvents[Number(b.getAttribute("data-cap-json"))], null, 2);
-          showJsonModal(t("static.receipts.capturedFrameTitle"), j);
+      UI.bindClickableRows(document, "tr[data-cap-json]", (row) => {
+        showJsonModal(t("static.receipts.capturedFrameTitle"), JSON.stringify(state.capturedEvents[Number(row.getAttribute("data-cap-json"))], null, 2));
+      });
+      document.querySelectorAll("button[data-cap-json]").forEach((b) =>
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          showJsonModal(t("static.receipts.capturedFrameTitle"), JSON.stringify(state.capturedEvents[Number(b.getAttribute("data-cap-json"))], null, 2));
         })
       );
 
@@ -1376,19 +1717,26 @@
     }
 
     if (state.activeView === "settings") {
-      const save = document.getElementById("btn-cfg-save");
-      if (save) save.addEventListener("click", async () => {
+      const cfgForm = document.getElementById("cfg-form");
+      if (cfgForm) cfgForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
         state.cfg.appKey = document.getElementById("cfg-key").value.trim();
         state.cfg.appSecret = document.getElementById("cfg-secret").value;
         state.cfg.appId = document.getElementById("cfg-appid").value.trim();
         state.cfg.wsUser = document.getElementById("cfg-ws-user").value.trim() || "user-1";
         state.cfg.wsDevice = document.getElementById("cfg-ws-dev").value.trim() || "web-console-1";
         saveJson(CFG_KEY, state.cfg);
+        const btn = document.getElementById("btn-cfg-save");
+        UI.setButtonLoading(btn, true);
         try {
           await signedFetch("GET", "/v1/tasks");
           UI.toast(t("static.settings.verifiedToast"), t("static.settings.verifiedDesc"));
           await refreshData();
-        } catch (err) { UI.toast(t("static.settings.verifyFailed"), err.message, "error"); }
+        } catch (err) {
+          UI.toast(t("static.settings.verifyFailed"), err.message, "error");
+        } finally {
+          UI.setButtonLoading(btn, false);
+        }
       });
       const rst = document.getElementById("btn-cfg-reset");
       if (rst) rst.addEventListener("click", () => {
@@ -1404,10 +1752,10 @@
 
   function bindCompose() {
     document.querySelectorAll("[data-comp-tab]").forEach((b) =>
-      b.addEventListener("click", () => { state.composerTab = b.getAttribute("data-comp-tab"); renderAll(); })
+      b.addEventListener("click", () => { state.composerTab = b.getAttribute("data-comp-tab"); renderViewContent(); })
     );
     document.querySelectorAll("[data-acc]").forEach((b) =>
-      b.addEventListener("click", () => { const k = b.getAttribute("data-acc"); state.openSections[k] = !state.openSections[k]; renderAll(); })
+      b.addEventListener("click", () => { const k = b.getAttribute("data-acc"); state.openSections[k] = !state.openSections[k]; renderViewContent(); })
     );
     const bindIn = (id, fn) => {
       const el = document.getElementById(id);
@@ -1432,7 +1780,7 @@
     const img = document.getElementById("c-chk-img");
     if (img) img.addEventListener("change", (e) => { state.composer.includeImage = e.target.checked; updatePreviewLive(); });
     const qos = document.getElementById("c-qos");
-    if (qos) qos.addEventListener("change", (e) => { state.composer.qos = Number(e.target.value); renderAll(); });
+    if (qos) qos.addEventListener("change", (e) => { state.composer.qos = Number(e.target.value); renderViewContent(); });
     const sa = document.getElementById("c-sched-at");
     if (sa) sa.addEventListener("change", (e) => { state.composer.scheduleAt = e.target.value; });
     const rtz = document.getElementById("c-respect-tz");
@@ -1442,22 +1790,22 @@
       b.addEventListener("click", () => {
         state.composer.targetType = b.getAttribute("data-t-type");
         if (state.composer.targetType === "broadcast" || state.composer.targetType === "topic") state.composer.qos = 0;
-        renderAll();
+        renderViewContent();
       })
     );
     document.querySelectorAll("[data-sched]").forEach((b) =>
-      b.addEventListener("click", () => { state.composer.scheduleMode = b.getAttribute("data-sched"); renderAll(); })
+      b.addEventListener("click", () => { state.composer.scheduleMode = b.getAttribute("data-sched"); renderViewContent(); })
     );
     const addEx = document.getElementById("btn-add-extra");
-    if (addEx) addEx.addEventListener("click", () => { state.composer.extraRows.push({ id: "e" + Date.now(), key: "", value: "" }); renderAll(); });
+    if (addEx) addEx.addEventListener("click", () => { state.composer.extraRows.push({ id: "e" + Date.now(), key: "", value: "" }); renderViewContent(); });
     document.querySelectorAll("[data-ekey]").forEach((el) =>
-      el.addEventListener("input", (e) => { const r = state.composer.extraRows.find((x) => x.id === el.getAttribute("data-ekey")); if (r) r.key = e.target.value; })
+      el.addEventListener("input", (e) => { const r = state.composer.extraRows.find((x) => x.id === el.getAttribute("data-ekey")); if (r) r.key = e.target.value; updatePreviewLive(); })
     );
     document.querySelectorAll("[data-eval]").forEach((el) =>
-      el.addEventListener("input", (e) => { const r = state.composer.extraRows.find((x) => x.id === el.getAttribute("data-eval")); if (r) r.value = e.target.value; })
+      el.addEventListener("input", (e) => { const r = state.composer.extraRows.find((x) => x.id === el.getAttribute("data-eval")); if (r) r.value = e.target.value; updatePreviewLive(); })
     );
     document.querySelectorAll("[data-edel]").forEach((b) =>
-      b.addEventListener("click", () => { state.composer.extraRows = state.composer.extraRows.filter((x) => x.id !== b.getAttribute("data-edel")); renderAll(); })
+      b.addEventListener("click", () => { state.composer.extraRows = state.composer.extraRows.filter((x) => x.id !== b.getAttribute("data-edel")); renderViewContent(); })
     );
     const cj = document.getElementById("btn-copy-json");
     if (cj) cj.addEventListener("click", () => UI.copyText(document.getElementById("raw-json-ed").value, t("static.compose.jsonCopied")));
@@ -1473,7 +1821,7 @@
         }
         if (p.qos !== undefined) state.composer.qos = Number(p.qos);
         state.composerTab = "form";
-        renderAll();
+        renderViewContent();
         UI.toast(t("static.compose.jsonApplied"), t("static.compose.jsonAppliedDesc"));
       } catch (err) { UI.toast(t("static.compose.invalidJson"), err.message, "error"); }
     });
@@ -1485,19 +1833,24 @@
       UI.openModal({
         title: t("static.compose.reviewModalTitle"),
         bodyHtml: `<pre class="code-block code-block-soft">${esc(JSON.stringify(req, null, 2))}</pre>`,
-        footerHtml: `<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">${esc(t("common.back"))}</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs">${esc(t("common.publish"))}</button>`,
+        footerHtml: `<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">${esc(t("common.back"))}</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.publish"))}</span></button>`,
         onMount: () => {
           document.getElementById("m-b").addEventListener("click", UI.closeModal);
           document.getElementById("m-p").addEventListener("click", async () => {
+            const btn = document.getElementById("m-p");
+            UI.setButtonLoading(btn, true);
             try {
               const res = await signedFetch("POST", "/v1/push", req);
               UI.closeModal();
-              state.activeView = "campaigns";
               UI.toast(t("static.compose.dispatchedToast"), `task_id=${res.task_id} online=${res.online_sent} offline=${res.offline_sent}`);
+              setView("campaigns");
               await refreshData();
               await loadAggregateFunnel();
-              renderAll();
-            } catch (err) { UI.toast(t("static.compose.publishFailed"), err.message, "error"); }
+              renderViewContent();
+            } catch (err) {
+              UI.setButtonLoading(btn, false);
+              UI.toast(t("static.compose.publishFailed"), err.message, "error");
+            }
           });
         },
       });
@@ -1513,11 +1866,12 @@
     if (exp) exp.addEventListener("click", () => { state.previewExpanded = !state.previewExpanded; updatePreviewLive(); });
     const sw = document.getElementById("btn-side-ws");
     if (sw) sw.addEventListener("click", () => {
-      if (state.wsState === "online") { state.activeView = "receipts"; state.receiptsTab = "ws"; renderAll(); }
+      if (state.wsState === "online") { state.receiptsTab = "ws"; setView("receipts"); }
       else connectWS();
     });
     const st = document.getElementById("btn-side-test");
     if (st) st.addEventListener("click", () => openQuickTestModal());
+    UI.bindTabKeyboard(document.getElementById("compose-right-pane"));
   }
 
   function updatePreviewLive() {
@@ -1526,33 +1880,28 @@
       pane.innerHTML = renderPreviewAndQuickSend();
       bindPreviewEvents();
     }
-  }
-
-  function showJsonModal(title, jsonStr) {
-    UI.openModal({
-      title,
-      wide: true,
-      bodyHtml: `<pre class="code-block code-block-soft">${esc(jsonStr)}</pre>`,
-      footerHtml: `<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">${esc(t("common.copyJson"))}</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
-      onMount: () => {
-        document.getElementById("m-cp").addEventListener("click", () => UI.copyText(jsonStr, t("static.compose.jsonCopied")));
-        document.getElementById("m-ok").addEventListener("click", UI.closeModal);
-      },
-    });
-  }
-
-  function restoreFocus(id, pos) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.focus();
-      try { el.setSelectionRange(pos, pos); } catch (_) {}
+    const bytes = getPayloadBytes();
+    const over = bytes > PAYLOAD_MAX_BYTES;
+    const countEl = document.getElementById("compose-byte-count");
+    if (countEl) {
+      countEl.textContent = `${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B`;
+      countEl.className = `mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}`;
     }
+    const meterEl = document.getElementById("compose-byte-meter");
+    if (meterEl) {
+      meterEl.value = Math.min(bytes, PAYLOAD_MAX_BYTES);
+      meterEl.classList.toggle("over", over);
+    }
+    const pubBtn = document.getElementById("btn-review-push");
+    if (pubBtn) pubBtn.disabled = over;
   }
 
   function drawOverviewChart() {
     const canvas = document.getElementById("overview-chart");
     if (!canvas) return;
     const isDark = UI.getTheme() === "dark";
+    const primary = isDark ? "#e4e4e7" : "#18181b";
+    const soft = "#71717a";
     if (state.overviewChart === "funnel") {
       const f = state.funnelTotals || computeFunnelTotals();
       UI.drawBarChart(canvas, {
@@ -1566,16 +1915,8 @@
           t("funnel.failed"),
           t("funnel.revoked"),
         ],
-        values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked],
-        colors: [
-          isDark ? "#fafafa" : "#18181b",
-          "#3b82f6",
-          "#10b981",
-          "#14b8a6",
-          "#6366f1",
-          "#ef4444",
-          "#f59e0b",
-        ],
+        values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked].map((x) => Number(x || 0)),
+        colors: [primary, primary, primary, soft, soft, "#dc2626", "#d97706"],
       });
     } else {
       const map = new Map();
@@ -1591,11 +1932,25 @@
         isDark,
         labels: labels.length ? labels : [t("common.today")],
         datasets: [
-          { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: isDark ? "#fafafa" : "#18181b", fill: isDark ? "rgba(250,250,250,0.08)" : "rgba(24,24,27,0.08)" },
-          { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: "#10b981", fill: "rgba(16,185,129,0.1)" },
+          { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: primary },
+          { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: soft },
         ],
       });
     }
+  }
+
+  function renderViewContent() {
+    const root = document.getElementById("view-root");
+    if (!root) return;
+    if (state.activeView === "overview") root.innerHTML = renderOverview();
+    else if (state.activeView === "campaigns") root.innerHTML = renderCampaigns();
+    else if (state.activeView === "audiences") root.innerHTML = renderAudiences();
+    else if (state.activeView === "devices") root.innerHTML = renderDevices();
+    else if (state.activeView === "templates") root.innerHTML = renderTemplates();
+    else if (state.activeView === "receipts") root.innerHTML = renderReceiptsAndWS();
+    else if (state.activeView === "settings") root.innerHTML = renderSettings();
+    else if (state.activeView === "compose") root.innerHTML = renderCompose();
+    bindView();
   }
 
   function renderAll() {
@@ -1610,6 +1965,10 @@
       receipts: t("static.nav.receipts"),
       settings: t("static.nav.settings"),
     };
+    const crumbs = state.activeView === "compose"
+      ? ["dev", t("static.nav.campaigns"), t("static.bc.compose")]
+      : [labelMap[state.activeView] || t("static.nav.overview")];
+
     const appEl = document.getElementById("app");
     appEl.innerHTML = UI.renderShell({
       brandTitle: "NeoPush",
@@ -1617,9 +1976,11 @@
       brandIcon: "bell",
       navItems: getNavItems(),
       activeView: state.activeView,
-      breadcrumb: ["dev", state.cfg.appKey || "local", labelMap[state.activeView] || t("static.nav.overview")],
+      breadcrumb: crumbs,
       statusText: state.healthOk ? t("static.statusOnline", { count: state.activeConns }) : t("static.statusUnreachable"),
       statusTone: state.healthOk ? "ok" : "err",
+      showTest: true,
+      showNew: false,
       sidebarTopHtml:
         `<div class="inset-box text-11"><div class="text-muted">${esc(t("static.activeAppKey"))}</div>` +
         `<div class="mono truncate font-medium mt-1">${esc(state.cfg.appKey)}</div></div>`,
@@ -1629,24 +1990,16 @@
         `<p class="sidebar-note">${esc(t("static.sidebarNote"))}</p>`,
     });
     UI.bindShellEvents({
-      onNav: (id) => { state.activeView = id; renderAll(); },
+      onNav: (id) => setView(id),
       onTest: () => openQuickTestModal(),
-      onNew: () => { state.activeView = "compose"; renderAll(); },
+      onNew: () => setView("compose"),
     });
-    const root = document.getElementById("view-root");
-    if (state.activeView === "overview") root.innerHTML = renderOverview();
-    else if (state.activeView === "campaigns") root.innerHTML = renderCampaigns();
-    else if (state.activeView === "audiences") root.innerHTML = renderAudiences();
-    else if (state.activeView === "devices") root.innerHTML = renderDevices();
-    else if (state.activeView === "templates") root.innerHTML = renderTemplates();
-    else if (state.activeView === "receipts") root.innerHTML = renderReceiptsAndWS();
-    else if (state.activeView === "settings") root.innerHTML = renderSettings();
-    else if (state.activeView === "compose") root.innerHTML = renderCompose();
-    bindView();
+    renderViewContent();
   }
 
   UI.initTheme(() => { if (state.activeView === "overview") drawOverviewChart(); });
+  UI.syncViewToUrl(state.activeView, true);
   renderAll();
-  refreshData().then(() => loadAggregateFunnel()).then(() => { if (!isTypingInInput()) renderAll(); });
-  setInterval(() => { refreshHealth().then(() => { if (state.activeView === "overview" && !isTypingInInput()) renderAll(); }); }, 5000);
+  refreshData().then(() => loadAggregateFunnel()).then(() => { if (!isTypingInInput()) renderViewContent(); });
+  setInterval(refreshHealth, 5000);
 })();

@@ -8,6 +8,7 @@
   const t = UI.t;
   const th = UI.th;
   const PAYLOAD_MAX_BYTES = 4096;
+  const VALID_VIEWS = ["overview", "campaigns", "compose", "audiences", "devices", "templates", "traces", "team", "settings"];
 
   UI.initLang(() => renderAll());
 
@@ -19,7 +20,10 @@
     apps: [],
     tenantId: "",
     appId: "",
-    activeView: "overview",
+    activeView: UI.readViewFromUrl(VALID_VIEWS, "overview"),
+    loading: false,
+    showSkeleton: false,
+    loadError: "",
 
     overview: { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] },
     tasks: [],
@@ -74,6 +78,22 @@
     },
   };
 
+  let skeletonTimer = null;
+
+  function setView(view, replace) {
+    state.activeView = VALID_VIEWS.includes(view) ? view : "overview";
+    UI.syncViewToUrl(state.activeView, replace);
+    renderAll();
+  }
+
+  window.addEventListener("popstate", () => {
+    const next = UI.readViewFromUrl(VALID_VIEWS, "overview");
+    if (next !== state.activeView) {
+      state.activeView = next;
+      renderAll();
+    }
+  });
+
   function roleLabel(role) {
     const k = "status." + String(role || "").toLowerCase();
     const res = t(k);
@@ -106,13 +126,6 @@
   }
   function splitCSV(s) {
     return String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
-  }
-  function restoreFocus(id, pos) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.focus();
-      try { el.setSelectionRange(pos, pos); } catch (_) {}
-    }
   }
 
   async function api(method, path, body) {
@@ -192,18 +205,24 @@
       renderAll();
       return;
     }
-    const [appRes, memRes, audRes] = await Promise.all([
-      api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/apps`),
-      api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members`).catch(() => ({ members: [] })),
-      api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/audit-logs`).catch(() => ({ audit_logs: [] })),
-    ]);
-    state.apps = appRes.apps || [];
-    state.members = memRes.members || [];
-    state.auditLogs = audRes.audit_logs || [];
-    if (!state.apps.some((a) => String(a.app_id) === String(state.appId))) {
-      state.appId = String(state.apps[0]?.app_id || "");
+    state.loadError = "";
+    try {
+      const [appRes, memRes, audRes] = await Promise.all([
+        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/apps`),
+        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members`),
+        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/audit-logs`),
+      ]);
+      state.apps = appRes.apps || [];
+      state.members = memRes.members || [];
+      state.auditLogs = audRes.audit_logs || [];
+      if (!state.apps.some((a) => String(a.app_id) === String(state.appId))) {
+        state.appId = String(state.apps[0]?.app_id || "");
+      }
+      await loadAppData();
+    } catch (err) {
+      state.loadError = err.message || t("common.loadFailedDesc");
+      renderAll();
     }
-    await loadAppData();
   }
 
   async function loadAppData() {
@@ -214,15 +233,56 @@
       renderAll();
       return;
     }
-    const [ov, tRes, dRes] = await Promise.all([
-      api("GET", `${appBase()}/overview`).catch(() => ({ device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] })),
-      api("GET", `${appBase()}/tasks`).catch(() => ({ tasks: [] })),
-      api("GET", `${appBase()}/devices`).catch(() => ({ devices: [] })),
-    ]);
-    state.overview = ov;
-    state.tasks = tRes.tasks || [];
-    state.devices = dRes.devices || [];
-    renderAll();
+    state.loadError = "";
+    let shownAt = 0;
+    if (skeletonTimer) clearTimeout(skeletonTimer);
+    state.loading = true;
+    skeletonTimer = setTimeout(() => {
+      if (state.loading) {
+        state.showSkeleton = true;
+        shownAt = Date.now();
+        renderViewContent();
+      }
+    }, 180);
+
+    try {
+      const [ov, tRes, dRes] = await Promise.all([
+        api("GET", `${appBase()}/overview`),
+        api("GET", `${appBase()}/tasks`),
+        api("GET", `${appBase()}/devices`),
+      ]);
+      state.overview = ov || { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] };
+      state.tasks = tRes.tasks || [];
+      state.devices = dRes.devices || [];
+    } catch (err) {
+      state.loadError = err.message || t("common.loadFailedDesc");
+    } finally {
+      if (skeletonTimer) clearTimeout(skeletonTimer);
+      const wait = shownAt ? Math.max(0, 300 - (Date.now() - shownAt)) : 0;
+      state.loading = false;
+      if (wait > 0) {
+        setTimeout(() => {
+          state.showSkeleton = false;
+          renderAll();
+        }, wait);
+      } else {
+        state.showSkeleton = false;
+        renderAll();
+      }
+    }
+  }
+
+  function pageHeaderHtml(title, subtitle, actionHtml) {
+    return (
+      '<div class="page-header">' +
+      `<div><h1 class="page-title">${esc(title)}</h1>${subtitle ? `<p class="page-subtitle">${subtitle}</p>` : ""}</div>` +
+      (actionHtml ? `<div class="page-actions">${actionHtml}</div>` : "") +
+      "</div>"
+    );
+  }
+
+  function renderErrorIfAny() {
+    return state.loadError ? UI.renderErrorBanner({ message: state.loadError, retryId: "btn-retry-load" }) : "";
   }
 
   // ---------- Auth View ----------
@@ -232,8 +292,8 @@
     document.getElementById("app").innerHTML =
       '<div class="auth-shell">' +
       '<div class="auth-theme-corner">' +
-      `<button type="button" id="auth-lang-btn" class="shadcn-btn-outline btn-xs" aria-label="${esc(t("shell.switchLang"))}">${icon("globe", "ui-icon-xs")}<span class="lang-label">${esc(t("shell.langShort"))}</span></button>` +
-      `<button type="button" id="auth-theme-btn" class="shadcn-btn-outline btn-xs">${icon("sun-moon", "ui-icon-xs")}<span class="theme-label">${esc(themeLabel)}</span></button>` +
+      `<button type="button" id="auth-lang-btn" class="shadcn-btn-ghost btn-xs" aria-label="${esc(t("shell.switchLang"))}">${icon("globe", "ui-icon-xs")}<span class="lang-label">${esc(t("shell.langShort"))}</span></button>` +
+      `<button type="button" id="auth-theme-btn" class="shadcn-btn-ghost btn-xs">${icon("sun-moon", "ui-icon-xs")}<span class="theme-label">${esc(themeLabel)}</span></button>` +
       "</div>" +
       '<div class="shadcn-card auth-card">' +
       '<div class="auth-brand">' +
@@ -243,8 +303,8 @@
       `<h1 class="page-title mb-1">${esc(t("portal.authTitle"))}</h1>` +
       `<p class="text-xs text-muted mb-4">${esc(t("portal.authDesc"))}</p>` +
       '<form id="sso-form" class="stack-md">' +
-      `<div><label class="field-label">${esc(t("portal.authTenantSlugLabel"))}</label>` +
-      '<input id="sso-tenant" class="shadcn-input" placeholder="acme" /></div>' +
+      `<div><label class="field-label" for="sso-tenant">${esc(t("portal.authTenantSlugLabel"))} <span class="text-muted">${esc(t("common.optional"))}</span></label>` +
+      '<input id="sso-tenant" class="shadcn-input" placeholder="acme" autocomplete="organization" /></div>' +
       `<button type="submit" class="shadcn-btn-primary w-full">${esc(t("portal.authSsoBtn"))}</button>` +
       "</form></div></div>";
 
@@ -258,7 +318,6 @@
     });
   }
 
-  // ---------- Authenticated Views ----------
   function getNavItems() {
     return [
       { id: "overview", label: t("portal.nav.overview"), icon: "layout-grid" },
@@ -274,12 +333,13 @@
 
   function renderNoAppNotice() {
     return (
-      '<div class="shadcn-card card-pad stack-md">' +
-      `<h2 class="card-title">${esc(t("portal.noApp.title"))}</h2>` +
-      `<p class="text-xs text-muted">${esc(t("portal.noApp.desc"))}</p>` +
-      (isOwner() && state.tenantId
-        ? `<button type="button" id="btn-empty-new-app" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.noApp.createBtn"))}</button>`
-        : "") +
+      '<div class="shadcn-card">' +
+      UI.renderEmptyState({
+        title: t("portal.noApp.title"),
+        description: t("portal.noApp.desc"),
+        actionLabel: isOwner() && state.tenantId ? t("portal.noApp.createBtn") : "",
+        actionId: "btn-empty-new-app",
+      }) +
       "</div>"
     );
   }
@@ -295,115 +355,141 @@
     const revoked = Number(f.revoked || 0);
     const rate = accepted > 0 ? ((delivered / accepted) * 100).toFixed(1) : "0.0";
     const ctr = displayed > 0 ? ((clicked / displayed) * 100).toFixed(1) : "0.0";
-    const recent = (state.overview.recent_tasks || state.tasks).slice(0, 4);
+    const recent = (state.overview.recent_tasks || state.tasks).slice(0, 5);
 
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.overview.title"))}</h1><p class="page-subtitle">${esc(t("portal.overview.subtitle"))}</p></div>` +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">${esc(t("portal.overview.tabFunnel"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">${esc(t("portal.overview.tabTasks"))}</button>` +
-      "</div></div>" +
-      '<div class="kpi-grid">' +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(delivered)}</span><span class="kpi-chip kpi-chip-emerald">${rate}%</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDeliveredFoot", { accepted: fmt(accepted), dispatched: fmt(f.dispatched || 0) }))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(displayed)}</span><span class="kpi-chip kpi-chip-blue">${esc(t("portal.overview.kpiCtrChip", { ctr }))}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDisplayedFoot", { clicked: fmt(clicked) }))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(failed)}</span><span class="kpi-chip ${failed > 0 ? "kpi-chip-red" : ""}">${esc(t("portal.overview.kpiRevokedChip", { revoked: fmt(revoked) }))}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiFailedFoot"))}</p></div>` +
-      `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.overview.device_count || state.devices.length)}</span><span class="kpi-chip">${esc(t("portal.overview.kpiTasksChip", { tasks: fmt(state.overview.task_count || state.tasks.length) }))}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDevicesFoot", { role: roleLabel(currentRole()) }))}</p></div>` +
-      "</div>" +
-      '<div class="overview-grid">' +
-      '<div class="shadcn-card card-pad">' +
-      `<div class="card-head"><div><h2 class="card-title">${esc(state.overviewChart === "funnel" ? t("portal.overview.chartFunnelTitle") : t("portal.overview.chartTasksTitle"))}</h2><p class="card-sub">${esc(t("portal.overview.chartSub"))}</p></div>` +
-      `<button type="button" id="btn-refresh-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button></div>` +
-      '<div class="chart-wrap"><canvas id="overview-chart" class="chart-canvas"></canvas></div>' +
-      "</div>" +
-      '<div class="shadcn-card card-pad flex-col-between">' +
-      `<div><div class="card-head"><h2 class="card-title">${esc(t("portal.overview.recentTasks"))}</h2><button type="button" class="shadcn-btn-ghost btn-xs" data-jump="campaigns">${esc(t("common.viewAll"))}</button></div>` +
-      '<div class="stack-sm">' +
-      (recent.length
-        ? recent.map((task) => {
-            const p = UI.parseJSONSafe(task.payload, {});
-            return (
-              '<div class="issue-item">' +
-              `<div class="row-between"><span class="font-medium truncate">${esc(p.title || task.template_code || t("portal.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
-              `<div class="row-between text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div></div>`
-            );
-          }).join("")
-        : `<div class="issue-item text-muted">${esc(t("portal.overview.noTasks"))}</div>`) +
-      "</div></div>" +
-      (canOperate() ? `<button type="button" class="shadcn-btn-primary w-full" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("portal.overview.composeBtn"))}</button>` : "") +
-      "</div></div>"
+      pageHeaderHtml(
+        t("portal.overview.title"),
+        esc(t("portal.overview.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.overviewChart === "funnel"}" class="shadcn-tab" data-ov-chart="funnel" data-active="${state.overviewChart === "funnel"}">${esc(t("portal.overview.tabFunnel"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.overviewChart === "tasks"}" class="shadcn-tab" data-ov-chart="tasks" data-active="${state.overviewChart === "tasks"}">${esc(t("portal.overview.tabTasks"))}</button>` +
+          "</div>" +
+          (canOperate() ? `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("portal.overview.composeBtn"))}</button>` : "")
+      ) +
+      renderErrorIfAny() +
+      (state.showSkeleton
+        ? UI.renderSkeleton("skeleton-h-kpi") + UI.renderSkeleton("skeleton-h-chart")
+        : '<div class="kpi-grid">' +
+          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(delivered)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDeliveredFoot", { accepted: fmt(accepted), rate }))}</p></div>` +
+          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(displayed)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDisplayedFoot", { clicked: fmt(clicked), ctr }))}</p></div>` +
+          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(failed)}</span>${failed > 0 ? `<span class="kpi-chip kpi-chip-red">${esc(t("status.failed"))}</span>` : ""}</div><p class="kpi-foot">${esc(t("portal.overview.kpiFailedFoot", { revoked: fmt(revoked) }))}</p></div>` +
+          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.overview.device_count || state.devices.length)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDevicesFoot", { tasks: fmt(state.overview.task_count || state.tasks.length) }))}</p></div>` +
+          "</div>" +
+          '<div class="overview-grid">' +
+          '<div class="shadcn-card card-pad">' +
+          `<div class="card-head"><div><h2 class="card-title">${esc(state.overviewChart === "funnel" ? t("portal.overview.chartFunnelTitle") : t("portal.overview.chartTasksTitle"))}</h2><p class="card-sub">${esc(t("portal.overview.chartSub"))}</p></div>` +
+          `<button type="button" id="btn-refresh-ov" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button></div>` +
+          '<div class="chart-wrap"><canvas id="overview-chart" class="chart-canvas"></canvas></div>' +
+          "</div>" +
+          '<div class="shadcn-card card-pad">' +
+          `<div class="card-head"><h2 class="card-title">${esc(t("portal.overview.recentTasks"))}</h2><button type="button" class="shadcn-btn-ghost btn-xs" data-jump="campaigns">${esc(t("common.viewAll"))}</button></div>` +
+          (recent.length
+            ? '<div class="list-group">' +
+              recent.map((task) => {
+                const p = UI.parseJSONSafe(task.payload, {});
+                return (
+                  `<button type="button" class="list-row" data-inspect-task="${esc(task.task_id)}">` +
+                  `<div class="row-between w-full"><span class="text-xs font-medium truncate">${esc(p.title || task.template_code || t("portal.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
+                  `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div></button>`
+                );
+              }).join("") +
+              "</div>"
+            : `<p class="text-xs text-muted">${esc(t("portal.overview.noTasks"))}</p>`) +
+          "</div></div>")
     );
   }
 
-  function renderCampaigns() {
-    if (!state.appId) return renderNoAppNotice();
+  function renderCampaignRows() {
     const q = state.campaignSearch.toLowerCase();
+    const hasFilter = Boolean(q) || state.campaignStatusFilter !== "All";
     const filtered = state.tasks.filter((task) => {
       const label = UI.taskStatusLabel(task.status);
       const p = UI.parseJSONSafe(task.payload, {});
       return (state.campaignStatusFilter === "All" || label === state.campaignStatusFilter) &&
         (!q || String(task.task_id).includes(q) || String(task.target_type).toLowerCase().includes(q) || String(p.title || "").toLowerCase().includes(q));
     });
+    if (!filtered.length) {
+      if (state.tasks.length > 0 && hasFilter) {
+        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-cmp-filters",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        title: t("portal.campaigns.empty"),
+        description: t("portal.campaigns.emptyDesc"),
+        actionLabel: canOperate() ? t("portal.campaigns.newBtn") : "",
+        actionAttr: 'data-jump="compose"',
+      })}</td></tr>`;
+    }
+    return filtered.map((task) => {
+      const p = UI.parseJSONSafe(task.payload, {});
+      const stLabel = UI.taskStatusLabel(task.status);
+      return (
+        `<tr class="row-clickable" tabindex="0" data-inspect-task="${esc(task.task_id)}">` +
+        `<td><div class="font-medium">${esc(p.title || task.template_code || t("portal.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted tabular-nums">${esc(task.task_id)}</div></td>` +
+        `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+        `<td class="tabular-nums text-muted">QoS ${esc(task.qos)}</td>` +
+        `<td>${UI.statusBadge(task.status)}</td>` +
+        `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(task.created_at))}</td>` +
+        '<td class="text-right whitespace-nowrap">' +
+        `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(task.task_id)}">${esc(t("common.inspect"))}</button>` +
+        (canOperate() ? `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(task.task_id)}">${esc(t("common.duplicate"))}</button>` : "") +
+        (canOperate() && stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(task.task_id)}">${esc(t("common.cancel"))}</button>` : "") +
+        "</td></tr>"
+      );
+    }).join("");
+  }
+
+  function renderCampaigns() {
+    if (!state.appId) return renderNoAppNotice();
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.campaigns.title"))}</h1><p class="page-subtitle">${th("portal.campaigns.subtitle", { appKey: `<code>${esc(currentApp()?.app_key || "")}</code>` })}</p></div>` +
-      '<div class="page-actions">' +
-      `<button type="button" id="btn-rf-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
-      (canOperate() ? `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("portal.campaigns.newBtn"))}</button>` : "") +
-      "</div></div>" +
-      '<div class="shadcn-card">' +
-      '<div class="table-toolbar">' +
-      `<input id="inp-cmp-search" class="shadcn-input input-max-xs" value="${esc(state.campaignSearch)}" placeholder="${esc(t("portal.campaigns.searchPlaceholder"))}" />` +
-      '<div class="shadcn-tabs-list">' +
-      ["All", "Completed", "Pending", "Running", "Cancelled", "Failed"].map((st) =>
-        `<button type="button" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`
-      ).join("") +
-      "</div></div>" +
-      '<div class="table-wrap"><table><thead><tr>' +
-      `<th>${esc(t("portal.campaigns.colTask"))}</th><th>${esc(t("portal.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
-      "</tr></thead><tbody>" +
-      (filtered.length
-        ? filtered.map((task) => {
-            const p = UI.parseJSONSafe(task.payload, {});
-            const stLabel = UI.taskStatusLabel(task.status);
-            return (
-              "<tr>" +
-              `<td><div class="font-medium">${esc(p.title || task.template_code || t("portal.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted">${esc(task.task_id)}</div></td>` +
-              `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
-              `<td><span class="badge badge-outline">QoS ${esc(task.qos)}</span></td>` +
-              `<td>${UI.statusBadge(task.status)}</td>` +
-              `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(task.created_at))}</td>` +
-              '<td class="text-right whitespace-nowrap">' +
-              `<button type="button" class="shadcn-btn-ghost btn-xs" data-inspect-task="${esc(task.task_id)}">${esc(t("common.inspect"))}</button>` +
-              (canOperate() ? `<button type="button" class="shadcn-btn-ghost btn-xs" data-dup-task="${esc(task.task_id)}">${esc(t("common.duplicate"))}</button>` : "") +
-              (canOperate() && stLabel === "Pending" ? `<button type="button" class="shadcn-btn-danger btn-xs" data-cancel-task="${esc(task.task_id)}">${esc(t("common.cancel"))}</button>` : "") +
-              "</td></tr>"
-            );
-          }).join("")
-        : `<tr><td colspan="6" class="td-empty">${esc(t("portal.campaigns.empty"))}</td></tr>`) +
-      "</tbody></table></div></div>"
+      pageHeaderHtml(
+        t("portal.campaigns.title"),
+        `<code>${esc(currentApp()?.app_key || "")}</code>`,
+        `<button type="button" id="btn-rf-tasks" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+          (canOperate() ? `<button type="button" class="shadcn-btn-primary btn-xs" data-jump="compose">${icon("plus", "ui-icon-xs")}${esc(t("portal.campaigns.newBtn"))}</button>` : "")
+      ) +
+      renderErrorIfAny() +
+      (state.showSkeleton
+        ? UI.renderSkeleton("skeleton-h-table")
+        : '<div class="shadcn-card">' +
+          '<div class="table-toolbar">' +
+          `<input id="inp-cmp-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("portal.campaigns.searchPlaceholder"))}" value="${esc(state.campaignSearch)}" placeholder="${esc(t("portal.campaigns.searchPlaceholder"))}" />` +
+          '<div class="shadcn-tabs-list" role="tablist">' +
+          ["All", "Completed", "Pending", "Running", "Cancelled", "Failed"].map((st) =>
+            `<button type="button" role="tab" aria-selected="${state.campaignStatusFilter === st}" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`
+          ).join("") +
+          "</div></div>" +
+          '<div class="table-wrap"><table><thead><tr>' +
+          `<th>${esc(t("portal.campaigns.colTask"))}</th><th>${esc(t("portal.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
+          `</tr></thead><tbody id="campaigns-tbody">${renderCampaignRows()}</tbody></table></div></div>`)
     );
   }
 
   function renderAudiences() {
     if (!state.appId) return renderNoAppNotice();
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.audiences.title"))}</h1><p class="page-subtitle">${esc(t("portal.audiences.subtitle"))}</p></div>` +
-      '<div class="page-actions">' +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">${esc(t("portal.audiences.tabSegments", { count: state.segments.length }))}</button>` +
-      `<button type="button" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">${esc(t("portal.audiences.tabTopics", { count: state.topics.length }))}</button>` +
-      "</div>" +
-      (canOperate() ? `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(state.audienceTab === "segments" ? t("portal.audiences.newSegment") : t("portal.audiences.subscribeUser"))}</button>` : "") +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("portal.audiences.title"),
+        esc(t("portal.audiences.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.audienceTab === "segments"}" class="shadcn-tab" data-aud-tab="segments" data-active="${state.audienceTab === "segments"}">${esc(t("portal.audiences.tabSegments", { count: state.segments.length }))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.audienceTab === "topics"}" class="shadcn-tab" data-aud-tab="topics" data-active="${state.audienceTab === "topics"}">${esc(t("portal.audiences.tabTopics", { count: state.topics.length }))}</button>` +
+          "</div>" +
+          (canOperate() ? `<button type="button" id="btn-new-aud" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(state.audienceTab === "segments" ? t("portal.audiences.newSegment") : t("portal.audiences.subscribeUser"))}</button>` : "")
+      ) +
+      renderErrorIfAny() +
       (state.audienceTab === "segments"
         ? '<div class="card-grid-3">' +
           state.segments.map((seg) => {
             const count = state.devices.filter((d) => matchTagFilter(d, seg)).length;
             return (
               '<div class="shadcn-card card-pad flex-col-between"><div class="stack-sm">' +
-              `<div class="text-sm font-semibold">${esc(seg.name)}</div>` +
+              `<div class="card-title">${esc(seg.name)}</div>` +
               `<div class="inset-box mono text-11 text-muted break-all">${esc(JSON.stringify({ all: seg.all, any: seg.any, not: seg.not }))}</div>` +
               '</div><div class="row-between border-top">' +
               `<div><div class="kpi-value">${fmt(count)}</div><div class="text-11 text-muted">${esc(t("portal.audiences.matchingDevices"))}</div></div>` +
@@ -416,7 +502,7 @@
           state.topics.map((tp) => (
             `<tr><td class="mono font-medium">${esc(tp)}</td><td class="text-muted">${esc(t("portal.audiences.scopeDesc"))}</td><td class="text-right whitespace-nowrap">` +
             (canOperate()
-              ? `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">${esc(t("common.sendPush"))}</button>` +
+              ? `<button type="button" class="shadcn-btn-outline btn-xs" data-send-topic="${esc(tp)}">${esc(t("common.sendPush"))}</button> ` +
                 `<button type="button" class="shadcn-btn-ghost btn-xs" data-unsub-topic="${esc(tp)}">${esc(t("common.unsubscribe"))}</button>`
               : `<span class="text-muted">${esc(t("common.readOnly"))}</span>`) +
             "</td></tr>"
@@ -425,109 +511,133 @@
     );
   }
 
-  function renderDevices() {
-    if (!state.appId) return renderNoAppNotice();
+  function renderDeviceRows() {
     const q = state.deviceSearch.toLowerCase();
+    const hasFilter = Boolean(q) || state.devicePlatformFilter !== "All";
     const filtered = state.devices.filter((d) => {
       const mQ = !q || d.device_id.toLowerCase().includes(q) || (d.user_id || "").toLowerCase().includes(q) || (d.push_token || "").toLowerCase().includes(q);
       const mP = state.devicePlatformFilter === "All" || d.platform === state.devicePlatformFilter;
       return mQ && mP;
     });
+    if (!filtered.length) {
+      if (state.devices.length > 0 && hasFilter) {
+        return `<tr><td colspan="5" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-dev-filters",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="5" class="td-empty">${UI.renderEmptyState({
+        title: t("portal.devices.empty"),
+        description: t("portal.devices.emptyDesc"),
+        actionLabel: canOperate() ? t("portal.devices.registerBtn") : "",
+        actionAttr: 'data-open-reg-dev="1"',
+      })}</td></tr>`;
+    }
+    return filtered.map((d) => (
+      "<tr>" +
+      `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
+      `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
+      `<td><div class="row-wrap">${(d.tags || []).map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") || '<span class="text-muted">—</span>'}</div></td>` +
+      `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
+      '<td class="text-right whitespace-nowrap">' +
+      (canOperate() ? `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">${esc(t("common.test"))}</button>` : "") +
+      `<button type="button" class="shadcn-btn-ghost btn-icon" data-copy-dev="${esc(d.device_id)}" aria-label="${esc(t("common.copy"))}">${icon("copy", "ui-icon-xs")}</button>` +
+      (canOperate() ? `<button type="button" class="shadcn-btn-danger btn-icon" data-del-dev="${esc(d.device_id)}" aria-label="${esc(t("common.delete"))}">${icon("trash-2", "ui-icon-xs")}</button>` : "") +
+      "</td></tr>"
+    )).join("");
+  }
+
+  function renderDevices() {
+    if (!state.appId) return renderNoAppNotice();
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.devices.title"))}</h1><p class="page-subtitle">${esc(t("portal.devices.subtitle"))}</p></div>` +
-      '<div class="page-actions">' +
-      `<button type="button" id="btn-rf-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
-      (canOperate() ? `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.devices.registerBtn"))}</button>` : "") +
-      "</div></div>" +
-      '<div class="shadcn-card">' +
-      '<div class="table-toolbar">' +
-      `<input id="inp-dev-search" class="shadcn-input input-max-xs mono" value="${esc(state.deviceSearch)}" placeholder="${esc(t("portal.devices.searchPlaceholder"))}" />` +
-      '<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto">' +
-      ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
-      "</select></div>" +
-      `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody>` +
-      (filtered.length
-        ? filtered.map((d) => (
-            "<tr>" +
-            `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
-            `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
-            `<td><div class="row-wrap">${(d.tags || []).map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") || '<span class="text-muted">—</span>'}</div></td>` +
-            `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
-            '<td class="text-right whitespace-nowrap">' +
-            (canOperate() ? `<button type="button" class="shadcn-btn-outline btn-xs" data-test-dev="${esc(d.device_id)}">${esc(t("common.test"))}</button>` : "") +
-            `<button type="button" class="shadcn-btn-ghost btn-xs" data-copy-dev="${esc(d.device_id)}">${icon("copy", "ui-icon-xs")}</button>` +
-            (canOperate() ? `<button type="button" class="shadcn-btn-danger btn-xs" data-del-dev="${esc(d.device_id)}">${icon("trash-2", "ui-icon-xs")}</button>` : "") +
-            "</td></tr>"
-          )).join("")
-        : `<tr><td colspan="5" class="td-empty">${esc(t("portal.devices.empty"))}</td></tr>`) +
-      "</tbody></table></div></div>"
+      pageHeaderHtml(
+        t("portal.devices.title"),
+        esc(t("portal.devices.subtitle")),
+        `<button type="button" id="btn-rf-devs" class="shadcn-btn-outline btn-xs">${icon("refresh-cw", "ui-icon-xs")}${esc(t("common.refresh"))}</button>` +
+          (canOperate() ? `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.devices.registerBtn"))}</button>` : "")
+      ) +
+      renderErrorIfAny() +
+      (state.showSkeleton
+        ? UI.renderSkeleton("skeleton-h-table")
+        : '<div class="shadcn-card">' +
+          '<div class="table-toolbar">' +
+          `<input id="inp-dev-search" type="search" class="shadcn-input input-max-xs mono" aria-label="${esc(t("portal.devices.searchPlaceholder"))}" value="${esc(state.deviceSearch)}" placeholder="${esc(t("portal.devices.searchPlaceholder"))}" />` +
+          `<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.platform"))}">` +
+          ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
+          "</select></div>" +
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`)
     );
   }
 
   function renderTemplates() {
     if (!state.appId) return renderNoAppNotice();
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.templates.title"))}</h1><p class="page-subtitle">${th("portal.templates.subtitle", { endpoint: "<code>POST .../templates</code>" })}</p></div>` +
-      (canOperate() ? `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.templates.upsertBtn"))}</button>` : "") +
-      "</div>" +
+      pageHeaderHtml(
+        t("portal.templates.title"),
+        esc(t("portal.templates.subtitle")),
+        canOperate() ? `<button type="button" id="btn-new-tpl" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.templates.upsertBtn"))}</button>` : ""
+      ) +
       (state.templates.length
         ? '<div class="card-grid-2">' +
           state.templates.map((tpl) => (
             '<div class="shadcn-card card-pad flex-col-between"><div class="stack-sm">' +
-            `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(tpl.template_code)}</div><div class="text-11 text-muted">${esc(tpl.locale)}</div></div><span class="badge badge-outline">v${esc(tpl.version || 1)}</span></div>` +
+            `<div class="row-start-between"><div><div class="mono text-sm font-semibold">${esc(tpl.template_code)}</div><div class="text-11 text-muted">${esc(tpl.locale)}</div></div><span class="badge badge-outline tabular-nums">v${esc(tpl.version || 1)}</span></div>` +
             `<div class="inset-box"><div class="text-xs font-semibold">${esc(tpl.title_tpl)}</div><div class="text-xs text-muted mt-1">${esc(tpl.body_tpl)}</div></div>` +
             `</div><div class="row-between border-top"><span class="text-11 text-muted">${esc(t("portal.templates.savedInApp"))}</span>` +
-            (canOperate() ? `<button type="button" class="shadcn-btn-primary btn-xs" data-use-tpl="${esc(tpl.template_code)}">${esc(t("portal.templates.useBtn"))}</button>` : "") +
+            (canOperate() ? `<button type="button" class="shadcn-btn-outline btn-xs" data-use-tpl="${esc(tpl.template_code)}">${esc(t("portal.templates.useBtn"))}</button>` : "") +
             "</div></div>"
           )).join("") +
           "</div>"
-        : `<div class="shadcn-card card-pad text-xs text-muted">${th("portal.templates.empty", { btn: `<strong>${esc(t("portal.templates.upsertBtn"))}</strong>` })}</div>`)
+        : `<div class="shadcn-card">${UI.renderEmptyState({
+            title: t("portal.templates.empty"),
+            description: t("portal.templates.emptyDesc"),
+            actionLabel: canOperate() ? t("portal.templates.upsertBtn") : "",
+            actionAttr: 'data-open-new-tpl="1"',
+          })}</div>`)
     );
   }
 
   function renderTraces() {
     if (!state.appId) return renderNoAppNotice();
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.traces.title"))}</h1><p class="page-subtitle">${th("portal.traces.subtitle", { endpoint: "<code>GET .../messages/{msg_id}/trace</code>" })}</p></div>` +
-      "</div>" +
+      pageHeaderHtml(t("portal.traces.title"), esc(t("portal.traces.subtitle"))) +
       '<div class="shadcn-card card-pad">' +
-      '<div class="row-wrap mb-4">' +
-      `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" value="${esc(state.traceMsgId)}" placeholder="${esc(t("portal.traces.placeholder"))}" />` +
-      `<button type="button" id="btn-trace-go" class="shadcn-btn-primary btn-xs">${esc(t("portal.traces.lookupBtn"))}</button>` +
-      "</div>" +
-      `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.event"))}</th><th>${esc(t("common.channel"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("portal.traces.colError"))}</th><th>${esc(t("common.latency"))}</th><th>${esc(t("common.timestamp"))}</th><th class="text-right">${esc(t("common.json"))}</th></tr></thead><tbody>` +
+      '<form id="trace-form" class="row-wrap mb-4">' +
+      `<input id="inp-trace-id" class="shadcn-input mono input-max-sm" aria-label="${esc(t("portal.traces.placeholder"))}" value="${esc(state.traceMsgId)}" placeholder="${esc(t("portal.traces.placeholder"))}" />` +
+      `<button type="submit" id="btn-trace-go" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.traces.lookupBtn"))}</span></button>` +
+      "</form>" +
+      `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.event"))}</th><th>${esc(t("common.channel"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("portal.traces.colError"))}</th><th class="text-right">${esc(t("common.latency"))}</th><th>${esc(t("common.timestamp"))}</th><th class="text-right">${esc(t("common.json"))}</th></tr></thead><tbody>` +
       (state.traceEvents.length
         ? state.traceEvents.map((ev, i) => (
-            "<tr>" +
+            `<tr class="row-clickable" tabindex="0" data-trace-json="${i}">` +
             `<td>${UI.statusBadge(ev.event_type)}</td>` +
             `<td class="mono text-11">${esc(ev.channel || "—")}</td>` +
             `<td class="mono text-11">${esc(ev.device_id || "—")}</td>` +
             `<td class="mono text-11 text-red">${esc(ev.error_code || "—")}</td>` +
-            `<td class="mono text-11">${esc(ev.latency_ms ? ev.latency_ms + "ms" : "—")}</td>` +
-            `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(ev.created_at))}</td>` +
+            `<td class="text-right mono text-11 tabular-nums">${esc(ev.latency_ms ? ev.latency_ms + "ms" : "—")}</td>` +
+            `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(ev.created_at))}</td>` +
             `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-trace-json="${i}">${esc(t("common.json"))}</button></td></tr>`
           )).join("")
-        : `<tr><td colspan="7" class="td-empty">${esc(t("portal.traces.empty"))}</td></tr>`) +
+        : `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({ title: t("portal.traces.empty") })}</td></tr>`) +
       "</tbody></table></div></div>"
     );
   }
 
   function renderTeamAndAudit() {
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.team.title"))}</h1><p class="page-subtitle">${th("portal.team.subtitle", { roles: "<code>owner / operator / viewer</code>" })}</p></div>` +
-      '<div class="page-actions">' +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-team-tab="members" data-active="${state.teamTab === "members"}">${esc(t("portal.team.tabMembers", { count: state.members.length }))}</button>` +
-      `<button type="button" class="shadcn-tab" data-team-tab="audit" data-active="${state.teamTab === "audit"}">${esc(t("portal.team.tabAudit", { count: state.auditLogs.length }))}</button>` +
-      "</div>" +
-      (state.teamTab === "members" && isOwner()
-        ? `<button type="button" id="btn-add-member" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.team.addMemberBtn"))}</button>`
-        : "") +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("portal.team.title"),
+        esc(t("portal.team.subtitle")),
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.teamTab === "members"}" class="shadcn-tab" data-team-tab="members" data-active="${state.teamTab === "members"}">${esc(t("portal.team.tabMembers", { count: state.members.length }))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.teamTab === "audit"}" class="shadcn-tab" data-team-tab="audit" data-active="${state.teamTab === "audit"}">${esc(t("portal.team.tabAudit", { count: state.auditLogs.length }))}</button>` +
+          "</div>" +
+          (state.teamTab === "members" && isOwner()
+            ? `<button type="button" id="btn-add-member" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.team.addMemberBtn"))}</button>`
+            : "")
+      ) +
       (state.teamTab === "members"
         ? `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colUserId"))}</th><th>${esc(t("common.role"))}</th><th>${esc(t("portal.team.colAdded"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody>` +
           (state.members.length
@@ -535,10 +645,13 @@
                 "<tr>" +
                 `<td class="mono">${esc(m.user_id)}</td>` +
                 `<td>${UI.statusBadge(m.role)}</td>` +
-                `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(m.created_at))}</td>` +
+                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(m.created_at))}</td>` +
                 `<td class="text-right">${isOwner() ? `<button type="button" class="shadcn-btn-danger btn-xs" data-del-member="${esc(m.user_id)}">${esc(t("common.remove"))}</button>` : '<span class="text-muted">—</span>'}</td></tr>`
               )).join("")
-            : `<tr><td colspan="4" class="td-empty">${esc(t("portal.team.emptyMembers"))}</td></tr>`) +
+            : `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({
+                title: t("portal.team.emptyMembers"),
+                description: t("portal.team.emptyMembersDesc"),
+              })}</td></tr>`) +
           "</tbody></table></div></div>"
         : `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colAction"))}</th><th>${esc(t("portal.team.colActor"))}</th><th>${esc(t("portal.team.colTarget"))}</th><th>${esc(t("common.time"))}</th></tr></thead><tbody>` +
           (state.auditLogs.length
@@ -547,9 +660,9 @@
                 `<td class="mono font-medium">${esc(l.action)}</td>` +
                 `<td class="mono text-11 text-muted">${esc(l.actor_type)}:${esc(l.actor_id)}</td>` +
                 `<td class="mono text-11">${esc(l.target || "—")}</td>` +
-                `<td class="text-muted whitespace-nowrap">${esc(UI.formatTime(l.created_at))}</td></tr>`
+                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(l.created_at))}</td></tr>`
               )).join("")
-            : `<tr><td colspan="4" class="td-empty">${esc(t("portal.team.emptyAudit"))}</td></tr>`) +
+            : `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({ title: t("portal.team.emptyAudit") })}</td></tr>`) +
           "</tbody></table></div></div>")
     );
   }
@@ -566,37 +679,40 @@
       { id: "xiaomi", title: t("portal.settings.vendor.xiaomi.title"), sub: t("portal.settings.vendor.xiaomi.sub"), btn: t("portal.settings.vendor.xiaomi.btn") },
     ];
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.settings.title"))}</h1><p class="page-subtitle">${esc(t("portal.settings.subtitle"))}</p></div>` +
-      (app?.has_vendor_cfg ? UI.statusBadge("Configured") : UI.statusBadge("Pending")) +
-      "</div>" +
+      pageHeaderHtml(
+        t("portal.settings.title"),
+        esc(t("portal.settings.subtitle")),
+        app?.has_vendor_cfg
+          ? `<span class="status-plain">${esc(t("status.configured"))}</span>`
+          : `<span class="badge badge-amber">${esc(t("status.pending"))}</span>`
+      ) +
       '<div class="card-grid-3 mb-4">' +
       vendorCards.map((v) => (
         '<div class="shadcn-card card-pad flex-col-between">' +
-        `<div><div class="text-sm font-semibold">${esc(v.title)}</div><p class="text-xs text-muted mt-1">${esc(v.sub)}</p></div>` +
+        `<div><div class="card-title">${esc(v.title)}</div><p class="card-sub">${esc(v.sub)}</p></div>` +
         `<div class="row-between border-top"><span class="text-11 text-muted">${esc(t("portal.settings.writeOnly"))}</span>` +
         (canEdit ? `<button type="button" class="shadcn-btn-outline btn-xs" data-cfg-vendor="${v.id}">${esc(v.btn)}</button>` : `<span class="text-muted text-11">${esc(t("common.readOnly"))}</span>`) +
         "</div></div>"
       )).join("") +
       "</div>" +
       '<div class="card-grid-2">' +
-      '<div class="shadcn-card card-pad stack-md">' +
+      '<form id="wh-form" class="shadcn-card card-pad stack-md">' +
       `<h2 class="card-title">${esc(t("portal.settings.webhookTitle"))}</h2>` +
-      `<p class="text-xs text-muted">${esc(t("portal.settings.webhookDesc"))}</p>` +
-      `<div><label class="field-label">${esc(t("portal.settings.webhookUrlLabel"))}</label><input id="wh-url" class="shadcn-input mono" value="${esc(app?.webhook_url || "")}" placeholder="https://api.example.com/neopush/webhook" /></div>` +
-      `<div><label class="field-label">${esc(t("portal.settings.webhookSecretLabel"))}</label><input id="wh-secret" type="password" class="shadcn-input mono" placeholder="${esc(t("portal.settings.webhookSecretPlaceholder"))}" /></div>` +
-      (canEdit ? `<button type="button" id="btn-save-wh" class="shadcn-btn-primary btn-xs">${esc(t("portal.settings.saveWebhookBtn"))}</button>` : "") +
-      "</div>" +
+      `<p class="card-sub">${esc(t("portal.settings.webhookDesc"))}</p>` +
+      `<div><label class="field-label" for="wh-url">${esc(t("portal.settings.webhookUrlLabel"))}</label><input id="wh-url" type="url" class="shadcn-input mono" value="${esc(app?.webhook_url || "")}" placeholder="https://api.example.com/neopush/webhook" /></div>` +
+      `<div><label class="field-label" for="wh-secret">${esc(t("portal.settings.webhookSecretLabel"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="wh-secret" type="password" class="shadcn-input mono" placeholder="${esc(t("portal.settings.webhookSecretPlaceholder"))}" /></div>` +
+      (canEdit ? `<div><button type="submit" id="btn-save-wh" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.settings.saveWebhookBtn"))}</span></button></div>` : "") +
+      "</form>" +
       '<div class="shadcn-card card-pad stack-md">' +
       `<h2 class="card-title">${esc(t("portal.settings.rotationTitle"))}</h2>` +
-      `<p class="text-xs text-muted">${esc(t("portal.settings.rotationDesc"))}</p>` +
-      '<div class="inset-box stack-sm">' +
-      `<div class="cred-kv"><span class="cred-kv-label">app_id</span><span>${esc(app?.app_id || "")}</span></div>` +
-      `<div class="cred-kv"><span class="cred-kv-label">app_key</span><span>${esc(app?.app_key || "")}</span></div>` +
+      `<p class="card-sub">${esc(t("portal.settings.rotationDesc"))}</p>` +
+      '<div class="inset-box kv-list">' +
+      `<div class="cred-kv"><span class="cred-kv-label">app_id</span><span class="mono">${esc(app?.app_id || "—")}</span></div>` +
+      `<div class="cred-kv"><span class="cred-kv-label">app_key</span><span class="mono">${esc(app?.app_key || "—")}</span></div>` +
       `<div class="cred-kv"><span class="cred-kv-label">qps_limit</span><span>${fmt(app?.qps_limit || 0)}</span></div>` +
       `<div class="cred-kv"><span class="cred-kv-label">daily_user_cap</span><span>${fmt(app?.daily_user_cap || 0)}</span></div>` +
       "</div>" +
-      (isOwner() ? `<button type="button" id="btn-rotate-secret" class="shadcn-btn-outline btn-xs">${icon("key", "ui-icon-xs")}${esc(t("portal.settings.rotateBtn"))}</button>` : `<p class="text-11 text-muted">${esc(t("portal.settings.ownerRequired"))}</p>`) +
+      (isOwner() ? `<div><button type="button" id="btn-rotate-secret" class="shadcn-btn-outline btn-xs">${icon("key", "ui-icon-xs")}${esc(t("portal.settings.rotateBtn"))}</button></div>` : `<p class="text-11 text-muted">${esc(t("portal.settings.ownerRequired"))}</p>`) +
       "</div></div>"
     );
   }
@@ -606,78 +722,77 @@
     const c = state.composer;
     const bytes = new TextEncoder().encode(JSON.stringify(buildPushRequest())).length;
     const over = bytes > PAYLOAD_MAX_BYTES;
-    const acc = (key, num, title, sub) => (
-      `<button type="button" class="accordion-trigger" data-acc="${key}">` +
-      `<div class="row min-w-0"><span class="accordion-step">${num}</span>` +
-      `<div class="min-w-0"><div class="text-sm font-medium">${esc(title)}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div></div>` +
+    const acc = (key, title, sub) => (
+      `<button type="button" class="accordion-trigger" data-acc="${key}" aria-expanded="${Boolean(state.openSections[key])}">` +
+      `<div class="min-w-0"><div class="text-sm font-medium">${esc(title)}</div><div class="text-xs text-muted truncate">${esc(sub)}</div></div>` +
       icon(state.openSections[key] ? "chevron-up" : "chevron-down", "ui-icon-sm") +
       "</button>"
     );
 
     const formHtml =
-      '<div class="stack-lg">' +
-      '<div class="shadcn-card">' +
-      acc("payload", "1", t("portal.compose.secPayload"), c.title || t("portal.compose.untitled")) +
+      '<div class="shadcn-card accordion-group">' +
+      '<div class="accordion-section">' +
+      acc("payload", t("portal.compose.secPayload"), c.title || t("portal.compose.untitled")) +
       (state.openSections.payload
         ? '<div class="accordion-body">' +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("common.title"))}</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
-          `<div><label class="field-label">${esc(t("portal.compose.subtitleLabel"))}</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
+          `<div><label class="field-label" for="c-title">${esc(t("common.title"))}</label><input id="c-title" class="shadcn-input" value="${esc(c.title)}" /></div>` +
+          `<div><label class="field-label" for="c-subtitle">${esc(t("portal.compose.subtitleLabel"))}</label><input id="c-subtitle" class="shadcn-input" value="${esc(c.subtitle)}" /></div>` +
           "</div>" +
-          `<div><label class="field-label">${esc(t("common.body"))}</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
+          `<div><label class="field-label" for="c-body">${esc(t("common.body"))}</label><textarea id="c-body" class="shadcn-textarea" rows="2">${esc(c.body)}</textarea></div>` +
           '<div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("portal.compose.deepLinkLabel"))}</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
-          `<div><label class="field-label">${esc(t("portal.compose.templateCodeLabel"))}</label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
+          `<div><label class="field-label" for="c-deeplink">${esc(t("portal.compose.deepLinkLabel"))}</label><input id="c-deeplink" class="shadcn-input mono" value="${esc(c.deepLink)}" /></div>` +
+          `<div><label class="field-label" for="c-tplcode">${esc(t("portal.compose.templateCodeLabel"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="c-tplcode" class="shadcn-input mono" value="${esc(c.templateCode)}" /></div>` +
           "</div>" +
           `<label class="shadcn-checkbox-row"><input id="c-chk-img" type="checkbox" ${c.includeImage ? "checked" : ""} /> ${esc(t("portal.compose.attachImage"))}</label>` +
           "</div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("target", "2", t("portal.compose.secTarget"), t("portal.compose.targetSub", { target: c.targetType })) +
+      '<div class="accordion-section">' +
+      acc("target", t("portal.compose.secTarget"), t("portal.compose.targetSub", { target: c.targetType })) +
       (state.openSections.target
         ? '<div class="accordion-body">' +
-          '<div class="shadcn-tabs-list tabs-grid-5">' +
+          '<div class="shadcn-tabs-list tabs-grid-5" role="tablist">' +
           ["user", "device", "topic", "tag", "broadcast"].map((tt) =>
-            `<button type="button" class="shadcn-tab" data-t-type="${tt}" data-active="${c.targetType === tt}">${tt}</button>`
+            `<button type="button" role="tab" aria-selected="${c.targetType === tt}" class="shadcn-tab" data-t-type="${tt}" data-active="${c.targetType === tt}">${tt}</button>`
           ).join("") +
           "</div>" +
           (c.targetType === "user"
-            ? `<div><label class="field-label">${esc(t("portal.compose.userIdsLabel"))}</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" /></div>`
+            ? `<div><label class="field-label" for="c-users">${esc(t("portal.compose.userIdsLabel"))}</label><input id="c-users" class="shadcn-input mono" value="${esc(c.userIds)}" /></div>`
             : c.targetType === "device"
-            ? `<div><label class="field-label">${esc(t("portal.compose.deviceIdsLabel"))}</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" /></div>`
+            ? `<div><label class="field-label" for="c-devices">${esc(t("portal.compose.deviceIdsLabel"))}</label><input id="c-devices" class="shadcn-input mono" value="${esc(c.deviceIds)}" /></div>`
             : c.targetType === "topic"
-            ? `<div><label class="field-label">${esc(t("common.topic"))}</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" /></div>`
+            ? `<div><label class="field-label" for="c-topic">${esc(t("common.topic"))}</label><input id="c-topic" class="shadcn-input mono" value="${esc(c.topic)}" /></div>`
             : c.targetType === "tag"
             ? '<div class="form-grid-2">' +
-              `<div><label class="field-label">ALL</label><input id="c-tag-all" class="shadcn-input mono" value="${esc(c.tagAll)}" /></div>` +
-              `<div><label class="field-label">ANY</label><input id="c-tag-any" class="shadcn-input mono" value="${esc(c.tagAny)}" /></div>` +
-              `<div><label class="field-label">NOT</label><input id="c-tag-not" class="shadcn-input mono" value="${esc(c.tagNot)}" /></div></div>`
-            : `<div class="inset-box text-xs text-muted">${esc(t("portal.compose.broadcastNote"))}</div>`) +
+              `<div><label class="field-label" for="c-tag-all">ALL</label><input id="c-tag-all" class="shadcn-input mono" value="${esc(c.tagAll)}" /></div>` +
+              `<div><label class="field-label" for="c-tag-any">ANY</label><input id="c-tag-any" class="shadcn-input mono" value="${esc(c.tagAny)}" /></div>` +
+              `<div><label class="field-label" for="c-tag-not">NOT</label><input id="c-tag-not" class="shadcn-input mono" value="${esc(c.tagNot)}" /></div></div>`
+            : `<p class="text-xs text-muted">${esc(t("portal.compose.broadcastNote"))}</p>`) +
           "</div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("delivery", "3", t("portal.compose.secDelivery"), t("portal.compose.deliverySub", { qos: c.qos, ttl: c.ttlSec })) +
+      '<div class="accordion-section">' +
+      acc("delivery", t("portal.compose.secDelivery"), t("portal.compose.deliverySub", { qos: c.qos, ttl: c.ttlSec })) +
       (state.openSections.delivery
         ? '<div class="accordion-body"><div class="form-grid-2">' +
-          `<div><label class="field-label">${esc(t("common.qos"))}</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>QoS 1</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>QoS 0</option></select></div>` +
-          `<div><label class="field-label">${esc(t("portal.compose.ttlLabel"))}</label><input id="c-ttl" type="number" class="shadcn-input mono" value="${esc(c.ttlSec)}" /></div>` +
-          `<div><label class="field-label">${esc(t("portal.compose.collapseKeyLabel"))}</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
-          `<div><label class="field-label">${esc(t("portal.compose.rateLimitLabel"))}</label><input id="c-qps" type="number" class="shadcn-input mono" value="${esc(c.rateLimitQps)}" /></div>` +
+          `<div><label class="field-label" for="c-qos">${esc(t("common.qos"))}</label><select id="c-qos" class="shadcn-select"><option value="1" ${Number(c.qos) === 1 ? "selected" : ""}>QoS 1</option><option value="0" ${Number(c.qos) === 0 ? "selected" : ""}>QoS 0</option></select></div>` +
+          `<div><label class="field-label" for="c-ttl">${esc(t("portal.compose.ttlLabel"))}</label><input id="c-ttl" type="number" min="0" class="shadcn-input mono tabular-nums" value="${esc(c.ttlSec)}" /></div>` +
+          `<div><label class="field-label" for="c-collapse">${esc(t("portal.compose.collapseKeyLabel"))}</label><input id="c-collapse" class="shadcn-input mono" value="${esc(c.collapseKey)}" /></div>` +
+          `<div><label class="field-label" for="c-qps">${esc(t("portal.compose.rateLimitLabel"))}</label><input id="c-qps" type="number" min="0" class="shadcn-input mono tabular-nums" value="${esc(c.rateLimitQps)}" /></div>` +
           "</div></div>"
         : "") +
       "</div>" +
-      '<div class="shadcn-card">' +
-      acc("schedule", "4", t("portal.compose.secSchedule"), c.scheduleMode === "now" ? t("portal.compose.sendImmediately") : t("portal.compose.scheduledSub", { time: c.scheduleAt || t("portal.compose.pickTime") })) +
+      '<div class="accordion-section">' +
+      acc("schedule", t("portal.compose.secSchedule"), c.scheduleMode === "now" ? t("portal.compose.sendImmediately") : t("portal.compose.scheduledSub", { time: c.scheduleAt || t("portal.compose.pickTime") })) +
       (state.openSections.schedule
         ? '<div class="accordion-body">' +
-          '<div class="shadcn-tabs-list">' +
-          `<button type="button" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">${esc(t("portal.compose.sendNow"))}</button>` +
-          `<button type="button" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">${esc(t("portal.compose.scheduled"))}</button>` +
+          '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${c.scheduleMode === "now"}" class="shadcn-tab" data-sched="now" data-active="${c.scheduleMode === "now"}">${esc(t("portal.compose.sendNow"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${c.scheduleMode === "scheduled"}" class="shadcn-tab" data-sched="scheduled" data-active="${c.scheduleMode === "scheduled"}">${esc(t("portal.compose.scheduled"))}</button>` +
           "</div>" +
           (c.scheduleMode === "scheduled"
-            ? `<div class="form-grid-2"><div><label class="field-label">${esc(t("portal.compose.fireAtLabel"))}</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div><label class="shadcn-checkbox-row"><input id="c-respect-tz" type="checkbox" ${c.respectTimezone ? "checked" : ""} /> ${esc(t("portal.compose.respectTimezone"))}</label></div>`
+            ? `<div class="form-grid-2"><div><label class="field-label" for="c-sched-at">${esc(t("portal.compose.fireAtLabel"))}</label><input id="c-sched-at" type="datetime-local" class="shadcn-input mono" value="${esc(c.scheduleAt)}" /></div><label class="shadcn-checkbox-row"><input id="c-respect-tz" type="checkbox" ${c.respectTimezone ? "checked" : ""} /> ${esc(t("portal.compose.respectTimezone"))}</label></div>`
             : "") +
           "</div>"
         : "") +
@@ -685,23 +800,25 @@
 
     const jsonHtml =
       '<div class="shadcn-card card-pad stack-md">' +
-      `<div class="row-between"><span class="text-sm font-medium">${esc(t("portal.compose.rawJsonTitle"))}</span><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
+      `<div class="row-between"><label class="text-sm font-medium" for="raw-json-ed">${esc(t("portal.compose.rawJsonTitle"))}</label><button type="button" id="btn-copy-json" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button></div>` +
       `<textarea id="raw-json-ed" class="shadcn-textarea shadcn-textarea-code" rows="15">${esc(JSON.stringify(buildPushRequest(), null, 2))}</textarea>` +
       `<div class="row-between"><span class="text-xs text-muted">${esc(t("portal.compose.syncsWithForm"))}</span><button type="button" id="btn-apply-json" class="shadcn-btn-primary btn-xs">${esc(t("portal.compose.applyToForm"))}</button></div>` +
       "</div>";
 
     return (
-      '<div class="page-header">' +
-      `<div><h1 class="page-title">${esc(t("portal.compose.title"))}</h1><p class="page-subtitle">${th("portal.compose.subtitle", { appKey: `<code>${esc(currentApp()?.app_key || "")}</code>` })}</p></div>` +
-      '<div class="shadcn-tabs-list">' +
-      `<button type="button" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">${esc(t("portal.compose.tabForm"))}</button>` +
-      `<button type="button" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">${esc(t("portal.compose.tabJson"))}</button>` +
-      "</div></div>" +
+      pageHeaderHtml(
+        t("portal.compose.title"),
+        `<code>${esc(currentApp()?.app_key || "")}</code>`,
+        '<div class="shadcn-tabs-list" role="tablist">' +
+          `<button type="button" role="tab" aria-selected="${state.composerTab === "form"}" class="shadcn-tab" data-comp-tab="form" data-active="${state.composerTab === "form"}">${esc(t("portal.compose.tabForm"))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.composerTab === "json"}" class="shadcn-tab" data-comp-tab="json" data-active="${state.composerTab === "json"}">${esc(t("portal.compose.tabJson"))}</button>` +
+          "</div>"
+      ) +
       '<div class="compose-grid"><div class="stack-lg">' +
       (state.composerTab === "form" ? formHtml : jsonHtml) +
       '<div class="shadcn-card compose-footer">' +
-      `<div class="row"><span class="mono text-xs ${over ? "text-red font-semibold" : "text-muted"}">${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B</span>` +
-      `<progress class="byte-meter ${over ? "over" : ""}" value="${Math.min(bytes, PAYLOAD_MAX_BYTES)}" max="${PAYLOAD_MAX_BYTES}"></progress></div>` +
+      `<div class="row"><span id="compose-byte-count" class="mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}">${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B</span>` +
+      `<progress id="compose-byte-meter" class="byte-meter ${over ? "over" : ""}" value="${Math.min(bytes, PAYLOAD_MAX_BYTES)}" max="${PAYLOAD_MAX_BYTES}"></progress></div>` +
       `<div class="row"><button type="button" class="shadcn-btn-outline btn-xs" data-jump="campaigns">${esc(t("common.cancel"))}</button>` +
       `<button type="button" id="btn-review-push" class="shadcn-btn-primary btn-xs" ${over || !canOperate() ? "disabled" : ""}>${esc(t("portal.compose.reviewPublish"))}</button></div>` +
       '</div></div><div class="compose-right stack-lg" id="compose-right-pane">' +
@@ -714,33 +831,60 @@
     );
   }
 
+  async function openInspectTaskModal(taskId) {
+    const task = state.tasks.find((x) => String(x.task_id) === String(taskId))
+      || (state.overview.recent_tasks || []).find((x) => String(x.task_id) === String(taskId));
+    let funnel = {};
+    try { funnel = (await api("GET", `${appBase()}/tasks/${encodeURIComponent(taskId)}/stats`)).funnel || {}; } catch (_) {}
+    UI.openModal({
+      title: t("portal.campaigns.inspectTitle", { id: taskId }),
+      wide: true,
+      bodyHtml:
+        '<div class="metric-strip">' +
+        ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
+          `<div class="metric-strip-item"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="metric-strip-value">${fmt(funnel[k] || 0)}</div></div>`
+        ).join("") +
+        `</div><pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
+      footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+      onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
+    });
+  }
+
   function openQuickTestModal(prefillDevice) {
     if (!state.appId || !canOperate()) return UI.toast(t("portal.quickTest.roleRequired"), t("portal.quickTest.roleRequiredDesc"), "error");
     UI.openModal({
       title: t("portal.quickTest.modalTitle"),
       bodyHtml:
+        '<form id="qt-form" class="stack-md">' +
         '<div class="form-grid-2">' +
-        `<div><label class="field-label">${esc(t("common.targetType"))}</label><select id="qt-type" class="shadcn-select"><option value="device" ${prefillDevice ? "selected" : ""}>device</option><option value="user" ${!prefillDevice ? "selected" : ""}>user</option><option value="topic">topic</option></select></div>` +
-        `<div><label class="field-label">${esc(t("common.target"))}</label><input id="qt-target" class="shadcn-input mono" value="${esc(prefillDevice || "user-1")}" /></div>` +
+        `<div><label class="field-label" for="qt-type">${esc(t("common.targetType"))}</label><select id="qt-type" class="shadcn-select"><option value="device" ${prefillDevice ? "selected" : ""}>device</option><option value="user" ${!prefillDevice ? "selected" : ""}>user</option><option value="topic">topic</option></select></div>` +
+        `<div><label class="field-label" for="qt-target">${esc(t("common.target"))}</label><input id="qt-target" class="shadcn-input mono" value="${esc(prefillDevice || "user-1")}" /></div>` +
         "</div>" +
-        `<div><label class="field-label">${esc(t("common.title"))}</label><input id="qt-title" class="shadcn-input" value="${esc(t("portal.quickTest.defaultTitle"))}" /></div>` +
-        `<div><label class="field-label">${esc(t("common.body"))}</label><input id="qt-body" class="shadcn-input" value="${esc(t("portal.quickTest.defaultBody"))}" /></div>`,
-      footerHtml: `<button type="button" id="qt-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="qt-s" class="shadcn-btn-primary btn-xs">${esc(t("portal.quickTest.sendBtn"))}</button>`,
+        `<div><label class="field-label" for="qt-title">${esc(t("common.title"))}</label><input id="qt-title" class="shadcn-input" value="${esc(t("portal.quickTest.defaultTitle"))}" /></div>` +
+        `<div><label class="field-label" for="qt-body">${esc(t("common.body"))}</label><input id="qt-body" class="shadcn-input" value="${esc(t("portal.quickTest.defaultBody"))}" /></div>` +
+        "</form>",
+      footerHtml: `<button type="button" id="qt-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="qt-form" id="qt-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.quickTest.sendBtn"))}</span></button>`,
       onMount: () => {
         document.getElementById("qt-c").addEventListener("click", UI.closeModal);
-        document.getElementById("qt-s").addEventListener("click", async () => {
+        document.getElementById("qt-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
           const tt = document.getElementById("qt-type").value;
           const tg = document.getElementById("qt-target").value.trim();
           const body = { target_type: tt, payload: { title: document.getElementById("qt-title").value, body: document.getElementById("qt-body").value } };
           if (tt === "user") body.user_ids = [tg];
           if (tt === "device") body.device_ids = [tg];
           if (tt === "topic") body.topic = tg;
+          const btn = document.getElementById("qt-s");
+          UI.setButtonLoading(btn, true);
           try {
             const res = await api("POST", `${appBase()}/push`, body);
             UI.closeModal();
             UI.toast(t("portal.quickTest.sentToast"), `task_id=${res.task_id}`);
             await loadAppData();
-          } catch (err) { UI.toast(t("portal.quickTest.failedToast"), err.message, "error"); }
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("portal.quickTest.failedToast"), err.message, "error");
+          }
         });
       },
     });
@@ -750,22 +894,36 @@
     UI.openModal({
       title: t("portal.newApp.modalTitle"),
       bodyHtml:
-        `<div><label class="field-label">${esc(t("common.appKey"))}</label><input id="na-key" class="shadcn-input mono" placeholder="acme_mobile_prod" /></div>` +
-        `<div><label class="field-label">${esc(t("portal.newApp.displayNameLabel"))}</label><input id="na-name" class="shadcn-input" placeholder="Acme Mobile Prod" /></div>`,
-      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("portal.newApp.createBtn"))}</button>`,
+        '<form id="na-form" class="stack-md" novalidate>' +
+        `<div><label class="field-label" for="na-key">${esc(t("common.appKey"))}</label><input id="na-key" class="shadcn-input mono" placeholder="acme_mobile_prod" required /></div>` +
+        `<div><label class="field-label" for="na-name">${esc(t("portal.newApp.displayNameLabel"))}</label><input id="na-name" class="shadcn-input" placeholder="Acme Mobile Prod" required /></div>` +
+        "</form>",
+      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="na-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.newApp.createBtn"))}</span></button>`,
       onMount: () => {
+        const keyEl = document.getElementById("na-key");
+        const nameEl = document.getElementById("na-name");
+        const checkKey = UI.validateField(keyEl, (v) => v.trim().length > 0, t("common.requiredField"));
+        const checkName = UI.validateField(nameEl, (v) => v.trim().length > 0, t("common.requiredField"));
         document.getElementById("m-c").addEventListener("click", UI.closeModal);
-        document.getElementById("m-s").addEventListener("click", async () => {
+        document.getElementById("na-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (!checkKey()) return keyEl.focus();
+          if (!checkName()) return nameEl.focus();
+          const btn = document.getElementById("m-s");
+          UI.setButtonLoading(btn, true);
           try {
             const res = await api("POST", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/apps`, {
-              app_key: document.getElementById("na-key").value.trim(),
-              name: document.getElementById("na-name").value.trim(),
+              app_key: keyEl.value.trim(),
+              name: nameEl.value.trim(),
             });
             UI.closeModal();
             showSecretOnceModal(t("portal.newApp.createdModalTitle"), res.app_secret, `app_id: ${res.app_id}\napp_key: ${res.app_key}`);
             state.appId = String(res.app_id);
             await loadApps();
-          } catch (err) { UI.toast(t("portal.newApp.createFailed"), err.message, "error"); }
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("portal.newApp.createFailed"), err.message, "error");
+          }
         });
       },
     });
@@ -801,26 +959,236 @@
       wide: true,
       bodyHtml:
         `<p class="text-xs text-muted">${esc(t("portal.settings.vendorModalDesc"))}</p>` +
+        `<label class="field-label" for="vc-json">JSON</label>` +
         `<textarea id="vc-json" class="shadcn-textarea shadcn-textarea-code" rows="10">${esc(JSON.stringify(sample, null, 2))}</textarea>`,
-      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("portal.settings.saveEncryptedBtn"))}</button>`,
+      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.settings.saveEncryptedBtn"))}</span></button>`,
       onMount: () => {
         document.getElementById("m-c").addEventListener("click", UI.closeModal);
         document.getElementById("m-s").addEventListener("click", async () => {
+          const btn = document.getElementById("m-s");
+          let parsed;
           try {
-            const parsed = JSON.parse(document.getElementById("vc-json").value);
+            parsed = JSON.parse(document.getElementById("vc-json").value);
+          } catch (err) {
+            return UI.toast(t("portal.settings.saveFailed"), err.message, "error");
+          }
+          UI.setButtonLoading(btn, true);
+          try {
             await api("PUT", `${appBase()}/vendor-configs`, parsed);
             UI.closeModal();
             UI.toast(t("portal.settings.vendorSavedToast"), t("portal.settings.vendorSavedDesc", { vendor: vendor.toUpperCase() }));
             await loadApps();
-          } catch (err) { UI.toast(t("portal.settings.saveFailed"), err.message, "error"); }
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("portal.settings.saveFailed"), err.message, "error");
+          }
         });
       },
     });
   }
 
+  function openRegisterDeviceModal() {
+    UI.openModal({
+      title: t("portal.devices.regModalTitle"),
+      bodyHtml:
+        '<form id="rd-form" class="stack-md" novalidate>' +
+        '<div class="form-grid-2">' +
+        `<div><label class="field-label" for="rd-id">${esc(t("common.device"))}</label><input id="rd-id" class="shadcn-input mono" required /></div>` +
+        `<div><label class="field-label" for="rd-u">${esc(t("common.user"))}</label><input id="rd-u" class="shadcn-input mono" /></div>` +
+        `<div><label class="field-label" for="rd-p">${esc(t("common.platform"))}</label><select id="rd-p" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>` +
+        `<div><label class="field-label" for="rd-v">${esc(t("common.vendor"))}</label><select id="rd-v" class="shadcn-select"><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option><option value="none">none</option></select></div>` +
+        `</div><div><label class="field-label" for="rd-tok">${esc(t("common.pushToken"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="rd-tok" class="shadcn-input mono" /></div>` +
+        `<div><label class="field-label" for="rd-tags">${esc(t("common.tags"))} <span class="text-muted">${esc(t("common.optional"))}</span></label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>` +
+        "</form>",
+      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="rd-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.register"))}</span></button>`,
+      onMount: () => {
+        const idEl = document.getElementById("rd-id");
+        const checkId = UI.validateField(idEl, (v) => v.trim().length > 0, t("common.requiredField"));
+        document.getElementById("m-c").addEventListener("click", UI.closeModal);
+        document.getElementById("rd-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (!checkId()) return idEl.focus();
+          const btn = document.getElementById("m-s");
+          UI.setButtonLoading(btn, true);
+          try {
+            await api("POST", `${appBase()}/devices`, {
+              device_id: idEl.value.trim(),
+              user_id: document.getElementById("rd-u").value.trim(),
+              platform: document.getElementById("rd-p").value,
+              vendor: document.getElementById("rd-v").value,
+              push_token: document.getElementById("rd-tok").value.trim(),
+              tags: splitCSV(document.getElementById("rd-tags").value),
+            });
+            UI.closeModal();
+            UI.toast(t("portal.devices.regSuccess"), t("portal.devices.regSuccessDesc"));
+            await loadAppData();
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("portal.devices.regFailed"), err.message, "error");
+          }
+        });
+      },
+    });
+  }
+
+  function openNewTemplateModal() {
+    UI.openModal({
+      title: t("portal.templates.modalTitle"),
+      bodyHtml:
+        '<form id="nt-form" class="stack-md" novalidate>' +
+        `<div class="form-grid-2"><div><label class="field-label" for="nt-code">${esc(t("portal.templates.codeLabel"))}</label><input id="nt-code" class="shadcn-input mono" required /></div><div><label class="field-label" for="nt-loc">${esc(t("common.locale"))}</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div></div>` +
+        `<div><label class="field-label" for="nt-title">${esc(t("portal.templates.titleLabel"))}</label><input id="nt-title" class="shadcn-input" required /></div>` +
+        `<div><label class="field-label" for="nt-body">${esc(t("portal.templates.bodyLabel"))}</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>` +
+        "</form>",
+      footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="nt-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.save"))}</span></button>`,
+      onMount: () => {
+        const codeEl = document.getElementById("nt-code");
+        const titleEl = document.getElementById("nt-title");
+        const checkCode = UI.validateField(codeEl, (v) => v.trim().length > 0, t("common.requiredField"));
+        const checkTitle = UI.validateField(titleEl, (v) => v.trim().length > 0, t("common.requiredField"));
+        document.getElementById("m-c").addEventListener("click", UI.closeModal);
+        document.getElementById("nt-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (!checkCode()) return codeEl.focus();
+          if (!checkTitle()) return titleEl.focus();
+          const payload = {
+            template_code: codeEl.value.trim(),
+            locale: document.getElementById("nt-loc").value.trim() || "en-US",
+            title_tpl: titleEl.value,
+            body_tpl: document.getElementById("nt-body").value,
+          };
+          const btn = document.getElementById("m-s");
+          UI.setButtonLoading(btn, true);
+          try {
+            const res = await api("POST", `${appBase()}/templates`, payload);
+            state.templates = [Object.assign({}, payload, { version: res.version || 1 })].concat(state.templates.filter((x) => x.template_code !== payload.template_code));
+            UI.closeModal();
+            renderViewContent();
+            UI.toast(t("portal.templates.savedToast"), payload.template_code);
+          } catch (err) {
+            UI.setButtonLoading(btn, false);
+            UI.toast(t("portal.templates.saveFailed"), err.message, "error");
+          }
+        });
+      },
+    });
+  }
+
+  function bindCampaignRowActions() {
+    document.querySelectorAll('[data-jump="compose"]').forEach((b) =>
+      b.addEventListener("click", () => setView("compose"))
+    );
+    const clr = document.getElementById("btn-clear-cmp-filters");
+    if (clr) clr.addEventListener("click", () => {
+      state.campaignSearch = "";
+      state.campaignStatusFilter = "All";
+      renderViewContent();
+    });
+    UI.bindClickableRows(document, "tr[data-inspect-task]", (row) => openInspectTaskModal(row.getAttribute("data-inspect-task")));
+    document.querySelectorAll("button[data-inspect-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openInspectTaskModal(b.getAttribute("data-inspect-task"));
+      })
+    );
+    document.querySelectorAll("[data-dup-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
+        if (!task) return;
+        const p = UI.parseJSONSafe(task.payload, {});
+        state.composer.title = p.title || "";
+        state.composer.body = p.body || "";
+        state.composer.targetType = task.target_type || "user";
+        state.composer.qos = Number(task.qos || 0);
+        setView("compose");
+      })
+    );
+    document.querySelectorAll("[data-cancel-task]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = b.getAttribute("data-cancel-task");
+        UI.confirm({
+          title: t("confirm.cancelTaskTitle", { id }),
+          description: t("confirm.cancelTaskDesc"),
+          confirmLabel: t("common.cancel"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              const res = await api("POST", `${appBase()}/tasks/${encodeURIComponent(id)}/cancel`, {});
+              UI.toast(res.cancelled ? t("portal.campaigns.cancelledToast") : t("portal.campaigns.cannotCancelToast"), id);
+              await loadAppData();
+            } catch (err) {
+              UI.toast(t("portal.campaigns.cancelFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
+      })
+    );
+  }
+
+  function updateCampaignsTable() {
+    const tbody = document.getElementById("campaigns-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = renderCampaignRows();
+    bindCampaignRowActions();
+  }
+
+  function bindDeviceRowActions() {
+    document.querySelectorAll("[data-open-reg-dev]").forEach((b) =>
+      b.addEventListener("click", openRegisterDeviceModal)
+    );
+    const clr = document.getElementById("btn-clear-dev-filters");
+    if (clr) clr.addEventListener("click", () => {
+      state.deviceSearch = "";
+      state.devicePlatformFilter = "All";
+      renderViewContent();
+    });
+    document.querySelectorAll("[data-test-dev]").forEach((b) =>
+      b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev")))
+    );
+    document.querySelectorAll("[data-copy-dev]").forEach((b) =>
+      b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("portal.devices.copiedToast")))
+    );
+    document.querySelectorAll("[data-del-dev]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const id = b.getAttribute("data-del-dev");
+        UI.confirm({
+          title: t("confirm.deleteDeviceTitle", { id }),
+          description: t("confirm.deleteDeviceDesc"),
+          confirmLabel: t("common.delete"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              await api("DELETE", `${appBase()}/devices/${encodeURIComponent(id)}`);
+              UI.toast(t("portal.devices.deletedToast"), id);
+              await loadAppData();
+            } catch (err) {
+              UI.toast(t("portal.devices.deleteFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
+      })
+    );
+  }
+
+  function updateDevicesTable() {
+    const tbody = document.getElementById("devices-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = renderDeviceRows();
+    bindDeviceRowActions();
+  }
+
   function bindView() {
+    UI.bindTabKeyboard(document.getElementById("view-root"));
+
+    const retryBtn = document.getElementById("btn-retry-load");
+    if (retryBtn) retryBtn.addEventListener("click", loadAppData);
+
     document.querySelectorAll("[data-jump]").forEach((b) =>
-      b.addEventListener("click", () => { state.activeView = b.getAttribute("data-jump"); renderAll(); })
+      b.addEventListener("click", () => setView(b.getAttribute("data-jump")))
     );
     const emptyNew = document.getElementById("btn-empty-new-app");
     if (emptyNew) emptyNew.addEventListener("click", openNewAppModal);
@@ -849,13 +1217,18 @@
 
     if (state.activeView === "overview") {
       document.querySelectorAll("[data-ov-chart]").forEach((b) =>
-        b.addEventListener("click", () => { state.overviewChart = b.getAttribute("data-ov-chart"); renderAll(); })
+        b.addEventListener("click", () => { state.overviewChart = b.getAttribute("data-ov-chart"); renderViewContent(); })
+      );
+      document.querySelectorAll("button.list-row[data-inspect-task]").forEach((b) =>
+        b.addEventListener("click", () => openInspectTaskModal(b.getAttribute("data-inspect-task")))
       );
       const rf = document.getElementById("btn-refresh-ov");
       if (rf) rf.addEventListener("click", loadAppData);
       const canvas = document.getElementById("overview-chart");
       if (canvas) {
         const isDark = UI.getTheme() === "dark";
+        const primary = isDark ? "#e4e4e7" : "#18181b";
+        const soft = "#71717a";
         if (state.overviewChart === "funnel") {
           const f = state.overview.funnel_totals || {};
           UI.drawBarChart(canvas, {
@@ -870,7 +1243,7 @@
               t("funnel.revoked"),
             ],
             values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked].map((x) => Number(x || 0)),
-            colors: [isDark ? "#fafafa" : "#18181b", "#3b82f6", "#10b981", "#14b8a6", "#6366f1", "#ef4444", "#f59e0b"],
+            colors: [primary, primary, primary, soft, soft, "#dc2626", "#d97706"],
           });
         } else {
           const map = new Map();
@@ -885,8 +1258,8 @@
             isDark,
             labels: labels.length ? labels : [t("common.today")],
             datasets: [
-              { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: isDark ? "#fafafa" : "#18181b", fill: isDark ? "rgba(250,250,250,0.08)" : "rgba(24,24,27,0.08)" },
-              { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: "#10b981", fill: "rgba(16,185,129,0.1)" },
+              { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: primary },
+              { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: soft },
             ],
           });
         }
@@ -895,60 +1268,24 @@
 
     if (state.activeView === "campaigns") {
       const s = document.getElementById("inp-cmp-search");
-      if (s) s.addEventListener("input", (e) => { state.campaignSearch = e.target.value; renderAll(); restoreFocus("inp-cmp-search", e.target.value.length); });
+      if (s) s.addEventListener("input", (e) => {
+        state.campaignSearch = e.target.value;
+        updateCampaignsTable();
+      });
       document.querySelectorAll("[data-cmp-filter]").forEach((b) =>
-        b.addEventListener("click", () => { state.campaignStatusFilter = b.getAttribute("data-cmp-filter"); renderAll(); })
+        b.addEventListener("click", () => {
+          state.campaignStatusFilter = b.getAttribute("data-cmp-filter");
+          renderViewContent();
+        })
       );
       const rf = document.getElementById("btn-rf-tasks");
       if (rf) rf.addEventListener("click", loadAppData);
-      document.querySelectorAll("[data-inspect-task]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-inspect-task");
-          const task = state.tasks.find((x) => String(x.task_id) === id);
-          let funnel = {};
-          try { funnel = (await api("GET", `${appBase()}/tasks/${encodeURIComponent(id)}/stats`)).funnel || {}; } catch (_) {}
-          UI.openModal({
-            title: t("portal.campaigns.inspectTitle", { id }),
-            wide: true,
-            bodyHtml:
-              '<div class="kpi-grid">' +
-              ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
-                `<div class="shadcn-card card-pad-sm"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="kpi-value">${fmt(funnel[k] || 0)}</div></div>`
-              ).join("") +
-              `</div><pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
-            footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
-            onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
-          });
-        })
-      );
-      document.querySelectorAll("[data-dup-task]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
-          if (!task) return;
-          const p = UI.parseJSONSafe(task.payload, {});
-          state.composer.title = p.title || "";
-          state.composer.body = p.body || "";
-          state.composer.targetType = task.target_type || "user";
-          state.composer.qos = Number(task.qos || 0);
-          state.activeView = "compose";
-          renderAll();
-        })
-      );
-      document.querySelectorAll("[data-cancel-task]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-cancel-task");
-          try {
-            const res = await api("POST", `${appBase()}/tasks/${encodeURIComponent(id)}/cancel`, {});
-            UI.toast(res.cancelled ? t("portal.campaigns.cancelledToast") : t("portal.campaigns.cannotCancelToast"), id);
-            await loadAppData();
-          } catch (err) { UI.toast(t("portal.campaigns.cancelFailed"), err.message, "error"); }
-        })
-      );
+      bindCampaignRowActions();
     }
 
     if (state.activeView === "audiences") {
       document.querySelectorAll("[data-aud-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.audienceTab = b.getAttribute("data-aud-tab"); renderAll(); })
+        b.addEventListener("click", () => { state.audienceTab = b.getAttribute("data-aud-tab"); renderViewContent(); })
       );
       document.querySelectorAll("[data-target-seg]").forEach((b) =>
         b.addEventListener("click", () => {
@@ -958,28 +1295,40 @@
           state.composer.tagAll = seg.all.join(", ");
           state.composer.tagAny = seg.any.join(", ");
           state.composer.tagNot = seg.not.join(", ");
-          state.activeView = "compose";
-          renderAll();
+          setView("compose");
         })
       );
       document.querySelectorAll("[data-send-topic]").forEach((b) =>
-        b.addEventListener("click", () => { state.composer.targetType = "topic"; state.composer.topic = b.getAttribute("data-send-topic"); state.activeView = "compose"; renderAll(); })
+        b.addEventListener("click", () => {
+          state.composer.targetType = "topic";
+          state.composer.topic = b.getAttribute("data-send-topic");
+          setView("compose");
+        })
       );
       document.querySelectorAll("[data-unsub-topic]").forEach((b) =>
         b.addEventListener("click", () => {
           const tp = b.getAttribute("data-unsub-topic");
           UI.openModal({
             title: t("portal.audiences.unsubTitle", { topic: tp }),
-            bodyHtml: `<div><label class="field-label">${esc(t("common.user"))}</label><input id="u-id" class="shadcn-input mono" placeholder="user-1" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.unsubscribe"))}</button>`,
+            bodyHtml: `<form id="u-form"><label class="field-label" for="u-id">${esc(t("common.user"))}</label><input id="u-id" class="shadcn-input mono" placeholder="user-1" required /></form>`,
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="u-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.unsubscribe"))}</span></button>`,
             onMount: () => {
+              const idEl = document.getElementById("u-id");
+              const checkId = UI.validateField(idEl, (v) => v.trim().length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", async () => {
+              document.getElementById("u-form").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!checkId()) return idEl.focus();
+                const btn = document.getElementById("m-s");
+                UI.setButtonLoading(btn, true);
                 try {
-                  await api("POST", `${appBase()}/topics/unsubscribe`, { user_id: document.getElementById("u-id").value.trim(), topics: [tp] });
+                  await api("POST", `${appBase()}/topics/unsubscribe`, { user_id: idEl.value.trim(), topics: [tp] });
                   UI.closeModal();
                   UI.toast(t("portal.audiences.unsubSuccess"), tp);
-                } catch (err) { UI.toast(t("portal.audiences.unsubFailed"), err.message, "error"); }
+                } catch (err) {
+                  UI.setButtonLoading(btn, false);
+                  UI.toast(t("portal.audiences.unsubFailed"), err.message, "error");
+                }
               });
             },
           });
@@ -991,18 +1340,23 @@
           UI.openModal({
             title: t("portal.audiences.newSegTitle"),
             bodyHtml:
-              `<div><label class="field-label">${esc(t("common.name"))}</label><input id="ns-name" class="shadcn-input" /></div>` +
-              '<div><label class="field-label">ALL</label><input id="ns-all" class="shadcn-input mono" placeholder="vip" /></div>' +
-              '<div><label class="field-label">ANY</label><input id="ns-any" class="shadcn-input mono" placeholder="beta, ios" /></div>' +
-              '<div><label class="field-label">NOT</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>',
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.save"))}</button>`,
+              '<form id="ns-form" class="stack-md" novalidate>' +
+              `<div><label class="field-label" for="ns-name">${esc(t("common.name"))}</label><input id="ns-name" class="shadcn-input" required /></div>` +
+              '<div><label class="field-label" for="ns-all">ALL</label><input id="ns-all" class="shadcn-input mono" placeholder="vip" /></div>' +
+              '<div><label class="field-label" for="ns-any">ANY</label><input id="ns-any" class="shadcn-input mono" placeholder="beta, ios" /></div>' +
+              '<div><label class="field-label" for="ns-not">NOT</label><input id="ns-not" class="shadcn-input mono" placeholder="muted" /></div>' +
+              "</form>",
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="ns-form" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.save"))}</button>`,
             onMount: () => {
+              const nameEl = document.getElementById("ns-name");
+              const checkName = UI.validateField(nameEl, (v) => v.trim().length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", () => {
-                const name = document.getElementById("ns-name").value.trim();
-                if (!name) return;
-                state.segments.unshift({ id: "seg_" + Date.now(), name, all: splitCSV(document.getElementById("ns-all").value), any: splitCSV(document.getElementById("ns-any").value), not: splitCSV(document.getElementById("ns-not").value) });
-                UI.closeModal(); renderAll();
+              document.getElementById("ns-form").addEventListener("submit", (e) => {
+                e.preventDefault();
+                if (!checkName()) return nameEl.focus();
+                state.segments.unshift({ id: "seg_" + Date.now(), name: nameEl.value.trim(), all: splitCSV(document.getElementById("ns-all").value), any: splitCSV(document.getElementById("ns-any").value), not: splitCSV(document.getElementById("ns-not").value) });
+                UI.closeModal();
+                renderViewContent();
               });
             },
           });
@@ -1010,19 +1364,34 @@
           UI.openModal({
             title: t("portal.audiences.subModalTitle"),
             bodyHtml:
-              `<div><label class="field-label">${esc(t("common.user"))}</label><input id="s-u" class="shadcn-input mono" placeholder="user-1" /></div>` +
-              `<div><label class="field-label">${esc(t("portal.audiences.topicsPlaceholder"))}</label><input id="s-t" class="shadcn-input mono" placeholder="order-updates" /></div>`,
-            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.subscribe"))}</button>`,
+              '<form id="sub-form" class="stack-md" novalidate>' +
+              `<div><label class="field-label" for="s-u">${esc(t("common.user"))}</label><input id="s-u" class="shadcn-input mono" placeholder="user-1" required /></div>` +
+              `<div><label class="field-label" for="s-t">${esc(t("portal.audiences.topicsPlaceholder"))}</label><input id="s-t" class="shadcn-input mono" placeholder="order-updates" required /></div>` +
+              "</form>",
+            footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="sub-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.subscribe"))}</span></button>`,
             onMount: () => {
+              const uEl = document.getElementById("s-u");
+              const tEl = document.getElementById("s-t");
+              const checkU = UI.validateField(uEl, (v) => v.trim().length > 0, t("common.requiredField"));
+              const checkT = UI.validateField(tEl, (v) => splitCSV(v).length > 0, t("common.requiredField"));
               document.getElementById("m-c").addEventListener("click", UI.closeModal);
-              document.getElementById("m-s").addEventListener("click", async () => {
-                const topics = splitCSV(document.getElementById("s-t").value);
+              document.getElementById("sub-form").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                if (!checkU()) return uEl.focus();
+                if (!checkT()) return tEl.focus();
+                const topics = splitCSV(tEl.value);
+                const btn = document.getElementById("m-s");
+                UI.setButtonLoading(btn, true);
                 try {
-                  await api("POST", `${appBase()}/topics/subscribe`, { user_id: document.getElementById("s-u").value.trim(), topics });
+                  await api("POST", `${appBase()}/topics/subscribe`, { user_id: uEl.value.trim(), topics });
                   topics.forEach((tp) => { if (!state.topics.includes(tp)) state.topics.unshift(tp); });
-                  UI.closeModal(); renderAll();
+                  UI.closeModal();
+                  renderViewContent();
                   UI.toast(t("portal.audiences.subSuccess"), topics.join(", "));
-                } catch (err) { UI.toast(t("portal.audiences.subFailed"), err.message, "error"); }
+                } catch (err) {
+                  UI.setButtonLoading(btn, false);
+                  UI.toast(t("portal.audiences.subFailed"), err.message, "error");
+                }
               });
             },
           });
@@ -1032,85 +1401,28 @@
 
     if (state.activeView === "devices") {
       const ds = document.getElementById("inp-dev-search");
-      if (ds) ds.addEventListener("input", (e) => { state.deviceSearch = e.target.value; renderAll(); restoreFocus("inp-dev-search", e.target.value.length); });
+      if (ds) ds.addEventListener("input", (e) => {
+        state.deviceSearch = e.target.value;
+        updateDevicesTable();
+      });
       const sp = document.getElementById("sel-dev-plat");
-      if (sp) sp.addEventListener("change", (e) => { state.devicePlatformFilter = e.target.value; renderAll(); });
+      if (sp) sp.addEventListener("change", (e) => {
+        state.devicePlatformFilter = e.target.value;
+        updateDevicesTable();
+      });
       const rf = document.getElementById("btn-rf-devs");
       if (rf) rf.addEventListener("click", loadAppData);
       const reg = document.getElementById("btn-reg-dev");
-      if (reg) reg.addEventListener("click", () => {
-        UI.openModal({
-          title: t("portal.devices.regModalTitle"),
-          bodyHtml:
-            '<div class="form-grid-2">' +
-            `<div><label class="field-label">${esc(t("common.device"))}</label><input id="rd-id" class="shadcn-input mono" /></div>` +
-            `<div><label class="field-label">${esc(t("common.user"))}</label><input id="rd-u" class="shadcn-input mono" /></div>` +
-            `<div><label class="field-label">${esc(t("common.platform"))}</label><select id="rd-p" class="shadcn-select"><option value="ios">ios</option><option value="android">android</option><option value="web">web</option></select></div>` +
-            `<div><label class="field-label">${esc(t("common.vendor"))}</label><select id="rd-v" class="shadcn-select"><option value="apns">apns</option><option value="fcm">fcm</option><option value="webpush">webpush</option><option value="hms">hms</option><option value="xiaomi">xiaomi</option><option value="none">none</option></select></div>` +
-            `</div><div><label class="field-label">${esc(t("common.pushToken"))}</label><input id="rd-tok" class="shadcn-input mono" /></div>` +
-            `<div><label class="field-label">${esc(t("common.tags"))}</label><input id="rd-tags" class="shadcn-input mono" placeholder="vip, beta" /></div>`,
-          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.register"))}</button>`,
-          onMount: () => {
-            document.getElementById("m-c").addEventListener("click", UI.closeModal);
-            document.getElementById("m-s").addEventListener("click", async () => {
-              try {
-                await api("POST", `${appBase()}/devices`, {
-                  device_id: document.getElementById("rd-id").value.trim(),
-                  user_id: document.getElementById("rd-u").value.trim(),
-                  platform: document.getElementById("rd-p").value,
-                  vendor: document.getElementById("rd-v").value,
-                  push_token: document.getElementById("rd-tok").value.trim(),
-                  tags: splitCSV(document.getElementById("rd-tags").value),
-                });
-                UI.closeModal(); UI.toast(t("portal.devices.regSuccess"), t("portal.devices.regSuccessDesc")); await loadAppData();
-              } catch (err) { UI.toast(t("portal.devices.regFailed"), err.message, "error"); }
-            });
-          },
-        });
-      });
-      document.querySelectorAll("[data-test-dev]").forEach((b) =>
-        b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev")))
-      );
-      document.querySelectorAll("[data-copy-dev]").forEach((b) =>
-        b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("portal.devices.copiedToast")))
-      );
-      document.querySelectorAll("[data-del-dev]").forEach((b) =>
-        b.addEventListener("click", async () => {
-          const id = b.getAttribute("data-del-dev");
-          try { await api("DELETE", `${appBase()}/devices/${encodeURIComponent(id)}`); UI.toast(t("portal.devices.deletedToast"), id); await loadAppData(); }
-          catch (err) { UI.toast(t("portal.devices.deleteFailed"), err.message, "error"); }
-        })
-      );
+      if (reg) reg.addEventListener("click", openRegisterDeviceModal);
+      bindDeviceRowActions();
     }
 
     if (state.activeView === "templates") {
       const nt = document.getElementById("btn-new-tpl");
-      if (nt) nt.addEventListener("click", () => {
-        UI.openModal({
-          title: t("portal.templates.modalTitle"),
-          bodyHtml:
-            `<div class="form-grid-2"><div><label class="field-label">${esc(t("portal.templates.codeLabel"))}</label><input id="nt-code" class="shadcn-input mono" /></div><div><label class="field-label">${esc(t("common.locale"))}</label><input id="nt-loc" class="shadcn-input mono" value="en-US" /></div></div>` +
-            `<div><label class="field-label">${esc(t("portal.templates.titleLabel"))}</label><input id="nt-title" class="shadcn-input" /></div>` +
-            `<div><label class="field-label">${esc(t("portal.templates.bodyLabel"))}</label><textarea id="nt-body" class="shadcn-textarea" rows="2"></textarea></div>`,
-          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("common.save"))}</button>`,
-          onMount: () => {
-            document.getElementById("m-c").addEventListener("click", UI.closeModal);
-            document.getElementById("m-s").addEventListener("click", async () => {
-              const payload = {
-                template_code: document.getElementById("nt-code").value.trim(),
-                locale: document.getElementById("nt-loc").value.trim() || "en-US",
-                title_tpl: document.getElementById("nt-title").value,
-                body_tpl: document.getElementById("nt-body").value,
-              };
-              try {
-                const res = await api("POST", `${appBase()}/templates`, payload);
-                state.templates = [Object.assign({}, payload, { version: res.version || 1 })].concat(state.templates.filter((x) => x.template_code !== payload.template_code));
-                UI.closeModal(); renderAll(); UI.toast(t("portal.templates.savedToast"), payload.template_code);
-              } catch (err) { UI.toast(t("portal.templates.saveFailed"), err.message, "error"); }
-            });
-          },
-        });
-      });
+      if (nt) nt.addEventListener("click", openNewTemplateModal);
+      document.querySelectorAll("[data-open-new-tpl]").forEach((b) =>
+        b.addEventListener("click", openNewTemplateModal)
+      );
       document.querySelectorAll("[data-use-tpl]").forEach((b) =>
         b.addEventListener("click", () => {
           const tpl = state.templates.find((x) => x.template_code === b.getAttribute("data-use-tpl"));
@@ -1118,8 +1430,7 @@
           state.composer.templateCode = tpl.template_code;
           state.composer.title = tpl.title_tpl;
           state.composer.body = tpl.body_tpl;
-          state.activeView = "compose";
-          renderAll();
+          setView("compose");
         })
       );
     }
@@ -1127,64 +1438,102 @@
     if (state.activeView === "traces") {
       const inp = document.getElementById("inp-trace-id");
       if (inp) inp.addEventListener("input", (e) => { state.traceMsgId = e.target.value; });
-      const go = document.getElementById("btn-trace-go");
-      if (go) go.addEventListener("click", async () => {
+      const form = document.getElementById("trace-form");
+      if (form) form.addEventListener("submit", async (e) => {
+        e.preventDefault();
         const id = state.traceMsgId.trim();
-        if (!id) return;
+        if (!id) return inp && inp.focus();
+        const btn = document.getElementById("btn-trace-go");
+        UI.setButtonLoading(btn, true);
         try {
           const res = await api("GET", `${appBase()}/messages/${encodeURIComponent(id)}/trace`);
           state.traceEvents = res.events || [];
-          renderAll();
-        } catch (err) { UI.toast(t("portal.traces.failedToast"), err.message, "error"); }
+          renderViewContent();
+        } catch (err) {
+          UI.setButtonLoading(btn, false);
+          UI.toast(t("portal.traces.failedToast"), err.message, "error");
+        }
       });
-      document.querySelectorAll("[data-trace-json]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const j = JSON.stringify(state.traceEvents[Number(b.getAttribute("data-trace-json"))], null, 2);
-          UI.openModal({
-            title: t("portal.traces.jsonTitle"),
-            wide: true,
-            bodyHtml: `<pre class="code-block code-block-soft">${esc(j)}</pre>`,
-            footerHtml: `<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
-            onMount: () => {
-              document.getElementById("m-cp").addEventListener("click", () => UI.copyText(j));
-              document.getElementById("m-ok").addEventListener("click", UI.closeModal);
-            },
-          });
+      const openTrace = (idx) => {
+        const j = JSON.stringify(state.traceEvents[Number(idx)], null, 2);
+        UI.openModal({
+          title: t("portal.traces.jsonTitle"),
+          wide: true,
+          bodyHtml: `<pre class="code-block code-block-soft">${esc(j)}</pre>`,
+          footerHtml: `<button type="button" id="m-cp" class="shadcn-btn-outline btn-xs">${esc(t("common.copy"))}</button><button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+          onMount: () => {
+            document.getElementById("m-cp").addEventListener("click", () => UI.copyText(j));
+            document.getElementById("m-ok").addEventListener("click", UI.closeModal);
+          },
+        });
+      };
+      UI.bindClickableRows(document, "tr[data-trace-json]", (row) => openTrace(row.getAttribute("data-trace-json")));
+      document.querySelectorAll("button[data-trace-json]").forEach((b) =>
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openTrace(b.getAttribute("data-trace-json"));
         })
       );
     }
 
     if (state.activeView === "team") {
       document.querySelectorAll("[data-team-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.teamTab = b.getAttribute("data-team-tab"); renderAll(); })
+        b.addEventListener("click", () => { state.teamTab = b.getAttribute("data-team-tab"); renderViewContent(); })
       );
       const am = document.getElementById("btn-add-member");
       if (am) am.addEventListener("click", () => {
         UI.openModal({
           title: t("portal.team.modalTitle"),
           bodyHtml:
-            `<div><label class="field-label">${esc(t("portal.team.colUserId"))}</label><input id="tm-u" class="shadcn-input mono" /></div>` +
-            `<div><label class="field-label">${esc(t("common.role"))}</label><select id="tm-r" class="shadcn-select"><option value="viewer">${esc(roleLabel("viewer"))}</option><option value="operator">${esc(roleLabel("operator"))}</option><option value="owner">${esc(roleLabel("owner"))}</option></select></div>`,
-          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="button" id="m-s" class="shadcn-btn-primary btn-xs">${esc(t("portal.team.saveMemberBtn"))}</button>`,
+            '<form id="tm-form" class="stack-md" novalidate>' +
+            `<div><label class="field-label" for="tm-u">${esc(t("portal.team.colUserId"))}</label><input id="tm-u" class="shadcn-input mono" required /></div>` +
+            `<div><label class="field-label" for="tm-r">${esc(t("common.role"))}</label><select id="tm-r" class="shadcn-select"><option value="viewer">${esc(roleLabel("viewer"))}</option><option value="operator">${esc(roleLabel("operator"))}</option><option value="owner">${esc(roleLabel("owner"))}</option></select></div>` +
+            "</form>",
+          footerHtml: `<button type="button" id="m-c" class="shadcn-btn-outline btn-xs">${esc(t("common.cancel"))}</button><button type="submit" form="tm-form" id="m-s" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("portal.team.saveMemberBtn"))}</span></button>`,
           onMount: () => {
+            const uEl = document.getElementById("tm-u");
+            const checkU = UI.validateField(uEl, (v) => v.trim().length > 0, t("common.requiredField"));
             document.getElementById("m-c").addEventListener("click", UI.closeModal);
-            document.getElementById("m-s").addEventListener("click", async () => {
+            document.getElementById("tm-form").addEventListener("submit", async (e) => {
+              e.preventDefault();
+              if (!checkU()) return uEl.focus();
+              const btn = document.getElementById("m-s");
+              UI.setButtonLoading(btn, true);
               try {
                 await api("POST", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members`, {
-                  user_id: document.getElementById("tm-u").value.trim(),
+                  user_id: uEl.value.trim(),
                   role: document.getElementById("tm-r").value,
                 });
-                UI.closeModal(); UI.toast(t("portal.team.updatedToast"), t("portal.team.updatedDesc")); await loadApps();
-              } catch (err) { UI.toast(t("portal.team.updateFailed"), err.message, "error"); }
+                UI.closeModal();
+                UI.toast(t("portal.team.updatedToast"), t("portal.team.updatedDesc"));
+                await loadApps();
+              } catch (err) {
+                UI.setButtonLoading(btn, false);
+                UI.toast(t("portal.team.updateFailed"), err.message, "error");
+              }
             });
           },
         });
       });
       document.querySelectorAll("[data-del-member]").forEach((b) =>
-        b.addEventListener("click", async () => {
+        b.addEventListener("click", () => {
           const uid = b.getAttribute("data-del-member");
-          try { await api("DELETE", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members/${encodeURIComponent(uid)}`); UI.toast(t("portal.team.removedToast"), uid); await loadApps(); }
-          catch (err) { UI.toast(t("portal.team.removeFailed"), err.message, "error"); }
+          UI.confirm({
+            title: t("confirm.removeMemberTitle", { id: uid }),
+            description: t("confirm.removeMemberDesc"),
+            confirmLabel: t("common.remove"),
+            danger: true,
+            onConfirm: async () => {
+              try {
+                await api("DELETE", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members/${encodeURIComponent(uid)}`);
+                UI.toast(t("portal.team.removedToast"), uid);
+                await loadApps();
+              } catch (err) {
+                UI.toast(t("portal.team.removeFailed"), err.message, "error");
+                throw err;
+              }
+            },
+          });
         })
       );
     }
@@ -1193,8 +1542,11 @@
       document.querySelectorAll("[data-cfg-vendor]").forEach((b) =>
         b.addEventListener("click", () => openVendorModal(b.getAttribute("data-cfg-vendor")))
       );
-      const sw = document.getElementById("btn-save-wh");
-      if (sw) sw.addEventListener("click", async () => {
+      const whForm = document.getElementById("wh-form");
+      if (whForm) whForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById("btn-save-wh");
+        UI.setButtonLoading(btn, true);
         try {
           await api("PUT", `${appBase()}/webhook`, {
             webhook_url: document.getElementById("wh-url").value.trim(),
@@ -1203,23 +1555,37 @@
           document.getElementById("wh-secret").value = "";
           UI.toast(t("portal.settings.webhookUpdatedToast"), t("portal.settings.webhookUpdatedDesc"));
           await loadApps();
-        } catch (err) { UI.toast(t("portal.settings.webhookFailedToast"), err.message, "error"); }
+        } catch (err) {
+          UI.setButtonLoading(btn, false);
+          UI.toast(t("portal.settings.webhookFailedToast"), err.message, "error");
+        }
       });
       const rs = document.getElementById("btn-rotate-secret");
-      if (rs) rs.addEventListener("click", async () => {
-        try {
-          const res = await api("POST", `${appBase()}/secret/rotate`, { grace_period_sec: 86400 });
-          showSecretOnceModal(t("portal.settings.rotatedModalTitle"), res.app_secret, t("portal.settings.prevExpires", { time: UI.formatTime(res.prev_expires_at) }));
-        } catch (err) { UI.toast(t("portal.settings.rotationFailed"), err.message, "error"); }
+      if (rs) rs.addEventListener("click", () => {
+        UI.confirm({
+          title: t("confirm.rotateSecretTitle"),
+          description: t("confirm.rotateSecretDesc"),
+          confirmLabel: t("portal.settings.rotateBtn"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              const res = await api("POST", `${appBase()}/secret/rotate`, { grace_period_sec: 86400 });
+              showSecretOnceModal(t("portal.settings.rotatedModalTitle"), res.app_secret, t("portal.settings.prevExpires", { time: UI.formatTime(res.prev_expires_at) }));
+            } catch (err) {
+              UI.toast(t("portal.settings.rotationFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
       });
     }
 
     if (state.activeView === "compose") {
       document.querySelectorAll("[data-comp-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.composerTab = b.getAttribute("data-comp-tab"); renderAll(); })
+        b.addEventListener("click", () => { state.composerTab = b.getAttribute("data-comp-tab"); renderViewContent(); })
       );
       document.querySelectorAll("[data-acc]").forEach((b) =>
-        b.addEventListener("click", () => { const k = b.getAttribute("data-acc"); state.openSections[k] = !state.openSections[k]; renderAll(); })
+        b.addEventListener("click", () => { const k = b.getAttribute("data-acc"); state.openSections[k] = !state.openSections[k]; renderViewContent(); })
       );
       const bindIn = (id, fn) => {
         const el = document.getElementById(id);
@@ -1242,7 +1608,7 @@
       const img = document.getElementById("c-chk-img");
       if (img) img.addEventListener("change", (e) => { state.composer.includeImage = e.target.checked; updatePreviewLive(); });
       const qos = document.getElementById("c-qos");
-      if (qos) qos.addEventListener("change", (e) => { state.composer.qos = Number(e.target.value); renderAll(); });
+      if (qos) qos.addEventListener("change", (e) => { state.composer.qos = Number(e.target.value); renderViewContent(); });
       const sa = document.getElementById("c-sched-at");
       if (sa) sa.addEventListener("change", (e) => { state.composer.scheduleAt = e.target.value; });
       const rtz = document.getElementById("c-respect-tz");
@@ -1251,11 +1617,11 @@
         b.addEventListener("click", () => {
           state.composer.targetType = b.getAttribute("data-t-type");
           if (state.composer.targetType === "broadcast" || state.composer.targetType === "topic") state.composer.qos = 0;
-          renderAll();
+          renderViewContent();
         })
       );
       document.querySelectorAll("[data-sched]").forEach((b) =>
-        b.addEventListener("click", () => { state.composer.scheduleMode = b.getAttribute("data-sched"); renderAll(); })
+        b.addEventListener("click", () => { state.composer.scheduleMode = b.getAttribute("data-sched"); renderViewContent(); })
       );
       const cj = document.getElementById("btn-copy-json");
       if (cj) cj.addEventListener("click", () => UI.copyText(document.getElementById("raw-json-ed").value, t("portal.compose.jsonCopied")));
@@ -1266,7 +1632,8 @@
           if (p.target_type) state.composer.targetType = p.target_type;
           if (p.payload?.title !== undefined) state.composer.title = p.payload.title;
           if (p.payload?.body !== undefined) state.composer.body = p.payload.body;
-          state.composerTab = "form"; renderAll();
+          state.composerTab = "form";
+          renderViewContent();
         } catch (err) { UI.toast(t("portal.compose.invalidJson"), err.message, "error"); }
       });
       const pub = document.getElementById("btn-review-push");
@@ -1275,16 +1642,22 @@
         UI.openModal({
           title: t("portal.compose.reviewModalTitle"),
           bodyHtml: `<pre class="code-block code-block-soft">${esc(JSON.stringify(req, null, 2))}</pre>`,
-          footerHtml: `<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">${esc(t("common.back"))}</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs">${esc(t("common.publish"))}</button>`,
+          footerHtml: `<button type="button" id="m-b" class="shadcn-btn-outline btn-xs">${esc(t("common.back"))}</button><button type="button" id="m-p" class="shadcn-btn-primary btn-xs"><span class="btn-label">${esc(t("common.publish"))}</span></button>`,
           onMount: () => {
             document.getElementById("m-b").addEventListener("click", UI.closeModal);
             document.getElementById("m-p").addEventListener("click", async () => {
+              const btn = document.getElementById("m-p");
+              UI.setButtonLoading(btn, true);
               try {
                 const res = await api("POST", `${appBase()}/push`, req);
-                UI.closeModal(); state.activeView = "campaigns";
+                UI.closeModal();
                 UI.toast(t("portal.compose.pushAccepted"), `task_id=${res.task_id}`);
+                setView("campaigns");
                 await loadAppData();
-              } catch (err) { UI.toast(t("portal.compose.publishFailed"), err.message, "error"); }
+              } catch (err) {
+                UI.setButtonLoading(btn, false);
+                UI.toast(t("portal.compose.publishFailed"), err.message, "error");
+              }
             });
           },
         });
@@ -1299,6 +1672,7 @@
     );
     const exp = document.getElementById("btn-toggle-expand");
     if (exp) exp.addEventListener("click", () => { state.previewExpanded = !state.previewExpanded; updatePreviewLive(); });
+    UI.bindTabKeyboard(document.getElementById("compose-right-pane"));
   }
 
   function updatePreviewLive() {
@@ -1312,6 +1686,35 @@
       });
       bindPreviewEvents();
     }
+    const bytes = new TextEncoder().encode(JSON.stringify(buildPushRequest())).length;
+    const over = bytes > PAYLOAD_MAX_BYTES;
+    const countEl = document.getElementById("compose-byte-count");
+    if (countEl) {
+      countEl.textContent = `${fmt(bytes)} / ${fmt(PAYLOAD_MAX_BYTES)} B`;
+      countEl.className = `mono text-xs tabular-nums ${over ? "text-red font-semibold" : "text-muted"}`;
+    }
+    const meterEl = document.getElementById("compose-byte-meter");
+    if (meterEl) {
+      meterEl.value = Math.min(bytes, PAYLOAD_MAX_BYTES);
+      meterEl.classList.toggle("over", over);
+    }
+    const pubBtn = document.getElementById("btn-review-push");
+    if (pubBtn) pubBtn.disabled = over || !canOperate();
+  }
+
+  function renderViewContent() {
+    const root = document.getElementById("view-root");
+    if (!root) return;
+    if (state.activeView === "overview") root.innerHTML = renderOverview();
+    else if (state.activeView === "campaigns") root.innerHTML = renderCampaigns();
+    else if (state.activeView === "audiences") root.innerHTML = renderAudiences();
+    else if (state.activeView === "devices") root.innerHTML = renderDevices();
+    else if (state.activeView === "templates") root.innerHTML = renderTemplates();
+    else if (state.activeView === "traces") root.innerHTML = renderTraces();
+    else if (state.activeView === "team") root.innerHTML = renderTeamAndAudit();
+    else if (state.activeView === "settings") root.innerHTML = renderSettings();
+    else if (state.activeView === "compose") root.innerHTML = renderCompose();
+    bindView();
   }
 
   function renderAll() {
@@ -1329,19 +1732,23 @@
       settings: t("portal.nav.settings"),
     };
     const tSel =
-      `<select class="shadcn-select text-xs" data-sel="tenant">` +
+      `<select class="shadcn-select text-xs" data-sel="tenant" aria-label="${esc(t("admin.apps.colTenant"))}">` +
       (state.tenants.length
         ? state.tenants.map((tn) => `<option value="${esc(tn.tenant_id)}" ${String(tn.tenant_id) === String(state.tenantId) ? "selected" : ""}>${esc(tn.name)} [${esc(roleLabel(tn.role))}]</option>`).join("")
         : `<option value="">${esc(t("portal.noTenants"))}</option>`) +
       "</select>";
     const aSel =
-      `<div class="row"><select class="shadcn-select text-xs flex-1" data-sel="app">` +
+      `<div class="row"><select class="shadcn-select text-xs flex-1" data-sel="app" aria-label="${esc(t("common.appKey"))}">` +
       (state.apps.length
         ? state.apps.map((a) => `<option value="${esc(a.app_id)}" ${String(a.app_id) === String(state.appId) ? "selected" : ""}>${esc(a.name)}</option>`).join("")
         : `<option value="">${esc(t("portal.noApps"))}</option>`) +
       "</select>" +
-      (isOwner() ? `<button type="button" class="shadcn-btn-outline btn-icon" data-action="new-app" title="${esc(t("portal.newAppTitleAttr"))}">${icon("plus", "ui-icon-xs")}</button>` : "") +
+      (isOwner() ? `<button type="button" class="shadcn-btn-outline btn-icon" data-action="new-app" aria-label="${esc(t("portal.newAppTitleAttr"))}" title="${esc(t("portal.newAppTitleAttr"))}">${icon("plus", "ui-icon-xs")}</button>` : "") +
       "</div>";
+
+    const crumbs = state.activeView === "compose"
+      ? [currentTenant()?.slug || "tenant", t("portal.nav.campaigns"), t("portal.bc.compose")]
+      : [labelMap[state.activeView] || t("portal.nav.overview")];
 
     document.getElementById("app").innerHTML = UI.renderShell({
       brandTitle: "NeoPush",
@@ -1349,34 +1756,25 @@
       brandIcon: "bell",
       navItems: getNavItems(),
       activeView: state.activeView,
-      breadcrumb: [currentTenant()?.slug || "tenant", currentApp()?.app_key || "no-app", labelMap[state.activeView] || t("portal.nav.overview")],
-      statusText: t("portal.statusRole", { role: roleLabel(currentRole()) }),
+      breadcrumb: crumbs,
+      statusText: roleLabel(currentRole()),
       statusTone: "ok",
       showTest: canOperate(),
-      showNew: canOperate(),
+      showNew: false,
       sidebarTopHtml: tSel + aSel,
       footerHtml:
         `<div class="text-11 text-muted truncate">${esc(state.user?.email || state.user?.name || "")}</div>` +
         `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-action="logout"><span class="row">${icon("log-out", "ui-icon-xs")}${esc(t("common.signOut"))}</span></button>`,
     });
     UI.bindShellEvents({
-      onNav: (id) => { state.activeView = id; renderAll(); },
+      onNav: (id) => setView(id),
       onTest: () => openQuickTestModal(),
-      onNew: () => { state.activeView = "compose"; renderAll(); },
+      onNew: () => setView("compose"),
     });
-    const root = document.getElementById("view-root");
-    if (state.activeView === "overview") root.innerHTML = renderOverview();
-    else if (state.activeView === "campaigns") root.innerHTML = renderCampaigns();
-    else if (state.activeView === "audiences") root.innerHTML = renderAudiences();
-    else if (state.activeView === "devices") root.innerHTML = renderDevices();
-    else if (state.activeView === "templates") root.innerHTML = renderTemplates();
-    else if (state.activeView === "traces") root.innerHTML = renderTraces();
-    else if (state.activeView === "team") root.innerHTML = renderTeamAndAudit();
-    else if (state.activeView === "settings") root.innerHTML = renderSettings();
-    else if (state.activeView === "compose") root.innerHTML = renderCompose();
-    bindView();
+    renderViewContent();
   }
 
-  UI.initTheme(() => { if (state.authenticated && state.activeView === "overview") renderAll(); });
+  UI.initTheme(() => { if (state.authenticated && state.activeView === "overview") renderViewContent(); });
+  UI.syncViewToUrl(state.activeView, true);
   initSession();
 })();
