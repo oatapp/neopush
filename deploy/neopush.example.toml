@@ -1,0 +1,161 @@
+# NeoPush TOML configuration example.
+#
+# Usage:
+#   ./bin/neopush --config=deploy/neopush.example.toml
+#   NEOPUSH_CONFIG=deploy/neopush.example.toml ./bin/neopush
+#
+# Precedence (highest to lowest):
+#   CLI flags (--mode, --http-addr, --admin-addr) > NEOPUSH_* env vars > TOML file > defaults
+#
+# This example is valid out-of-the-box for local development.
+# Comments mark fields that are required or restricted when env = "production".
+
+# Environment: "development" | "staging" | "production"
+env = "development"
+
+# Log format: "text" | "json" (defaults to "text" in dev, "json" in prod)
+log_format = "text"
+
+# Service role: "all" | "gateway" | "logic" | "dispatcher" | "scheduler" | "admin" | "portal"
+mode = "all"
+
+# Snowflake node ID: integer in [0, 1023] or "auto" (leased uniquely via Redis).
+# Required explicitly in production.
+node_id = 1
+
+# Unique gateway/owner identifier for Redis routing and leases.
+# Required explicitly in production.
+gateway_id = "gw-1"
+
+[server]
+# Public HTTP/WebSocket listen address (override with --http-addr or NEOPUSH_HTTP_ADDR)
+http_addr = ":8080"
+# Internal admin & /metrics listen address (override with --admin-addr or NEOPUSH_ADMIN_ADDR)
+# Set to "" to disable the internal admin listener.
+admin_addr = "127.0.0.1:9090"
+# Interim static Bearer token for non-production only; forbidden in production.
+admin_token = ""
+# Legacy WS address field (overridden by server.http_addr listener in unified HTTP/WS mode)
+ws_addr = ":8081"
+# Graceful shutdown and gateway drain deadline (must be a duration string like "10s")
+drain_timeout = "10s"
+
+[server.tls]
+# Optional direct TLS termination; set both or leave both empty when behind a TLS LB/Ingress.
+cert_file = ""
+key_file = ""
+
+[ws]
+# Allowed browser WebSocket origins. Empty allows same-origin and native clients in dev.
+allowed_origins = []
+# Deadline for initial binary AUTH_REQ frame
+auth_timeout = "5s"
+# Per-gateway active connection cap (0 = unlimited)
+max_connections = 0
+# Max concurrent device connections per (app, user)
+max_conns_per_user = 16
+# Cap on unauthenticated in-flight WebSocket handshakes
+max_pending_auth = 2048
+# Per-IP WebSocket upgrade rate limit (requests/sec)
+upgrade_rps_per_ip = 20.0
+# WebSocket heartbeat interval
+heartbeat_interval = "30s"
+# Heartbeat timeout (must exceed heartbeat_interval)
+heartbeat_timeout = "90s"
+# QoS 1 PUSH_ACK retry window before offline fallback
+inflight_timeout = "5s"
+
+[postgres]
+# Required in production (use sslmode=verify-full).
+# Leave empty in dev to run with in-memory storage.
+dsn = ""
+# Example:
+# dsn = "postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable"
+
+[redis]
+# Required in production. Leave empty in dev to run with in-memory router/nonces/sessions.
+# Use EITHER addr (single address or comma-separated) OR addrs (array), not both.
+addr = ""
+# Example for Sentinel or Cluster:
+# addrs = ["redis-1:6379", "redis-2:6379"]
+master_name = ""
+username = ""
+password = ""
+sentinel_password = ""
+db = 0
+
+[redis.tls]
+enabled = false
+ca_file = ""
+# Setting insecure_skip_verify = true is forbidden in production.
+insecure_skip_verify = false
+
+[bus]
+# "auto" | "memory" | "redis" | "kafka" ("memory" is forbidden in production)
+driver = "auto"
+# Redis Streams backpressure ceiling before returning ErrBusBackpressure
+max_pending_lag = 200000
+# Defaults to true for Kafka, false otherwise. Uncomment to override explicitly.
+# analytics_via_bus = false
+
+[kafka]
+brokers = []
+# Example:
+# brokers = ["kafka-1:9092", "kafka-2:9092"]
+topic_prefix = "neopush"
+# "" | "plain" | "scram-sha-256" | "scram-sha-512"
+sasl_mechanism = ""
+sasl_username = ""
+sasl_password = ""
+# "none" | "zstd" | "lz4" | "snappy" | "gzip"
+compression = "zstd"
+# Defaults to true in dev, false in prod
+auto_create_topics = true
+
+[kafka.tls]
+enabled = false
+ca_file = ""
+# Setting insecure_skip_verify = true is forbidden in production.
+insecure_skip_verify = false
+
+[crypto]
+# Active AES-256-GCM key version used for new encryptions and key rotation.
+master_key_version = "v1"
+# Set EITHER master_key OR [crypto.master_keys], not both.
+# In non-production dev, leaving both empty uses the deterministic dev fallback key.
+# Production requires an explicit 64-hex-char (32-byte) key and forbids the dev fallback key.
+# master_key = "<64-hex-char-32-byte-aes-256-key>"
+#
+# Multi-version keyring for zero-downtime key rotation:
+# [crypto.master_keys]
+# v1 = "<old-64-hex-char-key>"
+# v2 = "<new-64-hex-char-key>"
+
+[scheduler]
+# Concurrent leased scheduler workers
+workers = 4
+# Future UTC daily partitions pre-created by scheduler
+partition_ahead_days = 7
+# Retention window before expired daily partitions are dropped
+retention_days = 30
+
+[dispatcher]
+# Number of dispatcher bus workers
+concurrency = 32
+# Must be false in production
+dry_run_vendors = true
+# Allows custom vendor/test endpoints; forbidden (true) in production
+allow_custom_vendor_endpoints = false
+
+[bootstrap]
+# Default demo app created in non-production only.
+# Both must be empty in production.
+app_key = "demo_app_key"
+app_secret = "demo_app_secret_change_me_32bytes"
+
+[portal.oidc]
+# Optional platform-default OIDC SSO configuration for the Tenant Portal
+issuer = ""
+client_id = ""
+client_secret = ""
+redirect_url = ""

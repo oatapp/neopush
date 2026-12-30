@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -52,25 +53,19 @@ func main() {
 		}
 	}
 
-	cfg, err := config.LoadFromEnv()
+	cfg, err := loadServerConfig(os.Args[1:])
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		var fErr *flagParseError
+		if errors.As(err, &fErr) {
+			os.Exit(2)
+		}
 		slog.Error("load config failed", "error", err)
 		os.Exit(1)
 	}
 	configureLogger(cfg.LogFormat)
-
-	modeFlag := flag.String("mode", string(cfg.Mode), "service role: all|gateway|logic|dispatcher|scheduler|admin|portal")
-	addrFlag := flag.String("http-addr", cfg.HTTPAddr, "public HTTP/WS listen address")
-	adminAddrFlag := flag.String("admin-addr", cfg.AdminAddr, "internal admin and /metrics listen address")
-	flag.Parse()
-
-	cfg.Mode = config.Mode(*modeFlag)
-	cfg.HTTPAddr = *addrFlag
-	cfg.AdminAddr = *adminAddrFlag
-	if err := cfg.Validate(); err != nil {
-		slog.Error("invalid configuration", "error", err)
-		os.Exit(1)
-	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -580,14 +575,113 @@ func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient
 	}
 }
 
+type flagParseError struct {
+	err error
+}
+
+func (e *flagParseError) Error() string { return e.err.Error() }
+func (e *flagParseError) Unwrap() error { return e.err }
+
+func loadServerConfig(args []string) (config.Config, error) {
+	fs := flag.NewFlagSet("neopush", flag.ContinueOnError)
+	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
+	modeFlag := fs.String("mode", "", "service role: all|gateway|logic|dispatcher|scheduler|admin|portal")
+	addrFlag := fs.String("http-addr", "", "public HTTP/WS listen address")
+	adminAddrFlag := fs.String("admin-addr", "", "internal admin and /metrics listen address")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return config.Config{}, err
+		}
+		return config.Config{}, &flagParseError{err: err}
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	configPath := strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
+	if visited["config"] {
+		configPath = strings.TrimSpace(*configFlag)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return config.Config{}, err
+	}
+	if visited["mode"] {
+		cfg.Mode = config.Mode(*modeFlag)
+	}
+	if visited["http-addr"] {
+		cfg.HTTPAddr = *addrFlag
+	}
+	if visited["admin-addr"] {
+		cfg.AdminAddr = *adminAddrFlag
+	}
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
+func parseMigrateArgs(args []string) (action, configPath string, err error) {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
+	if err := fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	rest := fs.Args()
+	if len(rest) == 0 {
+		return "", "", errors.New("missing migrate action (want up|status)")
+	}
+	action = rest[0]
+
+	if len(rest) > 1 {
+		fs2 := flag.NewFlagSet("migrate", flag.ContinueOnError)
+		configFlag2 := fs2.String("config", *configFlag, "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
+		if err := fs2.Parse(rest[1:]); err != nil {
+			return "", "", err
+		}
+		if fs2.NArg() > 0 {
+			return "", "", fmt.Errorf("unexpected argument(s): %s", strings.Join(fs2.Args(), " "))
+		}
+		fs2.Visit(func(f *flag.Flag) {
+			if f.Name == "config" {
+				visited["config"] = true
+				*configFlag = *configFlag2
+			}
+		})
+	}
+
+	if visited["config"] {
+		configPath = strings.TrimSpace(*configFlag)
+	} else {
+		configPath = strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
+	}
+	return action, configPath, nil
+}
+
 func runMigrateCmd(args []string) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: neopush migrate <up|status>")
+	action, configPath, err := parseMigrateArgs(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		fmt.Fprintf(os.Stderr, "error: %v\nusage: neopush migrate [--config=<path>] <up|status>\n", err)
 		os.Exit(2)
 	}
-	dsn := os.Getenv("NEOPUSH_POSTGRES_DSN")
+	dsn, err := config.LoadPostgresDSN(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
+		os.Exit(1)
+	}
 	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: NEOPUSH_POSTGRES_DSN is required for migrate")
+		fmt.Fprintln(os.Stderr, "error: postgres.dsn or NEOPUSH_POSTGRES_DSN is required for migrate")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -600,7 +694,7 @@ func runMigrateCmd(args []string) {
 	}
 	defer pgStore.Close()
 
-	switch args[0] {
+	switch action {
 	case "up":
 		n, err := storage.MigrateUp(ctx, pgStore.Pool())
 		if err != nil {
@@ -621,17 +715,18 @@ func runMigrateCmd(args []string) {
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown migrate action %q (want up|status)\n", args[0])
+		fmt.Fprintf(os.Stderr, "unknown migrate action %q (want up|status)\n", action)
 		os.Exit(2)
 	}
 }
 
 func runAdminCmd(args []string) {
 	if len(args) == 0 || args[0] != "create-user" {
-		fmt.Fprintln(os.Stderr, "usage: neopush admin create-user --username=<name> --password=<pass> [--email=<email>]")
+		fmt.Fprintln(os.Stderr, "usage: neopush admin create-user [--config=<path>] --username=<name> --password=<pass> [--email=<email>]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("create-user", flag.ExitOnError)
+	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
 	username := fs.String("username", "", "admin username")
 	password := fs.String("password", "", "admin password (min 10 chars)")
 	email := fs.String("email", "", "optional admin email")
@@ -641,9 +736,23 @@ func runAdminCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "error: --username and --password are required")
 		os.Exit(2)
 	}
-	dsn := os.Getenv("NEOPUSH_POSTGRES_DSN")
+	configVisited := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configVisited = true
+		}
+	})
+	configPath := strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
+	if configVisited {
+		configPath = strings.TrimSpace(*configFlag)
+	}
+	dsn, err := config.LoadPostgresDSN(configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
+		os.Exit(1)
+	}
 	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: NEOPUSH_POSTGRES_DSN is required")
+		fmt.Fprintln(os.Stderr, "error: postgres.dsn or NEOPUSH_POSTGRES_DSN is required")
 		os.Exit(1)
 	}
 	hash, err := authn.HashPassword(*password)

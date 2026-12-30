@@ -86,6 +86,29 @@ You can run NeoPush as a single process or scale individual roles independently:
 | `admin` | Isolated Admin Dashboard (`/admin`, `/admin/v1/*`) and `/metrics` on `NEOPUSH_ADMIN_ADDR` |
 | `portal` | Public Tenant Portal (`/portal`, `/portal/v1/*`) on `NEOPUSH_HTTP_ADDR` |
 
+## Configuration via TOML file
+
+NeoPush supports loading configuration from a TOML file in addition to `NEOPUSH_*` environment variables and CLI flags. See [deploy/neopush.example.toml](../../deploy/neopush.example.toml) for a fully commented example covering every section and option.
+
+```bash
+# Pass the config file via --config
+./bin/neopush --config=/etc/neopush/config.toml
+
+# Or via NEOPUSH_CONFIG (--config takes precedence if both are set)
+NEOPUSH_CONFIG=/etc/neopush/config.toml ./bin/neopush
+
+# Operational subcommands also accept --config (before or after the action for migrate)
+./bin/neopush migrate --config=/etc/neopush/config.toml up
+./bin/neopush migrate status --config=/etc/neopush/config.toml
+./bin/neopush admin create-user --config=/etc/neopush/config.toml \
+  --username=admin --password="replace-with-strong-password"
+```
+
+- **Precedence (highest to lowest):** CLI flags (`--mode`, `--http-addr`, `--admin-addr`) → `NEOPUSH_*` environment variables → TOML file → built-in defaults.
+- **Strict validation:** Unknown/misspelled TOML keys are rejected at startup. Durations must be quoted strings (e.g. `"30s"`, `"5m"`), not bare integers. All production safety checks apply identically whether values come from TOML or environment variables.
+- **Mutual exclusion:** Specify either `redis.addr` or `redis.addrs` (not both), and either `crypto.master_key` or `[crypto.master_keys]` (not both).
+- **Subcommands (`migrate` / `admin create-user`):** Resolve the PostgreSQL DSN from `NEOPUSH_POSTGRES_DSN` if set, otherwise from `postgres.dsn` in the TOML file.
+
 ## Key environment variables
 
 Parsed and validated in [internal/config/config.go](../../internal/config/config.go):

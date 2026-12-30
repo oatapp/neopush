@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -131,123 +133,177 @@ func (c Config) EffectiveBusDriver() string {
 	return "memory"
 }
 
+// Load loads NeoPush configuration from an optional TOML file, overridden by
+// NEOPUSH_* environment variables. If configPath is empty, it behaves identically
+// to LoadFromEnv.
+func Load(configPath string) (Config, error) {
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" {
+		return LoadFromEnv()
+	}
+	return LoadFromFile(configPath)
+}
+
+// LoadFromFile loads NeoPush configuration from a TOML file at path, overridden by
+// NEOPUSH_* environment variables, failing fast on unknown keys or invalid values.
+func LoadFromFile(path string) (Config, error) {
+	fc, err := decodeTOMLFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return load(fc)
+}
+
+// LoadFromReader loads NeoPush configuration from TOML content read from r,
+// overridden by NEOPUSH_* environment variables, failing fast on unknown keys or invalid values.
+func LoadFromReader(r io.Reader) (Config, error) {
+	fc, err := decodeTOML(r)
+	if err != nil {
+		return Config{}, err
+	}
+	return load(fc)
+}
+
 // LoadFromEnv loads NeoPush configuration from environment variables, failing fast on invalid values.
 func LoadFromEnv() (Config, error) {
-	env := strings.ToLower(envOrDefault("NEOPUSH_ENV", EnvDevelopment))
+	return load(nil)
+}
+
+func load(fc *fileConfig) (Config, error) {
+	if fc == nil {
+		fc = &fileConfig{}
+	}
+
+	env := strings.ToLower(resolveString("NEOPUSH_ENV", fc.Env, EnvDevelopment, false))
 	isProd := env == EnvProduction
 
-	nodeIDRaw := strings.TrimSpace(os.Getenv("NEOPUSH_NODE_ID"))
 	var (
 		nodeID     int64 = 1
 		nodeIDAuto bool
 		nodeIDSet  bool
 		err        error
 	)
-	if nodeIDRaw != "" {
+	if fc.NodeID != nil {
+		nodeID = fc.NodeID.id
+		nodeIDAuto = fc.NodeID.auto
+		nodeIDSet = true
+	}
+	if nodeIDRaw := strings.TrimSpace(os.Getenv("NEOPUSH_NODE_ID")); nodeIDRaw != "" {
 		nodeIDSet = true
 		if strings.EqualFold(nodeIDRaw, "auto") {
 			nodeIDAuto = true
 			nodeID = 0
 		} else {
+			nodeIDAuto = false
 			nodeID, err = strconv.ParseInt(nodeIDRaw, 10, 64)
 			if err != nil {
 				return Config{}, fmt.Errorf("parse NEOPUSH_NODE_ID=%q as int64 or 'auto': %w", nodeIDRaw, err)
 			}
 		}
 	}
-	redisDB, _, err := envInt64Strict("NEOPUSH_REDIS_DB", 0)
+
+	redisDB, err := resolveInt64("NEOPUSH_REDIS_DB", fc.Redis.DB, 0)
 	if err != nil {
 		return Config{}, err
 	}
-	redisTLSEnabled, _, err := envBoolStrict("NEOPUSH_REDIS_TLS_ENABLED", false)
+	redisTLSEnabled, err := resolveBool("NEOPUSH_REDIS_TLS_ENABLED", fc.Redis.TLS.Enabled, false)
 	if err != nil {
 		return Config{}, err
 	}
-	redisTLSInsecure, _, err := envBoolStrict("NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY", false)
+	redisTLSInsecure, err := resolveBool("NEOPUSH_REDIS_TLS_INSECURE_SKIP_VERIFY", fc.Redis.TLS.InsecureSkipVerify, false)
 	if err != nil {
 		return Config{}, err
 	}
-	busMaxPendingLag, _, err := envInt64Strict("NEOPUSH_BUS_MAX_PENDING_LAG", 200000)
+	busMaxPendingLag, err := resolveInt64("NEOPUSH_BUS_MAX_PENDING_LAG", fc.Bus.MaxPendingLag, 200000)
 	if err != nil {
 		return Config{}, err
 	}
-	kafkaTLSEnabled, _, err := envBoolStrict("NEOPUSH_KAFKA_TLS_ENABLED", false)
+	kafkaTLSEnabled, err := resolveBool("NEOPUSH_KAFKA_TLS_ENABLED", fc.Kafka.TLS.Enabled, false)
 	if err != nil {
 		return Config{}, err
 	}
-	kafkaTLSInsecure, _, err := envBoolStrict("NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY", false)
+	kafkaTLSInsecure, err := resolveBool("NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY", fc.Kafka.TLS.InsecureSkipVerify, false)
 	if err != nil {
 		return Config{}, err
 	}
-	kafkaAutoCreate, _, err := envBoolStrict("NEOPUSH_KAFKA_AUTO_CREATE_TOPICS", !isProd)
+	kafkaAutoCreate, err := resolveBool("NEOPUSH_KAFKA_AUTO_CREATE_TOPICS", fc.Kafka.AutoCreateTopics, !isProd)
 	if err != nil {
 		return Config{}, err
 	}
-	wsAuthTimeout, _, err := envDurationStrict("NEOPUSH_WS_AUTH_TIMEOUT", 5*time.Second)
+	wsAuthTimeout, err := resolveDuration("NEOPUSH_WS_AUTH_TIMEOUT", fc.WS.AuthTimeout, 5*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	wsMaxConns, _, err := envInt64Strict("NEOPUSH_WS_MAX_CONNECTIONS", 0)
+	wsMaxConns, err := resolveInt64("NEOPUSH_WS_MAX_CONNECTIONS", fc.WS.MaxConnections, 0)
 	if err != nil {
 		return Config{}, err
 	}
-	wsMaxConnsPerUser, _, err := envInt64Strict("NEOPUSH_WS_MAX_CONNS_PER_USER", 16)
+	wsMaxConnsPerUser, err := resolveInt64("NEOPUSH_WS_MAX_CONNS_PER_USER", fc.WS.MaxConnsPerUser, 16)
 	if err != nil {
 		return Config{}, err
 	}
-	wsMaxPendingAuth, _, err := envInt64Strict("NEOPUSH_WS_MAX_PENDING_AUTH", 2048)
+	wsMaxPendingAuth, err := resolveInt64("NEOPUSH_WS_MAX_PENDING_AUTH", fc.WS.MaxPendingAuth, 2048)
 	if err != nil {
 		return Config{}, err
 	}
-	wsUpgradeRPS, _, err := envFloat64Strict("NEOPUSH_WS_UPGRADE_RPS_PER_IP", 20)
+	wsUpgradeRPS, err := resolveFloat64("NEOPUSH_WS_UPGRADE_RPS_PER_IP", fc.WS.UpgradeRPSPerIP, 20)
 	if err != nil {
 		return Config{}, err
 	}
-	hbInterval, _, err := envDurationStrict("NEOPUSH_HEARTBEAT_INTERVAL", 30*time.Second)
+	hbInterval, err := resolveDuration("NEOPUSH_HEARTBEAT_INTERVAL", fc.WS.HeartbeatInterval, 30*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	hbTimeout, _, err := envDurationStrict("NEOPUSH_HEARTBEAT_TIMEOUT", 90*time.Second)
+	hbTimeout, err := resolveDuration("NEOPUSH_HEARTBEAT_TIMEOUT", fc.WS.HeartbeatTimeout, 90*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	inflightTimeout, _, err := envDurationStrict("NEOPUSH_INFLIGHT_TIMEOUT", 5*time.Second)
+	inflightTimeout, err := resolveDuration("NEOPUSH_INFLIGHT_TIMEOUT", fc.WS.InflightTimeout, 5*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	drainTimeout, _, err := envDurationStrict("NEOPUSH_DRAIN_TIMEOUT", 10*time.Second)
+	drainTimeout, err := resolveDuration("NEOPUSH_DRAIN_TIMEOUT", fc.Server.DrainTimeout, 10*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	partAhead, _, err := envInt64Strict("NEOPUSH_PARTITION_AHEAD_DAYS", 7)
+	partAhead, err := resolveInt64("NEOPUSH_PARTITION_AHEAD_DAYS", fc.Scheduler.PartitionAheadDays, 7)
 	if err != nil {
 		return Config{}, err
 	}
-	retentionDays, _, err := envInt64Strict("NEOPUSH_RETENTION_DAYS", 30)
+	retentionDays, err := resolveInt64("NEOPUSH_RETENTION_DAYS", fc.Scheduler.RetentionDays, 30)
 	if err != nil {
 		return Config{}, err
 	}
-	dispConc, _, err := envInt64Strict("NEOPUSH_DISPATCHER_CONCURRENCY", 32)
+	dispConc, err := resolveInt64("NEOPUSH_DISPATCHER_CONCURRENCY", fc.Dispatcher.Concurrency, 32)
 	if err != nil {
 		return Config{}, err
 	}
-	schedWorkers, _, err := envInt64Strict("NEOPUSH_SCHEDULER_WORKERS", 4)
+	schedWorkers, err := resolveInt64("NEOPUSH_SCHEDULER_WORKERS", fc.Scheduler.Workers, 4)
 	if err != nil {
 		return Config{}, err
 	}
-	dryRun, _, err := envBoolStrict("NEOPUSH_DRY_RUN_VENDORS", !isProd)
+	dryRun, err := resolveBool("NEOPUSH_DRY_RUN_VENDORS", fc.Dispatcher.DryRunVendors, !isProd)
 	if err != nil {
 		return Config{}, err
 	}
-	allowCustomEndpoints, _, err := envBoolStrict("NEOPUSH_ALLOW_CUSTOM_VENDOR_ENDPOINTS", false)
+	allowCustomEndpoints, err := resolveBool("NEOPUSH_ALLOW_CUSTOM_VENDOR_ENDPOINTS", fc.Dispatcher.AllowCustomVendorEndpoints, false)
 	if err != nil {
 		return Config{}, err
 	}
 
-	gwIDRaw := strings.TrimSpace(os.Getenv("NEOPUSH_GATEWAY_ID"))
-	gwID := gwIDRaw
+	gwID := resolveString("NEOPUSH_GATEWAY_ID", fc.GatewayID, "", true)
+	gwIDSet := gwID != ""
 	if gwID == "" && !isProd {
 		gwID = "gw-1"
+	}
+
+	redisAddr := strings.TrimSpace(os.Getenv("NEOPUSH_REDIS_ADDR"))
+	if redisAddr == "" {
+		if fc.Redis.Addrs != nil && len(trimStringSlice(*fc.Redis.Addrs)) > 0 {
+			redisAddr = strings.Join(trimStringSlice(*fc.Redis.Addrs), ",")
+		} else if fc.Redis.Addr != nil {
+			redisAddr = strings.TrimSpace(*fc.Redis.Addr)
+		}
 	}
 
 	defaultBootstrapKey := "demo_app_key"
@@ -261,44 +317,44 @@ func LoadFromEnv() (Config, error) {
 
 	cfg := Config{
 		Env:                        env,
-		LogFormat:                  strings.ToLower(envOrDefault("NEOPUSH_LOG_FORMAT", defaultLogFmt)),
-		Mode:                       Mode(envOrDefault("NEOPUSH_MODE", string(ModeAll))),
+		LogFormat:                  strings.ToLower(resolveString("NEOPUSH_LOG_FORMAT", fc.LogFormat, defaultLogFmt, false)),
+		Mode:                       Mode(resolveString("NEOPUSH_MODE", fc.Mode, string(ModeAll), true)),
 		NodeID:                     nodeID,
 		NodeIDAuto:                 nodeIDAuto,
 		GatewayID:                  gwID,
-		HTTPAddr:                   envOrDefault("NEOPUSH_HTTP_ADDR", ":8080"),
-		AdminAddr:                  envOrDefault("NEOPUSH_ADMIN_ADDR", "127.0.0.1:9090"),
-		AdminToken:                 strings.TrimSpace(os.Getenv("NEOPUSH_ADMIN_TOKEN")),
-		WSAddr:                     envOrDefault("NEOPUSH_WS_ADDR", ":8081"),
-		WSAllowedOrigins:           splitCSV(os.Getenv("NEOPUSH_WS_ALLOWED_ORIGINS")),
+		HTTPAddr:                   resolveString("NEOPUSH_HTTP_ADDR", fc.Server.HTTPAddr, ":8080", false),
+		AdminAddr:                  resolveString("NEOPUSH_ADMIN_ADDR", fc.Server.AdminAddr, "127.0.0.1:9090", true),
+		AdminToken:                 resolveString("NEOPUSH_ADMIN_TOKEN", fc.Server.AdminToken, "", true),
+		WSAddr:                     resolveString("NEOPUSH_WS_ADDR", fc.Server.WSAddr, ":8081", false),
+		WSAllowedOrigins:           resolveStringSlice("NEOPUSH_WS_ALLOWED_ORIGINS", fc.WS.AllowedOrigins),
 		WSAuthTimeout:              wsAuthTimeout,
 		WSMaxConnections:           wsMaxConns,
 		WSMaxConnsPerUser:          int(wsMaxConnsPerUser),
 		WSMaxPendingAuth:           wsMaxPendingAuth,
 		WSUpgradeRPSPerIP:          wsUpgradeRPS,
-		PostgresDSN:                strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_DSN")),
-		RedisAddr:                  strings.TrimSpace(os.Getenv("NEOPUSH_REDIS_ADDR")),
-		RedisMasterName:            strings.TrimSpace(os.Getenv("NEOPUSH_REDIS_MASTER_NAME")),
-		RedisUsername:              strings.TrimSpace(os.Getenv("NEOPUSH_REDIS_USERNAME")),
-		RedisPassword:              os.Getenv("NEOPUSH_REDIS_PASSWORD"),
-		RedisSentinelPassword:      os.Getenv("NEOPUSH_REDIS_SENTINEL_PASSWORD"),
+		PostgresDSN:                resolveString("NEOPUSH_POSTGRES_DSN", fc.Postgres.DSN, "", true),
+		RedisAddr:                  redisAddr,
+		RedisMasterName:            resolveString("NEOPUSH_REDIS_MASTER_NAME", fc.Redis.MasterName, "", true),
+		RedisUsername:              resolveString("NEOPUSH_REDIS_USERNAME", fc.Redis.Username, "", true),
+		RedisPassword:              resolveStringUntrimmed("NEOPUSH_REDIS_PASSWORD", fc.Redis.Password),
+		RedisSentinelPassword:      resolveStringUntrimmed("NEOPUSH_REDIS_SENTINEL_PASSWORD", fc.Redis.SentinelPassword),
 		RedisDB:                    int(redisDB),
 		RedisTLSEnabled:            redisTLSEnabled,
-		RedisTLSCAFile:             strings.TrimSpace(os.Getenv("NEOPUSH_REDIS_TLS_CA_FILE")),
+		RedisTLSCAFile:             resolveString("NEOPUSH_REDIS_TLS_CA_FILE", fc.Redis.TLS.CAFile, "", true),
 		RedisTLSInsecureSkipVerify: redisTLSInsecure,
-		BusDriver:                  strings.ToLower(strings.TrimSpace(os.Getenv("NEOPUSH_BUS_DRIVER"))),
+		BusDriver:                  strings.ToLower(resolveString("NEOPUSH_BUS_DRIVER", fc.Bus.Driver, "", true)),
 		BusMaxPendingLag:           busMaxPendingLag,
-		KafkaBrokers:               splitCSV(os.Getenv("NEOPUSH_KAFKA_BROKERS")),
-		KafkaTopicPrefix:           envOrDefault("NEOPUSH_KAFKA_TOPIC_PREFIX", "neopush"),
-		KafkaSASLMechanism:         strings.ToLower(strings.TrimSpace(os.Getenv("NEOPUSH_KAFKA_SASL_MECHANISM"))),
-		KafkaSASLUsername:          strings.TrimSpace(os.Getenv("NEOPUSH_KAFKA_SASL_USERNAME")),
-		KafkaSASLPassword:          os.Getenv("NEOPUSH_KAFKA_SASL_PASSWORD"),
+		KafkaBrokers:               resolveStringSlice("NEOPUSH_KAFKA_BROKERS", fc.Kafka.Brokers),
+		KafkaTopicPrefix:           resolveString("NEOPUSH_KAFKA_TOPIC_PREFIX", fc.Kafka.TopicPrefix, "neopush", false),
+		KafkaSASLMechanism:         strings.ToLower(resolveString("NEOPUSH_KAFKA_SASL_MECHANISM", fc.Kafka.SASLMechanism, "", true)),
+		KafkaSASLUsername:          resolveString("NEOPUSH_KAFKA_SASL_USERNAME", fc.Kafka.SASLUsername, "", true),
+		KafkaSASLPassword:          resolveStringUntrimmed("NEOPUSH_KAFKA_SASL_PASSWORD", fc.Kafka.SASLPassword),
 		KafkaTLSEnabled:            kafkaTLSEnabled,
-		KafkaTLSCAFile:             strings.TrimSpace(os.Getenv("NEOPUSH_KAFKA_TLS_CA_FILE")),
+		KafkaTLSCAFile:             resolveString("NEOPUSH_KAFKA_TLS_CA_FILE", fc.Kafka.TLS.CAFile, "", true),
 		KafkaTLSInsecureSkipVerify: kafkaTLSInsecure,
-		KafkaCompression:           strings.ToLower(envOrDefault("NEOPUSH_KAFKA_COMPRESSION", "zstd")),
+		KafkaCompression:           strings.ToLower(resolveString("NEOPUSH_KAFKA_COMPRESSION", fc.Kafka.Compression, "zstd", false)),
 		KafkaAutoCreateTopics:      kafkaAutoCreate,
-		MasterKeyVersion:           envOrDefault("NEOPUSH_MASTER_KEY_VERSION", "v1"),
+		MasterKeyVersion:           resolveString("NEOPUSH_MASTER_KEY_VERSION", fc.Crypto.MasterKeyVersion, "v1", false),
 		MasterKeys:                 make(map[string]string),
 		HeartbeatInterval:          hbInterval,
 		HeartbeatTimeout:           hbTimeout,
@@ -310,14 +366,14 @@ func LoadFromEnv() (Config, error) {
 		SchedulerWorkers:           int(schedWorkers),
 		DryRunVendors:              dryRun,
 		AllowCustomVendorEndpoints: allowCustomEndpoints,
-		BootstrapAppKey:            envOrDefault("NEOPUSH_BOOTSTRAP_APP_KEY", defaultBootstrapKey),
-		BootstrapSecret:            envOrDefault("NEOPUSH_BOOTSTRAP_APP_SECRET", defaultBootstrapSecret),
-		PortalOIDCIssuer:           strings.TrimSpace(os.Getenv("NEOPUSH_PORTAL_OIDC_ISSUER")),
-		PortalOIDCClientID:         strings.TrimSpace(os.Getenv("NEOPUSH_PORTAL_OIDC_CLIENT_ID")),
-		PortalOIDCClientSecret:     strings.TrimSpace(os.Getenv("NEOPUSH_PORTAL_OIDC_CLIENT_SECRET")),
-		PortalOIDCRedirectURL:      strings.TrimSpace(os.Getenv("NEOPUSH_PORTAL_OIDC_REDIRECT_URL")),
-		TLSCertFile:                strings.TrimSpace(os.Getenv("NEOPUSH_TLS_CERT_FILE")),
-		TLSKeyFile:                 strings.TrimSpace(os.Getenv("NEOPUSH_TLS_KEY_FILE")),
+		BootstrapAppKey:            resolveString("NEOPUSH_BOOTSTRAP_APP_KEY", fc.Bootstrap.AppKey, defaultBootstrapKey, true),
+		BootstrapSecret:            resolveString("NEOPUSH_BOOTSTRAP_APP_SECRET", fc.Bootstrap.AppSecret, defaultBootstrapSecret, true),
+		PortalOIDCIssuer:           resolveString("NEOPUSH_PORTAL_OIDC_ISSUER", fc.Portal.OIDC.Issuer, "", true),
+		PortalOIDCClientID:         resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_ID", fc.Portal.OIDC.ClientID, "", true),
+		PortalOIDCClientSecret:     resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_SECRET", fc.Portal.OIDC.ClientSecret, "", true),
+		PortalOIDCRedirectURL:      resolveString("NEOPUSH_PORTAL_OIDC_REDIRECT_URL", fc.Portal.OIDC.RedirectURL, "", true),
+		TLSCertFile:                resolveString("NEOPUSH_TLS_CERT_FILE", fc.Server.TLS.CertFile, "", true),
+		TLSKeyFile:                 resolveString("NEOPUSH_TLS_KEY_FILE", fc.Server.TLS.KeyFile, "", true),
 	}
 
 	if keysSpec := strings.TrimSpace(os.Getenv("NEOPUSH_MASTER_KEYS")); keysSpec != "" {
@@ -328,12 +384,16 @@ func LoadFromEnv() (Config, error) {
 		cfg.MasterKeys = parsed
 	} else if single := strings.TrimSpace(os.Getenv("NEOPUSH_MASTER_KEY")); single != "" {
 		cfg.MasterKeys[cfg.MasterKeyVersion] = single
+	} else if len(fc.Crypto.MasterKeys) > 0 {
+		maps.Copy(cfg.MasterKeys, fc.Crypto.MasterKeys)
+	} else if fc.Crypto.MasterKey != nil && strings.TrimSpace(*fc.Crypto.MasterKey) != "" {
+		cfg.MasterKeys[cfg.MasterKeyVersion] = strings.TrimSpace(*fc.Crypto.MasterKey)
 	} else if !isProd {
 		// Deterministic 32-byte development fallback key; forbidden in production.
 		cfg.MasterKeys[cfg.MasterKeyVersion] = devFallbackMasterKey
 	}
 
-	analyticsViaBus, _, err := envBoolStrict("NEOPUSH_ANALYTICS_VIA_BUS", cfg.EffectiveBusDriver() == "kafka")
+	analyticsViaBus, err := resolveBool("NEOPUSH_ANALYTICS_VIA_BUS", fc.Bus.AnalyticsViaBus, cfg.EffectiveBusDriver() == "kafka")
 	if err != nil {
 		return Config{}, err
 	}
@@ -341,10 +401,10 @@ func LoadFromEnv() (Config, error) {
 
 	if isProd {
 		if !nodeIDSet {
-			return Config{}, fmt.Errorf("production requires explicit NEOPUSH_NODE_ID")
+			return Config{}, fmt.Errorf("production requires explicit node_id (NEOPUSH_NODE_ID)")
 		}
-		if gwIDRaw == "" {
-			return Config{}, fmt.Errorf("production requires explicit NEOPUSH_GATEWAY_ID")
+		if !gwIDSet {
+			return Config{}, fmt.Errorf("production requires explicit gateway_id (NEOPUSH_GATEWAY_ID)")
 		}
 	}
 
@@ -486,11 +546,69 @@ func ParseKeySpec(spec string) (map[string]string, error) {
 	return out, nil
 }
 
-func envOrDefault(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+func resolveString(envKey string, fileVal *string, def string, allowEmptyFile bool) string {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
 		return v
 	}
+	if fileVal != nil {
+		v := strings.TrimSpace(*fileVal)
+		if allowEmptyFile || v != "" {
+			return v
+		}
+	}
 	return def
+}
+
+func resolveStringUntrimmed(envKey string, fileVal *string) string {
+	if v := os.Getenv(envKey); v != "" {
+		return v
+	}
+	if fileVal != nil {
+		return *fileVal
+	}
+	return ""
+}
+
+func resolveInt64(envKey string, fileVal *int64, def int64) (int64, error) {
+	if fileVal != nil {
+		def = *fileVal
+	}
+	v, _, err := envInt64Strict(envKey, def)
+	return v, err
+}
+
+func resolveFloat64(envKey string, fileVal *float64, def float64) (float64, error) {
+	if fileVal != nil {
+		def = *fileVal
+	}
+	v, _, err := envFloat64Strict(envKey, def)
+	return v, err
+}
+
+func resolveBool(envKey string, fileVal *bool, def bool) (bool, error) {
+	if fileVal != nil {
+		def = *fileVal
+	}
+	v, _, err := envBoolStrict(envKey, def)
+	return v, err
+}
+
+func resolveDuration(envKey string, fileVal *tomlDuration, def time.Duration) (time.Duration, error) {
+	if fileVal != nil {
+		def = time.Duration(*fileVal)
+	}
+	v, _, err := envDurationStrict(envKey, def)
+	return v, err
+}
+
+func resolveStringSlice(envKey string, fileVal *[]string) []string {
+	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+		return splitCSV(raw)
+	}
+	if fileVal != nil {
+		return trimStringSlice(*fileVal)
+	}
+	return nil
 }
 
 func envInt64Strict(key string, def int64) (int64, bool, error) {

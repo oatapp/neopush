@@ -21,6 +21,9 @@ make build
 
 # Run in all-in-one mode with in-memory storage/router and built-in demo app
 ./bin/neopush --mode=all --http-addr=:8080
+
+# Or configure via a TOML file (overridden by NEOPUSH_* env vars and CLI flags)
+./bin/neopush --config=deploy/neopush.example.toml
 ```
 
 Open **http://localhost:8080** to use the embedded Web Console (connect a live 16B binary WebSocket client, send test pushes, and watch the live funnel).
