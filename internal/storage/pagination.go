@@ -90,10 +90,30 @@ type DevicePage struct {
 	HasMore    bool
 }
 
+// ParseTaskSource parses a query parameter into a TaskSource filter (empty or "all" returns nil).
+func ParseTaskSource(raw string) (*TaskSource, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "all" {
+		return nil, nil
+	}
+	var src TaskSource
+	switch s {
+	case "1", "api":
+		src = TaskSourceAPI
+	case "2", "web":
+		src = TaskSourceWeb
+	case "3", "system":
+		src = TaskSourceSystem
+	default:
+		return nil, fmt.Errorf("invalid source parameter (expected 1|2|3 or api|web|system)")
+	}
+	return &src, nil
+}
+
 // TaskListFilter filters paginated push task queries.
 type TaskListFilter struct {
 	Status *TaskStatus
-	Source string
+	Source *TaskSource
 	Search string
 }
 

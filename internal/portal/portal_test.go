@@ -91,9 +91,9 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 		t.Fatalf("expected 2 active secrets during rotation grace window, got %d err=%v", len(secrets), err)
 	}
 
-	// 4. Submit scheduled push via portal and cancel it.
+	// 4. Submit scheduled push via portal (ignoring any spoofed source) and cancel it.
 	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	pushBody := `{"target_type":"broadcast","schedule_at":"` + future + `","payload":{"title":"Portal","body":"Hello"}}`
+	pushBody := `{"source":1,"target_type":"broadcast","schedule_at":"` + future + `","payload":{"title":"Portal","body":"Hello"}}`
 	reqPush := httptest.NewRequest(http.MethodPost, "/portal/v1/tenants/10/apps/101/push", strings.NewReader(pushBody))
 	reqPush.AddCookie(cookie)
 	reqPush.Header.Set("X-CSRF-Token", sess.CSRFToken)
@@ -114,13 +114,41 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 		t.Fatalf("portal cancel task = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Enriched task list includes payload, target_expr, and authoritative source="web".
+	// 5. Enriched task list includes payload, target_expr, and authoritative numeric source=2 (web).
 	reqTasks := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks", nil)
 	reqTasks.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqTasks)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"payload"`) || !strings.Contains(rec.Body.String(), `"target_expr"`) || !strings.Contains(rec.Body.String(), `"source":"web"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"payload"`) || !strings.Contains(rec.Body.String(), `"target_expr"`) || !strings.Contains(rec.Body.String(), `"source":2`) {
 		t.Fatalf("portal list tasks = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqTasksWeb := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks?source=2", nil)
+	reqTasksWeb.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTasksWeb)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"source":2`) {
+		t.Fatalf("portal list tasks source=2 = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqTasksAPI := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks?source=1", nil)
+	reqTasksAPI.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTasksAPI)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"source":2`) {
+		t.Fatalf("portal list tasks source=1 = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqTasksSys := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks?source=system", nil)
+	reqTasksSys.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTasksSys)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"source":2`) {
+		t.Fatalf("portal list tasks source=system = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqTasksBad := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks?source=bad", nil)
+	reqTasksBad.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTasksBad)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("portal list tasks source=bad = %d, want 400", rec.Code)
 	}
 
 	// 6. Register, list, and delete device.

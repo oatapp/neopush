@@ -367,7 +367,7 @@ type taskView struct {
 	BizMsgID        string             `json:"biz_msg_id,omitempty"`
 	TargetType      string             `json:"target_type"`
 	TargetExpr      json.RawMessage    `json:"target_expr"`
-	Source          string             `json:"source,omitempty"`
+	Source          storage.TaskSource `json:"source"`
 	TemplateCode    string             `json:"template_code,omitempty"`
 	Payload         json.RawMessage    `json:"payload"`
 	QoS             int16              `json:"qos"`
@@ -797,9 +797,7 @@ func (s *Server) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AppID = app.AppID
-	if strings.TrimSpace(req.Source) == "" {
-		req.Source = logic.SourceAPI
-	}
+	req.Source = logic.SourceAPI
 	res, err := s.engine.SubmitPush(r.Context(), req)
 	if err != nil {
 		s.writeDomainError(w, r, err)
@@ -1143,9 +1141,14 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sourcePtr, err := storage.ParseTaskSource(r.URL.Query().Get("source"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
 		Status: statusPtr,
-		Source: strings.TrimSpace(r.URL.Query().Get("source")),
+		Source: sourcePtr,
 		Search: q,
 	}, cursor, limit)
 	if err != nil {

@@ -164,8 +164,8 @@ func (p *PostgresStore) ListPushTasksPage(ctx context.Context, appID int64, filt
 		args = append(args, int16(*filter.Status))
 		conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
 	}
-	if src := strings.ToLower(strings.TrimSpace(filter.Source)); src != "" {
-		args = append(args, src)
+	if filter.Source != nil {
+		args = append(args, int16(*filter.Source))
 		conds = append(conds, fmt.Sprintf("source = $%d", len(args)))
 	}
 	if pat := likePattern(filter.Search); pat != "" {
@@ -174,7 +174,7 @@ func (p *PostgresStore) ListPushTasksPage(ctx context.Context, appID int64, filt
 		conds = append(conds, fmt.Sprintf(`(
 			task_id::TEXT ILIKE $%d ESCAPE '\' OR
 			target_type ILIKE $%d ESCAPE '\' OR
-			source ILIKE $%d ESCAPE '\' OR
+			(CASE source WHEN 1 THEN 'api' WHEN 2 THEN 'web' WHEN 3 THEN 'system' ELSE '' END) ILIKE $%d ESCAPE '\' OR
 			COALESCE(biz_msg_id,'') ILIKE $%d ESCAPE '\' OR
 			COALESCE(template_code,'') ILIKE $%d ESCAPE '\' OR
 			COALESCE(payload->>'title','') ILIKE $%d ESCAPE '\'

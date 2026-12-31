@@ -54,7 +54,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	due := time.Now().UTC().Add(-time.Second)
 	if _, err := st.CreatePushTask(ctx, PushTask{
-		TaskID: appID + 1, AppID: appID, TargetType: "user", Source: "web",
+		TaskID: appID + 1, AppID: appID, TargetType: "user", Source: TaskSourceWeb,
 		TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"it"}`),
 		ScheduleAt: &due, Status: TaskPending,
 	}); err != nil {
@@ -64,8 +64,23 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || len(claimed) == 0 {
 		t.Fatalf("ClaimDueScheduledTasks = (%d, %v)", len(claimed), err)
 	}
-	if gotWeb, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{Source: "web"}, "", 10); err != nil || len(gotWeb.Items) != 1 || gotWeb.Items[0].Source != "web" {
+	srcWeb := TaskSourceWeb
+	if gotWeb, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{Source: &srcWeb}, "", 10); err != nil || len(gotWeb.Items) != 1 || gotWeb.Items[0].Source != TaskSourceWeb {
 		t.Fatalf("ListPushTasksPage source=web = (%+v, %v)", gotWeb, err)
+	}
+	if _, err := st.CreatePushTask(ctx, PushTask{
+		TaskID: appID + 2, AppID: appID, TargetType: "user", Source: TaskSourceSystem,
+		TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"it-sys"}`),
+		Status: TaskCompleted,
+	}); err != nil {
+		t.Fatalf("CreatePushTask system failed: %v", err)
+	}
+	srcSys := TaskSourceSystem
+	if gotSys, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{Source: &srcSys}, "", 10); err != nil || len(gotSys.Items) != 1 || gotSys.Items[0].Source != TaskSourceSystem {
+		t.Fatalf("ListPushTasksPage source=system = (%+v, %v)", gotSys, err)
+	}
+	if gotSearch, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{Search: "system"}, "", 10); err != nil || len(gotSearch.Items) != 1 || gotSearch.Items[0].TaskID != appID+2 {
+		t.Fatalf("ListPushTasksPage search=system = (%+v, %v)", gotSearch, err)
 	}
 
 	// Verify UpsertConnectedDevice inserts new WS devices and preserves vendor/tags/DND on conflict.

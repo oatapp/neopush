@@ -1,7 +1,7 @@
 -- NeoPush Full Database Schema (PostgreSQL 16+)
--- Schema Version: 5
+-- Schema Version: 6
 --
--- Consolidated snapshot matching internal/storage/migrations/000001..000005.
+-- Consolidated snapshot matching internal/storage/migrations/000001..000006.
 -- NOTE: Runtime migrations are executed exclusively via `neopush migrate up`
 -- (using embedded internal/storage/migrations/*.up.sql). Keep this file in sync
 -- whenever adding or modifying a migration (enforced by TestSchemaSQLMatchesMigrations).
@@ -220,8 +220,8 @@ CREATE TABLE push_tasks (
     lease_until      TIMESTAMPTZ,
     cursor_last_id   VARCHAR(128) NOT NULL DEFAULT '',
     actor_id         BIGINT,
-    -- Submission origin such as 'api' or 'web' (migration 000005).
-    source           VARCHAR(32) NOT NULL DEFAULT 'api',
+    -- 1:api 2:web 3:system (migrations 000005/000006).
+    source           SMALLINT NOT NULL DEFAULT 1 CONSTRAINT chk_push_tasks_source CHECK (source IN (1, 2, 3)),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -246,6 +246,9 @@ CREATE INDEX idx_push_tasks_app_created_id
 
 CREATE INDEX idx_push_tasks_app_status_created_id
     ON push_tasks (app_id, status, created_at DESC, task_id DESC);
+
+CREATE INDEX idx_push_tasks_app_source_created_id
+    ON push_tasks (app_id, source, created_at DESC, task_id DESC);
 
 CREATE TABLE push_task_timezone_runs (
     task_id        BIGINT NOT NULL REFERENCES push_tasks (task_id) ON DELETE CASCADE,

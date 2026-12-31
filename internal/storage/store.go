@@ -133,6 +133,34 @@ const (
 	TaskFailed    TaskStatus = 4
 )
 
+// TaskSource represents the server-assigned origin scenario of a push task (push_tasks.source).
+type TaskSource int16
+
+const (
+	TaskSourceAPI    TaskSource = 1 // S2S REST API call request
+	TaskSourceWeb    TaskSource = 2 // Web management backend (Portal / Console)
+	TaskSourceSystem TaskSource = 3 // System-generated push task
+)
+
+// Valid reports whether s is a defined TaskSource value.
+func (s TaskSource) Valid() bool {
+	return s == TaskSourceAPI || s == TaskSourceWeb || s == TaskSourceSystem
+}
+
+// String returns the readable label for s ("api", "web", "system"), or "" if unknown.
+func (s TaskSource) String() string {
+	switch s {
+	case TaskSourceAPI:
+		return "api"
+	case TaskSourceWeb:
+		return "web"
+	case TaskSourceSystem:
+		return "system"
+	default:
+		return ""
+	}
+}
+
 // PushTask represents a push job metadata record.
 type PushTask struct {
 	TaskID          int64
@@ -140,7 +168,7 @@ type PushTask struct {
 	BizMsgID        string
 	TargetType      string // user | device | topic | tag | broadcast
 	TargetExpr      json.RawMessage
-	Source          string // api | web | ...
+	Source          TaskSource // 1:api 2:web 3:system
 	TemplateCode    string
 	Payload         json.RawMessage
 	QoS             int16

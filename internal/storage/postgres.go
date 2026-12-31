@@ -757,8 +757,8 @@ func (p *PostgresStore) CreatePushTask(ctx context.Context, task PushTask) (Push
 	if task.TTLSec <= 0 {
 		task.TTLSec = 86400
 	}
-	if task.Source == "" {
-		task.Source = "api"
+	if task.Source == 0 {
+		task.Source = TaskSourceAPI
 	}
 	var actorID any
 	if task.ActorID > 0 {
@@ -771,7 +771,7 @@ func (p *PostgresStore) CreatePushTask(ctx context.Context, task PushTask) (Push
 			schedule_at, respect_timezone, rate_limit_qps, status, actor_id
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		RETURNING `+taskSelectCols,
-		task.TaskID, task.AppID, nullString(task.BizMsgID), task.TargetType, task.TargetExpr, task.Source,
+		task.TaskID, task.AppID, nullString(task.BizMsgID), task.TargetType, task.TargetExpr, int16(task.Source),
 		nullString(task.TemplateCode), task.Payload, task.QoS, nullString(task.CollapseKey), task.TTLSec,
 		task.ScheduleAt, task.RespectTimezone, task.RateLimitQPS, int16(task.Status), actorID,
 	)

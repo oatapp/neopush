@@ -51,7 +51,7 @@ NeoPush 是一个面向 **Web / iOS / Android** 的高并发推送服务。v1 �
 
 ## 4. 存储分工
 
-- **PostgreSQL**：`apps`（`app_secret_enc` / `vendor_configs_enc` / `webhook_secret_enc` 均经 AES-256-GCM 加密）、`devices`（`(app_id, vendor, push_token)` 活跃部分唯一索引与 `(app_id, tags)` `btree_gin` 复合索引）、`templates`、`push_tasks`（含 `000005` 迁移新增的 `source VARCHAR(32) NOT NULL DEFAULT 'api'`）、`push_task_timezone_runs`、`topic_subscriptions`、`user_seq`、`task_funnel_stats`，以及按 UTC 天范围分区的 `user_inbox`、`delivery_logs` 与 `audit_logs`。
+- **PostgreSQL**：`apps`（`app_secret_enc` / `vendor_configs_enc` / `webhook_secret_enc` 均经 AES-256-GCM 加密）、`devices`（`(app_id, vendor, push_token)` 活跃部分唯一索引与 `(app_id, tags)` `btree_gin` 复合索引）、`templates`、`push_tasks`（含 `000005`/`000006` 迁移定义的 `source SMALLINT NOT NULL DEFAULT 1`，`1:api 2:web 3:system`）、`push_task_timezone_runs`、`topic_subscriptions`、`user_seq`、`task_funnel_stats`，以及按 UTC 天范围分区的 `user_inbox`、`delivery_logs` 与 `audit_logs`。
 - **Redis**：在线路由 `np:route:{app:uid}`、网关存活 `np:gw:alive:{gw_id}`、设备 ACK 游标 `np:ack:{app:uid}:{device_id}`、用户时区日频控 `np:freq:{app:uid}:YYYYMMDD`、内部消息总线流 `np:bus:{lane}`、厂商重试延时队列 `np:delay:{shard}`。
 
 ## 5. v2 演进边界与路线图

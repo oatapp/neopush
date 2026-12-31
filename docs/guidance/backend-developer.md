@@ -165,10 +165,10 @@ Response:
 | Method & Path | Purpose | Key request fields |
 | :--- | :--- | :--- |
 | `POST /v1/templates` | Create/update localized template | `template_code`, `locale`, `title_tpl`, `body_tpl`, optional `extra_tpl` |
-| `POST /v1/push` | Submit immediate/scheduled push | Same payload as [Tenant Owner & Operator Guide](tenant-operator.md#sending--managing-push-campaigns); `source` defaults to `"api"` (optional custom value matching `^[a-z0-9][a-z0-9_.-]{0,31}$`); payload bounds and safe `deep_link`/`image_url` schemes are enforced; returns `202 Accepted` with `task_id`, `scheduled`, `effective_qos`, `status` (`completed`\|`queued`\|`scheduled`) |
+| `POST /v1/push` | Submit immediate/scheduled push | Same payload as [Tenant Owner & Operator Guide](tenant-operator.md#sending--managing-push-campaigns); `source` is server-assigned (`1` = API, client-supplied values ignored); payload bounds and safe `deep_link`/`image_url` schemes are enforced; returns `202 Accepted` with `task_id`, `scheduled`, `effective_qos`, `status` (`completed`\|`queued`\|`scheduled`) |
 | `POST /v1/push/revoke` | Revoke a sent message (marks inbox revoked + pushes `REVOKE` online) | `msg_id` (string or int), optional `user_id`, `reason` |
 | `GET /v1/overview` | App overview summary | Returns `device_count`, `task_count`, batched `funnel_totals` (last 20 tasks), and `recent_tasks` |
-| `GET /v1/tasks` | List push tasks | Keyset pagination `?cursor=<unix_micro:task_id>`, `?limit=50` (max 200), optional `?status=` (`0..4` or name), `?source=` (e.g. `api`, `web`), `?q=` (returns `next_cursor`, `has_more`, `limit`) |
+| `GET /v1/tasks` | List push tasks | Keyset pagination `?cursor=<unix_micro:task_id>`, `?limit=50` (max 200), optional `?status=` (`0..4` or name), `?source=` (`1\|2\|3` or `api\|web\|system`), `?q=` (returns numeric `source`: `1` = API, `2` = Web, `3` = System; plus `next_cursor`, `has_more`, `limit`) |
 | `POST /v1/tasks/{task_id}/cancel` | Cancel pending/running task | — |
 | `POST /v1/receipts` | Report system-notification receipts (e.g., from Service Worker or app extension) | `msg_id`, `task_id`, `device_id`, `event_type` (`displayed`\|`clicked`), optional `user_id` |
 | `GET /v1/tasks/{task_id}/stats` | Query 5-stage funnel + `failed`/`revoked` | — |

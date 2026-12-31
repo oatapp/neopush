@@ -951,8 +951,8 @@ func (m *MemoryStore) CreatePushTask(_ context.Context, task PushTask) (PushTask
 	if task.TTLSec <= 0 {
 		task.TTLSec = 86400
 	}
-	if task.Source == "" {
-		task.Source = "api"
+	if task.Source == 0 {
+		task.Source = TaskSourceAPI
 	}
 	task.CreatedAt = now
 	task.UpdatedAt = now

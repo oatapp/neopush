@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -29,9 +27,11 @@ import (
 
 const (
 	// SourceAPI identifies pushes submitted via the S2S REST API.
-	SourceAPI = "api"
-	// SourceWeb identifies pushes submitted from a web console or portal UI.
-	SourceWeb = "web"
+	SourceAPI = storage.TaskSourceAPI
+	// SourceWeb identifies pushes submitted from the web management backend.
+	SourceWeb = storage.TaskSourceWeb
+	// SourceSystem identifies pushes generated internally by the system.
+	SourceSystem = storage.TaskSourceSystem
 
 	maxPayloadTitleLen = 256
 	maxPayloadBodyLen  = 4096
@@ -41,18 +41,15 @@ const (
 	maxExtraBytes      = 8192
 )
 
-var validSourceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
-
-// NormalizeSource lowercases and validates a push source identifier, defaulting empty to SourceAPI.
-func NormalizeSource(raw string) (string, error) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
+// NormalizeSource validates an internal push task source, defaulting 0 to SourceAPI.
+func NormalizeSource(src storage.TaskSource) (storage.TaskSource, error) {
+	if src == 0 {
 		return SourceAPI, nil
 	}
-	if !validSourceRe.MatchString(s) {
-		return "", fmt.Errorf("%w: invalid source %q (expected ^[a-z0-9][a-z0-9_.-]{0,31}$)", ErrValidation, raw)
+	if !src.Valid() {
+		return 0, fmt.Errorf("%w: invalid source %d (expected 1=api, 2=web, 3=system)", ErrValidation, src)
 	}
-	return s, nil
+	return src, nil
 }
 
 var (
@@ -84,7 +81,7 @@ type PushPayload struct {
 type PushRequest struct {
 	AppID           int64             `json:"app_id"`
 	BizMsgID        string            `json:"biz_msg_id,omitempty"`
-	Source          string            `json:"source,omitempty"`
+	Source          storage.TaskSource `json:"-"`
 	TargetType      string            `json:"target_type"` // user | device | topic | tag | broadcast
 	UserIDs         []string          `json:"user_ids,omitempty"`
 	DeviceIDs       []string          `json:"device_ids,omitempty"`
@@ -1252,7 +1249,7 @@ func (e *Engine) buildPushMessageWithCache(ctx context.Context, appID int64, tas
 		Extra:       extra,
 		CreatedAtMS: now.UnixMilli(),
 		ExpireAtMS:  now.Add(time.Duration(task.TTLSec) * time.Second).UnixMilli(),
-		Source:      task.Source,
+		Source:      task.Source.String(),
 	}
 }
 

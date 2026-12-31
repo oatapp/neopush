@@ -601,6 +601,18 @@
     return String(status || "Unknown");
   }
 
+  function taskSourceLabel(source) {
+    const v = String(source ?? "").trim().toLowerCase();
+    if (v === "1" || v === "api") return t("source.api");
+    if (v === "2" || v === "web") return t("source.web");
+    if (v === "3" || v === "system") return t("source.system");
+    return v || "—";
+  }
+
+  function taskSourceBadge(source) {
+    return `<span class="badge badge-outline">${escapeHtml(taskSourceLabel(source))}</span>`;
+  }
+
   // Exception-only status display: normal states render as plain muted text,
   // live/transient states show a quiet dot, roles use outline tags, and
   // exceptions/warnings use tinted badges.
@@ -1143,6 +1155,8 @@
     renderPagination,
     bindPagination,
     taskStatusLabel,
+    taskSourceLabel,
+    taskSourceBadge,
     statusBadge,
     drawLineAreaChart,
     drawBarChart,

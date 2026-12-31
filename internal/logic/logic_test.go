@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -495,7 +496,7 @@ func TestSubmitPushSourceAndValidationHardening(t *testing.T) {
 	_, _ = st.CreateApp(ctx, storage.App{AppID: 1, AppKey: "k-src", AppSecretEnc: secEnc, Name: "Src", Status: 1})
 	_, _ = st.RegisterDevice(ctx, storage.Device{AppID: 1, DeviceID: "d1", UserID: "u1", Platform: "web", Vendor: "none"})
 
-	// Default source is "api".
+	// Default source is SourceAPI (1).
 	resAPI, err := eng.SubmitPush(ctx, PushRequest{
 		AppID: 1, TargetType: "user", UserIDs: []string{"u1"},
 		Payload: PushPayload{Title: "Hi", Body: "API"},
@@ -505,12 +506,12 @@ func TestSubmitPushSourceAndValidationHardening(t *testing.T) {
 	}
 	tAPI, _ := st.GetPushTask(ctx, 1, resAPI.TaskID)
 	if tAPI.Source != SourceAPI {
-		t.Fatalf("task.Source = %q, want %q", tAPI.Source, SourceAPI)
+		t.Fatalf("task.Source = %d, want %d", tAPI.Source, SourceAPI)
 	}
 
-	// Explicit source "WEB" is normalized to "web" and propagates into inbox PushMessage.
+	// Internal SourceWeb (2) and SourceSystem (3) propagate into inbox PushMessage as readable labels.
 	resWeb, err := eng.SubmitPush(ctx, PushRequest{
-		AppID: 1, Source: "WEB", TargetType: "user", UserIDs: []string{"u1"},
+		AppID: 1, Source: SourceWeb, TargetType: "user", UserIDs: []string{"u1"},
 		Payload: PushPayload{Title: "Hi", Body: "Web", DeepLink: "https://example.com/a"},
 	})
 	if err != nil {
@@ -518,28 +519,54 @@ func TestSubmitPushSourceAndValidationHardening(t *testing.T) {
 	}
 	tWeb, _ := st.GetPushTask(ctx, 1, resWeb.TaskID)
 	if tWeb.Source != SourceWeb {
-		t.Fatalf("task.Source = %q, want %q", tWeb.Source, SourceWeb)
+		t.Fatalf("task.Source = %d, want %d", tWeb.Source, SourceWeb)
+	}
+	resSys, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, Source: SourceSystem, TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "System"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPush system source: %v", err)
+	}
+	tSys, _ := st.GetPushTask(ctx, 1, resSys.TaskID)
+	if tSys.Source != SourceSystem {
+		t.Fatalf("task.Source = %d, want %d", tSys.Source, SourceSystem)
 	}
 	msgs, _, _, err := eng.SyncUserInbox(ctx, 1, "u1", "d1", 0, 10)
-	if err != nil || len(msgs) != 2 || msgs[0].Source != SourceAPI || msgs[1].Source != SourceWeb {
+	if err != nil || len(msgs) != 3 || msgs[0].Source != "api" || msgs[1].Source != "web" || msgs[2].Source != "system" {
 		t.Fatalf("SyncUserInbox sources mismatch: msgs=%+v err=%v", msgs, err)
 	}
 
-	// Invalid source and unsafe deep_link must be rejected.
+	// JSON decoding into PushRequest must ignore caller-supplied source fields.
+	var decoded PushRequest
+	if err := json.Unmarshal([]byte(`{"source":2,"target_type":"user"}`), &decoded); err != nil {
+		t.Fatalf("unmarshal numeric source: %v", err)
+	}
+	if decoded.Source != 0 {
+		t.Fatalf("expected JSON source=2 to be ignored, got %d", decoded.Source)
+	}
+	if err := json.Unmarshal([]byte(`{"source":"web","target_type":"user"}`), &decoded); err != nil {
+		t.Fatalf("unmarshal string source: %v", err)
+	}
+	if decoded.Source != 0 {
+		t.Fatalf("expected JSON source=\"web\" to be ignored, got %d", decoded.Source)
+	}
+
+	// Invalid numeric source and unsafe deep_link must be rejected.
 	if _, err := eng.SubmitPush(ctx, PushRequest{
-		AppID: 1, Source: "bad source!", TargetType: "user", UserIDs: []string{"u1"},
+		AppID: 1, Source: storage.TaskSource(99), TargetType: "user", UserIDs: []string{"u1"},
 		Payload: PushPayload{Title: "Hi", Body: "Bad"},
 	}); err == nil {
 		t.Fatalf("expected invalid source to fail")
 	}
 	if _, err := eng.SubmitPush(ctx, PushRequest{
-		AppID: 1, Source: "api", TargetType: "user", UserIDs: []string{"u1"},
+		AppID: 1, Source: SourceAPI, TargetType: "user", UserIDs: []string{"u1"},
 		Payload: PushPayload{Title: "Hi", Body: "Bad", DeepLink: "javascript:alert(1)"},
 	}); err == nil {
 		t.Fatalf("expected javascript: deep_link to fail")
 	}
 	if _, err := eng.SubmitPush(ctx, PushRequest{
-		AppID: 1, Source: "api", TargetType: "user", UserIDs: []string{"u1"},
+		AppID: 1, Source: SourceAPI, TargetType: "user", UserIDs: []string{"u1"},
 		Payload: PushPayload{Title: "Hi", Body: "Bad", ImageURL: "ftp://example.com/a.png"},
 	}); err == nil {
 		t.Fatalf("expected non-http(s) image_url to fail")

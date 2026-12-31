@@ -138,7 +138,7 @@ Returns `total_active` plus top-20 distributions for `by_platform`, `by_os_name`
 
 ## Security boundaries
 
-- `source`: Origin of the push (e.g., `"api"` or `"web"`), propagated on `PushMessage` (proto field `12` / JSON `source`) across the Web SDK (`msg.source` and `sw.js` `options.data.source`), iOS Swift SDK (`Message.source`), Android Kotlin SDK (`JSONObject.optString("source")`), and offline vendor payloads (Web Push JSON `"source"`, APNs `"source"`, FCM `data.source`, HMS `message.data` JSON string, Xiaomi `extra.source`).
+- `source`: Origin label of the push (`"api"`, `"web"`, or `"system"`), derived from the server-assigned task source enum and propagated on `PushMessage` (proto field `12` / JSON `source`) across the Web SDK (`msg.source` and `sw.js` `options.data.source`), iOS Swift SDK (`Message.source`), Android Kotlin SDK (`JSONObject.optString("source")`), and offline vendor payloads (Web Push JSON `"source"`, APNs `"source"`, FCM `data.source`, HMS `message.data` JSON string, Xiaomi `extra.source`).
 - `app_id`, `user_id`, and `device_id` remain strictly derived from the verified JWT — clients cannot spoof another device or bind/unbind `user_id` over WebSocket.
 - `tags` remain server-authoritative (managed via S2S `/v1/devices/{id}/tags`) so clients cannot self-assign privileged targeting tags.
 - Reporting an active offline `push_token` already bound to an older `device_id` transactionally deactivates the older record to avoid duplicate pushes after app reinstalls.

@@ -182,7 +182,7 @@ Use **Campaigns → Compose** in the Portal UI (with live iOS/Android/Web notifi
 
 ### Delivery controls & governance
 
-- **Source (`source`):** Portal submissions unconditionally record `source: "web"` (S2S `POST /v1/push` defaults to `"api"`). Filter tasks via `?source=web` or `?source=api`.
+- **Source (`source`):** Server-assigned internal enum (`1` = API call request, `2` = Web backend, `3` = System). Callers cannot set or override `source`: S2S `POST /v1/push` always records `1`, and Portal submissions always record `2`. Filter tasks in the Portal UI or via `?source=1|2|3` (or `api|web|system`).
 - **Idempotency (`biz_msg_id`):** Deduplicates repeated submissions for the same app.
 - **TTL (`ttl_sec`):** Defaults to `86400` (24 hours), max `2592000` (30 days).
 - **Collapse key (`collapse_key`):** Maps to APNs `apns-collapse-id`, Web Push `Topic`, etc. to replace superseded notifications.
@@ -194,7 +194,7 @@ Use **Campaigns → Compose** in the Portal UI (with live iOS/Android/Web notifi
 
 - **Devices:** `GET .../devices[?user_id=...&after=...]`, `POST .../devices`, `DELETE .../devices/{device_id}`
 - **Topic subscriptions:** `POST .../topics/subscribe`, `POST .../topics/unsubscribe` (body: `{"user_id": "...", "topics": ["..."]}`)
-- **Tasks:** `GET .../tasks[?source=...&status=...&q=...]`, `POST .../tasks/{task_id}/cancel` (cancels pending or running tasks)
+- **Tasks:** `GET .../tasks[?source=1|2|3&status=...&q=...]`, `POST .../tasks/{task_id}/cancel` (cancels pending or running tasks)
 - **Audit logs:** `GET /portal/v1/tenants/{tenant_id}/audit-logs`
 
 ---

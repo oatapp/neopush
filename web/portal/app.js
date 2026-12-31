@@ -44,6 +44,7 @@
     overviewChart: "funnel",
     campaignSearch: "",
     campaignStatusFilter: "All",
+    campaignSourceFilter: "All",
     audienceTab: "segments",
     deviceSearch: "",
     devicePlatformFilter: "All",
@@ -250,6 +251,9 @@
     const extra = { q: state.campaignSearch };
     if (state.campaignStatusFilter && state.campaignStatusFilter !== "All") {
       extra.status = state.campaignStatusFilter.toLowerCase();
+    }
+    if (state.campaignSourceFilter && state.campaignSourceFilter !== "All") {
+      extra.source = state.campaignSourceFilter;
     }
     const q = buildPageQuery(state.tasksPage, extra);
     await loadListPage(state.tasksPage, `${appBase()}/tasks?${q}`, "tasks", () => {
@@ -522,7 +526,7 @@
                 return (
                   `<button type="button" class="list-row" data-inspect-task="${esc(task.task_id)}">` +
                   `<div class="row-between w-full"><span class="text-xs font-medium truncate">${esc(p.title || task.template_code || t("portal.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
-                  `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · ${esc(task.source || "api")} · QoS ${esc(task.qos)}</span></div></button>`
+                  `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · ${esc(UI.taskSourceLabel(task.source))} · QoS ${esc(task.qos)}</span></div></button>`
                 );
               }).join("") +
               "</div>"
@@ -533,18 +537,18 @@
 
   function renderCampaignRows() {
     const q = state.campaignSearch.trim();
-    const hasFilter = Boolean(q) || state.campaignStatusFilter !== "All";
+    const hasFilter = Boolean(q) || state.campaignStatusFilter !== "All" || state.campaignSourceFilter !== "All";
     const filtered = state.tasksPage.items;
     if (!filtered.length) {
       if (hasFilter) {
-        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        return `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
           actionLabel: t("common.clearFilters"),
           actionId: "btn-clear-cmp-filters",
         })}</td></tr>`;
       }
-      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+      return `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({
         title: t("portal.campaigns.empty"),
         description: t("portal.campaigns.emptyDesc"),
         actionLabel: canOperate() ? t("portal.campaigns.newBtn") : "",
@@ -557,7 +561,8 @@
       return (
         `<tr class="row-clickable" tabindex="0" data-inspect-task="${esc(task.task_id)}">` +
         `<td><div class="font-medium">${esc(p.title || task.template_code || t("portal.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted tabular-nums">${esc(task.task_id)}</div></td>` +
-        `<td class="mono text-11 text-muted"><div>${esc(task.target_type)}</div><div class="text-11 text-muted">${esc(task.source || "api")}</div></td>` +
+        `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+        `<td>${UI.taskSourceBadge(task.source)}</td>` +
         `<td class="tabular-nums text-muted">QoS ${esc(task.qos)}</td>` +
         `<td>${UI.statusBadge(task.status)}</td>` +
         `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(task.created_at))}</td>` +
@@ -590,13 +595,19 @@
         : '<div class="shadcn-card">' +
           '<div class="table-toolbar">' +
           `<input id="inp-cmp-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("portal.campaigns.searchPlaceholder"))}" value="${esc(state.campaignSearch)}" placeholder="${esc(t("portal.campaigns.searchPlaceholder"))}" />` +
+          '<div class="row-wrap">' +
+          `<select id="sel-cmp-source" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.source"))}">` +
+          [["All", t("common.allSources")], ["1", t("source.api")], ["2", t("source.web")], ["3", t("source.system")]].map(([val, label]) =>
+            `<option value="${val}" ${state.campaignSourceFilter === val ? "selected" : ""}>${esc(label)}</option>`
+          ).join("") +
+          "</select>" +
           '<div class="shadcn-tabs-list" role="tablist">' +
           ["All", "Completed", "Pending", "Running", "Cancelled", "Failed"].map((st) =>
             `<button type="button" role="tab" aria-selected="${state.campaignStatusFilter === st}" class="shadcn-tab" data-cmp-filter="${st}" data-active="${state.campaignStatusFilter === st}">${esc(statusFilterLabel(st))}</button>`
           ).join("") +
-          "</div></div>" +
+          "</div></div></div>" +
           '<div class="table-wrap"><table><thead><tr>' +
-          `<th>${esc(t("portal.campaigns.colTask"))}</th><th>${esc(t("portal.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
+          `<th>${esc(t("portal.campaigns.colTask"))}</th><th>${esc(t("portal.campaigns.colTarget"))}</th><th>${esc(t("common.source"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
           `</tr></thead><tbody id="campaigns-tbody">${renderCampaignRows()}</tbody></table></div>` +
           `<div id="campaigns-pg">${renderCampaignsPagination()}</div></div>`)
     );
@@ -1104,7 +1115,7 @@
         ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
           `<div class="metric-strip-item"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="metric-strip-value">${fmt(funnel[k] || 0)}</div></div>`
         ).join("") +
-        `</div><div class="text-xs text-muted mb-2 mono">${esc(t("common.source"))}: ${esc(task?.source || "api")}</div>` +
+        `</div><div class="text-xs text-muted mb-2 mono">${esc(t("common.source"))}: ${esc(UI.taskSourceLabel(task?.source))}</div>` +
         `<pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
       footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
       onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
@@ -1343,7 +1354,9 @@
     if (clr) clr.addEventListener("click", () => {
       state.campaignSearch = "";
       state.campaignStatusFilter = "All";
-      renderViewContent();
+      state.campaignSourceFilter = "All";
+      UI.resetPageState(state.tasksPage);
+      loadTasksPage(false);
     });
     UI.bindClickableRows(document, "tr[data-inspect-task]", (row) => openInspectTaskModal(row.getAttribute("data-inspect-task")));
     document.querySelectorAll("button[data-inspect-task]").forEach((b) =>
@@ -1616,6 +1629,12 @@
       if (s) s.addEventListener("input", (e) => {
         state.campaignSearch = e.target.value;
         debouncedCampaignSearch();
+      });
+      const srcSel = document.getElementById("sel-cmp-source");
+      if (srcSel) srcSel.addEventListener("change", (e) => {
+        state.campaignSourceFilter = e.target.value;
+        UI.resetPageState(state.tasksPage);
+        loadTasksPage(false);
       });
       document.querySelectorAll("[data-cmp-filter]").forEach((b) =>
         b.addEventListener("click", () => {

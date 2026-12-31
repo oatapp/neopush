@@ -560,7 +560,7 @@ func TestServerPaginationAndOverview(t *testing.T) {
 		t.Fatalf("missing security headers on admin response: %v", rec.Header())
 	}
 
-	// Verify /v1/push defaults source="api", preserves explicit source="web", filters by source, and sets security headers.
+	// Verify /v1/push always assigns source=1 (API), ignores caller-supplied source, filters accurately, and sets security headers.
 	pushDef := signedRequest(http.MethodPost, "/v1/push", "k_pg", []byte(appSecret), "src-def", map[string]any{
 		"target_type": "user", "user_ids": []string{"u-src"}, "payload": map[string]any{"title": "T1", "body": "B1"},
 	})
@@ -573,19 +573,65 @@ func TestServerPaginationAndOverview(t *testing.T) {
 		t.Fatalf("missing security headers on public response: %v", rec.Header())
 	}
 
-	pushWeb := signedRequest(http.MethodPost, "/v1/push", "k_pg", []byte(appSecret), "src-web", map[string]any{
-		"source": "web", "target_type": "user", "user_ids": []string{"u-src"}, "payload": map[string]any{"title": "T2", "body": "B2"},
+	var defRes logic.PushResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &defRes)
+	if tDef, err := st.GetPushTask(ctx, app.AppID, defRes.TaskID); err != nil || tDef.Source != storage.TaskSourceAPI {
+		t.Fatalf("default push task source = (%v, %v), want %d", tDef.Source, err, storage.TaskSourceAPI)
+	}
+
+	pushSpoof := signedRequest(http.MethodPost, "/v1/push", "k_pg", []byte(appSecret), "src-spoof", map[string]any{
+		"source": 2, "target_type": "user", "user_ids": []string{"u-src"}, "payload": map[string]any{"title": "T2", "body": "B2"},
 	})
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, pushWeb)
+	h.ServeHTTP(rec, pushSpoof)
 	if rec.Code != http.StatusAccepted {
-		t.Fatalf("POST /v1/push web source = %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("POST /v1/push spoofed source = %d %s", rec.Code, rec.Body.String())
+	}
+	var spoofRes logic.PushResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &spoofRes)
+	if tSpoof, err := st.GetPushTask(ctx, app.AppID, spoofRes.TaskID); err != nil || tSpoof.Source != storage.TaskSourceAPI {
+		t.Fatalf("spoofed push task source = (%v, %v), want %d", tSpoof.Source, err, storage.TaskSourceAPI)
+	}
+
+	// Seed web (2) and system (3) tasks to verify numeric & label filtering.
+	_, _ = st.CreatePushTask(ctx, storage.PushTask{
+		TaskID: 901, AppID: app.AppID, TargetType: "user", Source: storage.TaskSourceWeb,
+		TargetExpr: json.RawMessage(`["u-src"]`), Payload: json.RawMessage(`{"title":"Web"}`), Status: storage.TaskCompleted,
+	})
+	_, _ = st.CreatePushTask(ctx, storage.PushTask{
+		TaskID: 902, AppID: app.AppID, TargetType: "user", Source: storage.TaskSourceSystem,
+		TargetExpr: json.RawMessage(`["u-src"]`), Payload: json.RawMessage(`{"title":"Sys"}`), Status: storage.TaskCompleted,
+	})
+
+	for i, tc := range []struct {
+		query string
+		want  string
+		count int
+	}{
+		{"?source=1", `"source":1`, 7},
+		{"?source=2", `"source":2`, 1},
+		{"?source=web", `"source":2`, 1},
+		{"?source=3", `"source":3`, 1},
+		{"?source=system", `"source":3`, 1},
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/tasks"+tc.query, "k_pg", []byte(appSecret), "src-list-"+strconv.Itoa(i), nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("GET /v1/tasks%s = %d %s", tc.query, rec.Code, rec.Body.String())
+		}
+		var listResp struct {
+			Tasks []taskView `json:"tasks"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+		if len(listResp.Tasks) != tc.count {
+			t.Fatalf("GET /v1/tasks%s len=%d, want %d", tc.query, len(listResp.Tasks), tc.count)
+		}
 	}
 
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/tasks?source=web", "k_pg", []byte(appSecret), "src-list", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"source":"web"`) {
-		t.Fatalf("GET /v1/tasks?source=web = %d %s", rec.Code, rec.Body.String())
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/tasks?source=invalid", "k_pg", []byte(appSecret), "src-bad", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /v1/tasks?source=invalid status = %d, want 400", rec.Code)
 	}
 
 	// Malformed nonce header must be rejected.

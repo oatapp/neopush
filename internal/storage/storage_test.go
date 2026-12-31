@@ -166,12 +166,12 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEmbeddedMigrations failed: %v", err)
 	}
-	if len(migs) < 5 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 || migs[3].Version != 4 || migs[4].Version != 5 {
+	if len(migs) < 6 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 || migs[3].Version != 4 || migs[4].Version != 5 || migs[5].Version != 6 {
 		t.Fatalf("unexpected embedded migrations: %+v", migs)
 	}
 	want, err := ExpectedSchemaVersion()
-	if err != nil || want != 5 {
-		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (5, nil)", want, err)
+	if err != nil || want != 6 {
+		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (6, nil)", want, err)
 	}
 }
 
@@ -249,24 +249,87 @@ func TestMemoryStorePushTaskSourceFilter(t *testing.T) {
 	ctx := t.Context()
 	st := NewMemoryStore()
 	_, err := st.CreatePushTask(ctx, PushTask{
-		TaskID: 1, AppID: 10, TargetType: "user", TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"api-task"}`),
+		TaskID: 1, AppID: 10, TargetType: "user", TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"t1"}`),
 	})
 	if err != nil {
 		t.Fatalf("CreatePushTask default: %v", err)
 	}
 	_, err = st.CreatePushTask(ctx, PushTask{
-		TaskID: 2, AppID: 10, TargetType: "user", Source: "web", TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"web-task"}`),
+		TaskID: 2, AppID: 10, TargetType: "user", Source: TaskSourceWeb, TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"t2"}`),
 	})
 	if err != nil {
 		t.Fatalf("CreatePushTask web: %v", err)
 	}
-	apiPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: "api"}, "", 10)
-	if err != nil || len(apiPage.Items) != 1 || apiPage.Items[0].TaskID != 1 || apiPage.Items[0].Source != "api" {
-		t.Fatalf("source=api page = (%+v, %v)", apiPage, err)
+	_, err = st.CreatePushTask(ctx, PushTask{
+		TaskID: 3, AppID: 10, TargetType: "user", Source: TaskSourceSystem, TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"t3"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreatePushTask system: %v", err)
 	}
-	webPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: "web"}, "", 10)
-	if err != nil || len(webPage.Items) != 1 || webPage.Items[0].TaskID != 2 || webPage.Items[0].Source != "web" {
-		t.Fatalf("source=web page = (%+v, %v)", webPage, err)
+
+	srcAPI := TaskSourceAPI
+	apiPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: &srcAPI}, "", 10)
+	if err != nil || len(apiPage.Items) != 1 || apiPage.Items[0].TaskID != 1 || apiPage.Items[0].Source != TaskSourceAPI {
+		t.Fatalf("source=1 page = (%+v, %v)", apiPage, err)
+	}
+	srcWeb := TaskSourceWeb
+	webPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: &srcWeb}, "", 10)
+	if err != nil || len(webPage.Items) != 1 || webPage.Items[0].TaskID != 2 || webPage.Items[0].Source != TaskSourceWeb {
+		t.Fatalf("source=2 page = (%+v, %v)", webPage, err)
+	}
+	srcSys := TaskSourceSystem
+	sysPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: &srcSys}, "", 10)
+	if err != nil || len(sysPage.Items) != 1 || sysPage.Items[0].TaskID != 3 || sysPage.Items[0].Source != TaskSourceSystem {
+		t.Fatalf("source=3 page = (%+v, %v)", sysPage, err)
+	}
+
+	// Text search matches human-readable source labels.
+	qWeb, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Search: "web"}, "", 10)
+	if err != nil || len(qWeb.Items) != 1 || qWeb.Items[0].TaskID != 2 {
+		t.Fatalf("search=web page = (%+v, %v)", qWeb, err)
+	}
+	qSys, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Search: "system"}, "", 10)
+	if err != nil || len(qSys.Items) != 1 || qSys.Items[0].TaskID != 3 {
+		t.Fatalf("search=system page = (%+v, %v)", qSys, err)
+	}
+
+	// ParseTaskSource accepts numeric values, readable names, empty/"all", and rejects invalid values.
+	for _, tc := range []struct {
+		raw     string
+		wantNil bool
+		want    TaskSource
+		wantErr bool
+	}{
+		{raw: "", wantNil: true},
+		{raw: "all", wantNil: true},
+		{raw: "1", want: TaskSourceAPI},
+		{raw: "api", want: TaskSourceAPI},
+		{raw: "2", want: TaskSourceWeb},
+		{raw: "WEB", want: TaskSourceWeb},
+		{raw: "3", want: TaskSourceSystem},
+		{raw: "system", want: TaskSourceSystem},
+		{raw: "0", wantErr: true},
+		{raw: "99", wantErr: true},
+		{raw: "cron", wantErr: true},
+	} {
+		got, err := ParseTaskSource(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseTaskSource(%q) expected error", tc.raw)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseTaskSource(%q) unexpected err: %v", tc.raw, err)
+			continue
+		}
+		if tc.wantNil {
+			if got != nil {
+				t.Errorf("ParseTaskSource(%q) = %v, want nil", tc.raw, *got)
+			}
+		} else if got == nil || *got != tc.want {
+			t.Errorf("ParseTaskSource(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }
 

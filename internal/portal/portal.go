@@ -727,9 +727,14 @@ func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sourcePtr, err := storage.ParseTaskSource(r.URL.Query().Get("source"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
 		Status: statusPtr,
-		Source: strings.TrimSpace(r.URL.Query().Get("source")),
+		Source: sourcePtr,
 		Search: q,
 	}, cursor, limit)
 	if err != nil {
