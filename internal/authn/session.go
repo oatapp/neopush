@@ -25,6 +25,8 @@ const (
 	AdminCookieName = "np_admin_sid"
 	// PortalCookieName is the HTTP-only cookie carrying a Tenant Portal session ID.
 	PortalCookieName = "np_portal_sid"
+
+	maxMemorySessions = 50000
 )
 
 // ErrSessionNotFound indicates the session ID does not exist or has expired.
@@ -106,6 +108,10 @@ func (m *MemorySessionStore) Create(_ context.Context, sess Session, idleTTL, ab
 			}
 		}
 		m.lastSweep = now
+	}
+	if len(m.sessions) >= maxMemorySessions {
+		m.mu.Unlock()
+		return Session{}, errors.New("authn: session store capacity reached")
 	}
 	m.sessions[memSessionKey(sess.Namespace, sess.ID)] = sess
 	m.mu.Unlock()
@@ -238,12 +244,20 @@ func (r *RedisSessionStore) Delete(ctx context.Context, namespace, id string) er
 	return r.client.Del(ctx, redisSessionKey(namespace, id)).Err()
 }
 
-// SetSessionCookie writes an HttpOnly, SameSite=Lax session cookie (compatible with OIDC redirect callbacks).
+// SetSessionCookie writes an HttpOnly, SameSite=Lax session cookie scoped to "/".
 func SetSessionCookie(w http.ResponseWriter, name, value string, maxAgeSec int, secure bool) {
+	SetSessionCookieWithPath(w, name, value, "/", maxAgeSec, secure)
+}
+
+// SetSessionCookieWithPath writes an HttpOnly, SameSite=Lax session cookie scoped to path.
+func SetSessionCookieWithPath(w http.ResponseWriter, name, value, path string, maxAgeSec int, secure bool) {
+	if path == "" {
+		path = "/"
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    value,
-		Path:     "/",
+		Path:     path,
 		MaxAge:   maxAgeSec,
 		HttpOnly: true,
 		Secure:   secure,
@@ -251,9 +265,14 @@ func SetSessionCookie(w http.ResponseWriter, name, value string, maxAgeSec int, 
 	})
 }
 
-// ClearSessionCookie expires a session cookie on the client.
+// ClearSessionCookie expires a session cookie scoped to "/" on the client.
 func ClearSessionCookie(w http.ResponseWriter, name string, secure bool) {
-	SetSessionCookie(w, name, "", -1, secure)
+	SetSessionCookieWithPath(w, name, "", "/", -1, secure)
+}
+
+// ClearSessionCookieWithPath expires a session cookie scoped to path on the client.
+func ClearSessionCookieWithPath(w http.ResponseWriter, name, path string, secure bool) {
+	SetSessionCookieWithPath(w, name, "", path, -1, secure)
 }
 
 // VerifyCSRF checks synchronizer token (X-CSRF-Token) and Sec-Fetch-Site on state-changing HTTP methods.

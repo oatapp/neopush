@@ -1,0 +1,34 @@
+# NeoPush Logic & /v1 S2S REST API component configuration.
+# Inject secrets and environment-specific overrides via NEOPUSH_* env vars.
+env = "staging"
+log_format = "json"
+mode = "logic"
+node_id = "auto"
+gateway_id = "logic-1"
+
+[server]
+http_addr = ":8080"
+admin_addr = ":9090"
+admin_token = ""
+drain_timeout = "20s"
+trusted_proxies = []
+
+[server.tls]
+cert_file = ""
+key_file = ""
+
+[server.admin_tls]
+cert_file = ""
+key_file = ""
+
+[bus]
+driver = "auto"
+max_pending_lag = 200000
+
+[dispatcher]
+dry_run_vendors = false
+allow_custom_vendor_endpoints = false
+
+[bootstrap]
+app_key = ""
+app_secret = ""

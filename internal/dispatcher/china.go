@@ -43,6 +43,9 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 	if cfg == nil || cfg.AppID == "" || (!hasOAuth && cfg.AccessToken == "") {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "missing_config", Message: "hms config incomplete"}
 	}
+	if !validVendorIDRe.MatchString(cfg.AppID) {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "invalid_config", Message: "hms app_id contains invalid characters"}
+	}
 	if req.PushToken == "" {
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: h.Name(), Code: "empty_token", Message: "hms push_token is empty"}
 	}
@@ -52,7 +55,7 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: h.Name(), Code: "custom_endpoint_forbidden", Message: "custom vendor endpoint override is disabled"}
 	}
 	if endpoint == "" {
-		endpoint = fmt.Sprintf("https://push-api.cloud.huawei.com/v1/%s/messages:send", cfg.AppID)
+		endpoint = fmt.Sprintf("https://push-api.cloud.huawei.com/v1/%s/messages:send", url.PathEscape(cfg.AppID))
 	}
 
 	accessToken := cfg.AccessToken
@@ -72,9 +75,24 @@ func (h *HMSProvider) Send(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	dataMap := make(map[string]string, len(req.Extra)+4)
+	for k, v := range req.Extra {
+		dataMap[k] = v
+	}
+	dataMap["msg_id"] = strconv.FormatInt(req.MsgID, 10)
+	dataMap["task_id"] = strconv.FormatInt(req.TaskID, 10)
+	if req.DeepLink != "" {
+		dataMap["deep_link"] = req.DeepLink
+	}
+	if req.Source != "" {
+		dataMap["source"] = req.Source
+	}
+	dataJSON, _ := json.Marshal(dataMap)
+
 	payload := map[string]any{
 		"message": map[string]any{
 			"token": []string{req.PushToken},
+			"data":  string(dataJSON),
 			"notification": map[string]string{
 				"title": req.Title,
 				"body":  req.Body,
@@ -176,6 +194,13 @@ func (h *HMSProvider) getOrMintAccessToken(ctx context.Context, cacheKey, client
 	}
 
 	h.mu.Lock()
+	if len(h.tokens) > 1000 {
+		for k, v := range h.tokens {
+			if !v.expiresAt.After(now) {
+				delete(h.tokens, k)
+			}
+		}
+	}
 	h.tokens[cacheKey] = cachedOAuthToken{token: tokResp.AccessToken, expiresAt: now.Add(ttl)}
 	h.mu.Unlock()
 	return tokResp.AccessToken, nil
@@ -221,6 +246,9 @@ func (x *XiaomiProvider) Send(ctx context.Context, req Request) (Result, error) 
 	form.Set("pass_through", "0")
 	form.Set("notify_type", "-1")
 	form.Set("extra.msg_id", strconv.FormatInt(req.MsgID, 10))
+	if req.Source != "" {
+		form.Set("extra.source", req.Source)
+	}
 	if req.TTLSec > 0 {
 		form.Set("time_to_live", strconv.Itoa(req.TTLSec*1000))
 	}

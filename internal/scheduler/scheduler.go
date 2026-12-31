@@ -200,10 +200,11 @@ func (s *Scheduler) RunPartitionMaintenance(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("scheduler: check default partitions: %w", err)
 	}
-	if health.InboxDefaultNonEmpty || health.LogsDefaultNonEmpty {
+	if health.InboxDefaultNonEmpty || health.LogsDefaultNonEmpty || health.AuditLogsDefaultNonEmpty {
 		slog.WarnContext(ctx, "ALERT: default partition is non-empty; manual migration needed",
 			"inbox_default_non_empty", health.InboxDefaultNonEmpty,
-			"logs_default_non_empty", health.LogsDefaultNonEmpty)
+			"logs_default_non_empty", health.LogsDefaultNonEmpty,
+			"audit_logs_default_non_empty", health.AuditLogsDefaultNonEmpty)
 	}
 	return nil
 }

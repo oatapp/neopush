@@ -11,11 +11,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/oatapp/neopush/internal/analytics"
+	"github.com/oatapp/neopush/internal/authn"
 	"github.com/oatapp/neopush/internal/config"
 	"github.com/oatapp/neopush/internal/deviceenv"
 	"github.com/oatapp/neopush/internal/gateway"
@@ -26,7 +29,10 @@ import (
 	"github.com/oatapp/neopush/pkg/snowflake"
 )
 
-var errBodyTooLarge = errors.New("server: request body exceeds limit")
+var (
+	errBodyTooLarge  = errors.New("server: request body exceeds limit")
+	validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+)
 
 // ReadinessCheck validates an external dependency (e.g. PostgreSQL or Redis) for /readyz.
 type ReadinessCheck struct {
@@ -45,6 +51,8 @@ type Options struct {
 	DisablePublicAPI      bool
 	DisableWS             bool
 	RetentionDays         int
+	TrustedProxies        []netip.Prefix
+	EnableHSTS            bool
 	ReadinessChecks       []ReadinessCheck
 }
 
@@ -58,6 +66,9 @@ type Server struct {
 	idGen                 *snowflake.Generator
 	nonces                NonceStore
 	qpsLimiter            QPSLimiter
+	authThrottler         *authn.LoginThrottler
+	trustedProxies        []netip.Prefix
+	enableHSTS            bool
 	adminToken            string
 	apiReadTimeout        time.Duration
 	apiWriteTimeout       time.Duration
@@ -120,6 +131,9 @@ func NewWithOptions(
 		idGen:                 idGen,
 		nonces:                nonces,
 		qpsLimiter:            qpsLimiter,
+		authThrottler:         authn.NewLoginThrottler(30, 5*time.Minute),
+		trustedProxies:        opts.TrustedProxies,
+		enableHSTS:            opts.EnableHSTS,
 		adminToken:            opts.AdminToken,
 		apiReadTimeout:        readTimeout,
 		apiWriteTimeout:       writeTimeout,
@@ -137,15 +151,29 @@ func NewWithOptions(
 	return s
 }
 
+func withSecurityHeaders(next http.Handler, hsts bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		if hsts {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Handler returns the public http.Handler (/v1 S2S API, /ws gateway, /livez, /readyz, /healthz, optional console UI).
 // Admin tenant-management routes and Prometheus /metrics are served exclusively on AdminHandler().
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return withSecurityHeaders(s.mux, s.enableHSTS)
 }
 
 // AdminHandler returns the internal http.Handler serving /metrics, /livez, /readyz, and token-protected admin routes.
 func (s *Server) AdminHandler() http.Handler {
-	return s.adminMux
+	return withSecurityHeaders(s.adminMux, s.enableHSTS)
 }
 
 // MountPublicHandler mounts an additional handler (such as Tenant Portal) on the public mux.
@@ -182,7 +210,7 @@ func (s *Server) withAPIDeadlines(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := r.Header.Get("X-Request-ID")
-		if reqID == "" {
+		if !validRequestIDRe.MatchString(reqID) {
 			reqID = newRequestID()
 		}
 		w.Header().Set("X-Request-ID", reqID)
@@ -339,6 +367,7 @@ type taskView struct {
 	BizMsgID        string             `json:"biz_msg_id,omitempty"`
 	TargetType      string             `json:"target_type"`
 	TargetExpr      json.RawMessage    `json:"target_expr"`
+	Source          string             `json:"source,omitempty"`
 	TemplateCode    string             `json:"template_code,omitempty"`
 	Payload         json.RawMessage    `json:"payload"`
 	QoS             int16              `json:"qos"`
@@ -359,6 +388,7 @@ func toTaskView(t storage.PushTask) taskView {
 		BizMsgID:        t.BizMsgID,
 		TargetType:      t.TargetType,
 		TargetExpr:      t.TargetExpr,
+		Source:          t.Source,
 		TemplateCode:    t.TemplateCode,
 		Payload:         t.Payload,
 		QoS:             t.QoS,
@@ -656,6 +686,14 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "app_key, app_secret, and name are required")
 		return
 	}
+	if !validAppKeyRe.MatchString(req.AppKey) {
+		writeJSONError(w, http.StatusBadRequest, "invalid app_key format")
+		return
+	}
+	if len(req.AppSecret) < 16 {
+		writeJSONError(w, http.StatusBadRequest, "app_secret must be at least 16 characters")
+		return
+	}
 	if req.WebhookURL != "" && !s.allowUnsafeWebhookURL {
 		if _, err := netguard.ValidateHTTPSURL(req.WebhookURL); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed webhook_url")
@@ -759,6 +797,9 @@ func (s *Server) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AppID = app.AppID
+	if strings.TrimSpace(req.Source) == "" {
+		req.Source = logic.SourceAPI
+	}
 	res, err := s.engine.SubmitPush(r.Context(), req)
 	if err != nil {
 		s.writeDomainError(w, r, err)
@@ -1104,6 +1145,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
 		Status: statusPtr,
+		Source: strings.TrimSpace(r.URL.Query().Get("source")),
 		Search: q,
 	}, cursor, limit)
 	if err != nil {
@@ -1293,6 +1335,7 @@ func decodeJSON(r *http.Request, dst any) error {
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }

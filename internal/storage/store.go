@@ -140,6 +140,7 @@ type PushTask struct {
 	BizMsgID        string
 	TargetType      string // user | device | topic | tag | broadcast
 	TargetExpr      json.RawMessage
+	Source          string // api | web | ...
 	TemplateCode    string
 	Payload         json.RawMessage
 	QoS             int16

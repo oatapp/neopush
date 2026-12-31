@@ -28,6 +28,7 @@ import (
 	"github.com/oatapp/neopush/internal/dispatcher"
 	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/logic"
+	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/nodeid"
 	"github.com/oatapp/neopush/internal/portal"
 	"github.com/oatapp/neopush/internal/router"
@@ -49,6 +50,9 @@ func main() {
 			return
 		case "admin":
 			runAdminCmd(os.Args[2:])
+			return
+		case "healthcheck":
+			runHealthcheckCmd(os.Args[2:])
 			return
 		}
 	}
@@ -81,11 +85,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Storage: PostgreSQL when NEOPUSH_POSTGRES_DSN is set, otherwise zero-dependency MemoryStore.
+	// Storage: PostgreSQL when configured via NEOPUSH_POSTGRES_* (or legacy NEOPUSH_POSTGRES_DSN),
+	// otherwise zero-dependency MemoryStore.
 	var store storage.Store
 	var pgStore *storage.PostgresStore
-	if cfg.PostgresDSN != "" {
-		pgStore, err = storage.NewPostgresStore(bgCtx, cfg.PostgresDSN)
+	if pgDSN := cfg.EffectivePostgresDSN(); pgDSN != "" {
+		pgStore, err = storage.NewPostgresStore(bgCtx, pgDSN)
 		if err != nil {
 			slog.Error("connect postgres failed", "error", err)
 			os.Exit(1)
@@ -108,7 +113,7 @@ func main() {
 		slog.Info("connected to PostgreSQL storage")
 	} else {
 		store = storage.NewMemoryStore()
-		slog.Info("running with in-memory storage (set NEOPUSH_POSTGRES_DSN for PostgreSQL)")
+		slog.Info("running with in-memory storage (set NEOPUSH_POSTGRES_HOST/NEOPUSH_POSTGRES_DATABASE or NEOPUSH_POSTGRES_DSN for PostgreSQL)")
 	}
 
 	// Redis: required in production for distributed routing, nonces, QPS rate limiting, node ID leases, and sessions.
@@ -328,20 +333,32 @@ func main() {
 	var gw *gateway.Gateway
 	var wg sync.WaitGroup
 
+	trustedProxies, err := netguard.ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		slog.Error("parse trusted proxies failed", "error", err)
+		os.Exit(1)
+	}
+
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeGateway {
 		gw = gateway.New(gateway.Options{
-			GatewayID:              cfg.GatewayID,
-			HeartbeatInterval:      cfg.HeartbeatInterval,
-			HeartbeatTimeout:       cfg.HeartbeatTimeout,
-			InflightTimeout:        cfg.InflightTimeout,
-			DrainTimeout:           cfg.DrainTimeout,
-			AllowedOrigins:         cfg.WSAllowedOrigins,
-			AllowAnyOrigin:         !cfg.IsProduction() && len(cfg.WSAllowedOrigins) == 0,
-			AuthTimeout:            cfg.WSAuthTimeout,
-			MaxConnections:         cfg.WSMaxConnections,
-			MaxConnsPerUser:        cfg.WSMaxConnsPerUser,
-			MaxPendingAuth:         cfg.WSMaxPendingAuth,
-			MaxUpgradesPerIPPerSec: cfg.WSUpgradeRPSPerIP,
+			GatewayID:                   cfg.GatewayID,
+			HeartbeatInterval:           cfg.HeartbeatInterval,
+			HeartbeatTimeout:            cfg.HeartbeatTimeout,
+			InflightTimeout:             cfg.InflightTimeout,
+			DrainTimeout:                cfg.DrainTimeout,
+			AllowedOrigins:              cfg.WSAllowedOrigins,
+			AllowAnyOrigin:              !cfg.IsProduction() && len(cfg.WSAllowedOrigins) == 0,
+			AuthTimeout:                 cfg.WSAuthTimeout,
+			MaxConnections:              cfg.WSMaxConnections,
+			MaxConnsPerUser:             cfg.WSMaxConnsPerUser,
+			MaxConnsPerIP:               cfg.WSMaxConnsPerIP,
+			MaxPendingAuth:              cfg.WSMaxPendingAuth,
+			MaxUpgradesPerIPPerSec:      cfg.WSUpgradeRPSPerIP,
+			MaxAuthFailuresPerIP:        cfg.WSMaxAuthFailuresPerIP,
+			AuthBlockDuration:           cfg.WSAuthBlockDuration,
+			MaxFramesPerSec:             cfg.WSMaxFramesPerSec,
+			TrustedProxies:              trustedProxies,
+			AllowUnsafeWebPushEndpoints: !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
 		}, rt, eng)
 		eng.SetOnlinePusher(gw)
 		eng.SetLocalGatewayID(cfg.GatewayID)
@@ -431,6 +448,9 @@ func main() {
 	enableAdmin := cfg.Mode == config.ModeAll || cfg.Mode == config.ModeAdmin
 	servePublicHTTP := enablePublicAPI || enableWS || enablePortal
 
+	secureCookies := cfg.IsProduction() || (cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
+	adminTLS := cfg.AdminTLSCertFile != "" && cfg.AdminTLSKeyFile != ""
+
 	apiSrv := server.NewWithOptions(store, eng, gw, sink, keyring, idGen, uiHandler, server.Options{
 		AdminToken:            cfg.AdminToken,
 		NonceStore:            nonceStore,
@@ -439,10 +459,10 @@ func main() {
 		DisablePublicAPI:      !enablePublicAPI,
 		DisableWS:             !enableWS,
 		RetentionDays:         cfg.RetentionDays,
+		TrustedProxies:        trustedProxies,
+		EnableHSTS:            secureCookies,
 		ReadinessChecks:       readyChecks,
 	})
-
-	secureCookies := cfg.IsProduction() || (cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
 
 	if enablePortal {
 		var defaultOIDC *authn.OIDCConfig
@@ -455,9 +475,12 @@ func main() {
 			}
 		}
 		portalSvc := portal.New(store, eng, sink, sessStore, keyring, idGen, web.PortalHandler(), portal.Options{
-			DefaultOIDC:        defaultOIDC,
-			SecureCookies:      secureCookies,
-			OnInvalidateSecret: broadcastSecretInvalidation,
+			DefaultOIDC:           defaultOIDC,
+			SecureCookies:         secureCookies,
+			EnableHSTS:            secureCookies,
+			AllowUnsafeWebhookURL: !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
+			TrustedProxies:        trustedProxies,
+			OnInvalidateSecret:    broadcastSecretInvalidation,
 		})
 		apiSrv.MountPublicHandler("/portal/", portalSvc.Handler())
 		apiSrv.MountPublicHandler("/portal", portalSvc.Handler())
@@ -465,7 +488,10 @@ func main() {
 
 	if enableAdmin {
 		adminSvc := admin.New(store, sessStore, keyring, idGen, sink, gw, web.AdminHandler(), admin.Options{
-			SecureCookies:      secureCookies,
+			SecureCookies:      secureCookies || adminTLS,
+			EnableHSTS:         secureCookies || adminTLS,
+			AllowUnsafeURLs:    !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
+			TrustedProxies:     trustedProxies,
 			OnInvalidateSecret: broadcastSecretInvalidation,
 		})
 		apiSrv.MountAdminHandler("/admin/", adminSvc.Handler())
@@ -480,6 +506,9 @@ func main() {
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			MaxHeaderBytes:    64 << 10,
+		}
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			httpServer.TLSConfig = config.BuildServerTLSConfig()
 		}
 		wg.Go(func() {
 			slog.Info("neopush public server listening", "env", cfg.Env, "mode", cfg.Mode, "addr", cfg.HTTPAddr)
@@ -507,9 +536,18 @@ func main() {
 			IdleTimeout:       60 * time.Second,
 			MaxHeaderBytes:    64 << 10,
 		}
+		if adminTLS {
+			adminServer.TLSConfig = config.BuildServerTLSConfig()
+		}
 		wg.Go(func() {
-			slog.Info("neopush internal admin/metrics server listening", "mode", cfg.Mode, "addr", cfg.AdminAddr, "admin_dashboard", enableAdmin)
-			if serveErr := adminServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			slog.Info("neopush internal admin/metrics server listening", "mode", cfg.Mode, "addr", cfg.AdminAddr, "admin_dashboard", enableAdmin, "tls", adminTLS)
+			var serveErr error
+			if adminTLS {
+				serveErr = adminServer.ListenAndServeTLS(cfg.AdminTLSCertFile, cfg.AdminTLSKeyFile)
+			} else {
+				serveErr = adminServer.ListenAndServe()
+			}
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 				slog.Error("admin http server error", "error", serveErr)
 				stop()
 			}
@@ -676,6 +714,45 @@ func parseMigrateArgs(args []string) (action, configPath string, err error) {
 	return action, configPath, nil
 }
 
+func runHealthcheckCmd(args []string) {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	targetURL := fs.String("url", "http://127.0.0.1:9090/livez", "healthcheck URL")
+	timeout := fs.Duration("timeout", 3*time.Second, "request timeout")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
+	if _, err := netguard.ValidateHTTPOrHTTPSURL(*targetURL); err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: invalid url: %v\n", err)
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *targetURL, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
+		os.Exit(1)
+	}
+	client := &http.Client{
+		Timeout: *timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+		os.Exit(1)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(os.Stderr, "healthcheck returned status %d\n", resp.StatusCode)
+		os.Exit(1)
+	}
+}
+
 func runMigrateCmd(args []string) {
 	action, configPath, err := parseMigrateArgs(args)
 	if err != nil {
@@ -691,7 +768,7 @@ func runMigrateCmd(args []string) {
 		os.Exit(1)
 	}
 	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: postgres.dsn or NEOPUSH_POSTGRES_DSN is required for migrate")
+		fmt.Fprintln(os.Stderr, "error: postgres.host/database (NEOPUSH_POSTGRES_HOST/NEOPUSH_POSTGRES_DATABASE) or postgres.dsn (NEOPUSH_POSTGRES_DSN) is required for migrate")
 		os.Exit(1)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -762,7 +839,7 @@ func runAdminCmd(args []string) {
 		os.Exit(1)
 	}
 	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: postgres.dsn or NEOPUSH_POSTGRES_DSN is required")
+		fmt.Fprintln(os.Stderr, "error: postgres.host/database (NEOPUSH_POSTGRES_HOST/NEOPUSH_POSTGRES_DATABASE) or postgres.dsn (NEOPUSH_POSTGRES_DSN) is required")
 		os.Exit(1)
 	}
 	hash, err := authn.HashPassword(*password)

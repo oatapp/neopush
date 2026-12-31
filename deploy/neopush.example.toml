@@ -39,25 +39,41 @@ admin_token = ""
 ws_addr = ":8081"
 # Graceful shutdown and gateway drain deadline (must be a duration string like "10s")
 drain_timeout = "10s"
+# Reverse-proxy IP/CIDR allowlist allowed to supply X-Forwarded-For / X-Real-IP
+trusted_proxies = []
 
 [server.tls]
 # Optional direct TLS termination; set both or leave both empty when behind a TLS LB/Ingress.
 cert_file = ""
 key_file = ""
 
+[server.admin_tls]
+# Optional TLS termination for the internal admin/metrics listener (server.admin_addr).
+cert_file = ""
+key_file = ""
+
 [ws]
 # Allowed browser WebSocket origins. Empty allows same-origin and native clients in dev.
+# Wildcard "*" is forbidden in production.
 allowed_origins = []
 # Deadline for initial binary AUTH_REQ frame
 auth_timeout = "5s"
-# Per-gateway active connection cap (0 = unlimited)
+# Per-gateway active connection cap (0 = unlimited in dev; defaults to 100000 and must be > 0 in prod)
 max_connections = 0
 # Max concurrent device connections per (app, user)
 max_conns_per_user = 16
+# Max concurrent connections per client IP (applies to named and anonymous connections)
+max_conns_per_ip = 256
 # Cap on unauthenticated in-flight WebSocket handshakes
 max_pending_auth = 2048
 # Per-IP WebSocket upgrade rate limit (requests/sec)
 upgrade_rps_per_ip = 20.0
+# Per-IP authentication failure threshold before temporary lockout
+max_auth_failures_per_ip = 20
+# Lockout duration after exceeding max_auth_failures_per_ip
+auth_block_duration = "5m"
+# Per-connection inbound frame rate limit (frames/sec)
+max_frames_per_sec = 60.0
 # WebSocket heartbeat interval
 heartbeat_interval = "30s"
 # Heartbeat timeout (must exceed heartbeat_interval)
@@ -66,11 +82,23 @@ heartbeat_timeout = "90s"
 inflight_timeout = "5s"
 
 [postgres]
-# Required in production (use sslmode=verify-full).
-# Leave empty in dev to run with in-memory storage.
-dsn = ""
-# Example:
+# Required in production (use sslmode = "verify-full" or [postgres.tls] enabled = true).
+# Leave host empty in dev to run with in-memory storage.
+host = ""
+port = 5432
+username = ""
+password = ""
+database = ""
+# "" | "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full"
+sslmode = ""
+# Legacy single-URI alternative (mutually exclusive with split fields above):
 # dsn = "postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable"
+
+[postgres.tls]
+enabled = false
+ca_file = ""
+# Setting insecure_skip_verify = true is forbidden in production.
+insecure_skip_verify = false
 
 [redis]
 # Required in production. Leave empty in dev to run with in-memory router/nonces/sessions.

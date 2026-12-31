@@ -556,4 +556,43 @@ func TestServerPaginationAndOverview(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"has_more":false`) {
 		t.Fatalf("GET admin /v1/apps = %d %s", rec.Code, rec.Body.String())
 	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing security headers on admin response: %v", rec.Header())
+	}
+
+	// Verify /v1/push defaults source="api", preserves explicit source="web", filters by source, and sets security headers.
+	pushDef := signedRequest(http.MethodPost, "/v1/push", "k_pg", []byte(appSecret), "src-def", map[string]any{
+		"target_type": "user", "user_ids": []string{"u-src"}, "payload": map[string]any{"title": "T1", "body": "B1"},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, pushDef)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/push default source = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers on public response: %v", rec.Header())
+	}
+
+	pushWeb := signedRequest(http.MethodPost, "/v1/push", "k_pg", []byte(appSecret), "src-web", map[string]any{
+		"source": "web", "target_type": "user", "user_ids": []string{"u-src"}, "payload": map[string]any{"title": "T2", "body": "B2"},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, pushWeb)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/push web source = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/tasks?source=web", "k_pg", []byte(appSecret), "src-list", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"source":"web"`) {
+		t.Fatalf("GET /v1/tasks?source=web = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Malformed nonce header must be rejected.
+	badNonceReq := signedRequest(http.MethodGet, "/v1/tasks", "k_pg", []byte(appSecret), "bad nonce!", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badNonceReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("malformed nonce status = %d, want 401", rec.Code)
+	}
 }

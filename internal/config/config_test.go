@@ -141,6 +141,48 @@ func TestConfigProductionGuardsAndStrictParsing(t *testing.T) {
 		if cfg.BootstrapAppKey != "" || cfg.BootstrapSecret != "" {
 			t.Fatalf("production must not set bootstrap demo credentials")
 		}
+		if cfg.WSMaxConnections != 100000 {
+			t.Fatalf("production WSMaxConnections default = %d, want 100000", cfg.WSMaxConnections)
+		}
+	})
+
+	t.Run("new security config fields and production guards", func(t *testing.T) {
+		t.Setenv("NEOPUSH_ENV", "production")
+		t.Setenv("NEOPUSH_NODE_ID", "2")
+		t.Setenv("NEOPUSH_GATEWAY_ID", "gw-prod-2")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://user:pass@pg:5432/neopush")
+		t.Setenv("NEOPUSH_REDIS_ADDR", "redis:6379")
+		t.Setenv("NEOPUSH_MASTER_KEY", strings.Repeat("ef", 32))
+		t.Setenv("NEOPUSH_TRUSTED_PROXIES", "10.0.0.0/8, 127.0.0.1")
+		t.Setenv("NEOPUSH_WS_MAX_CONNS_PER_IP", "64")
+		t.Setenv("NEOPUSH_WS_MAX_AUTH_FAILURES_PER_IP", "10")
+		t.Setenv("NEOPUSH_WS_AUTH_BLOCK_DURATION", "2m")
+		t.Setenv("NEOPUSH_WS_MAX_FRAMES_PER_SEC", "30")
+		cfg, err := LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv failed: %v", err)
+		}
+		if len(cfg.TrustedProxies) != 2 || cfg.WSMaxConnsPerIP != 64 || cfg.WSMaxAuthFailuresPerIP != 10 || cfg.WSAuthBlockDuration.Minutes() != 2 || cfg.WSMaxFramesPerSec != 30 {
+			t.Fatalf("unexpected security config: %+v", cfg)
+		}
+
+		t.Setenv("NEOPUSH_WS_ALLOWED_ORIGINS", "*")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production to reject wildcard '*' in WSAllowedOrigins")
+		}
+		t.Setenv("NEOPUSH_WS_ALLOWED_ORIGINS", "https://app.example.com")
+
+		t.Setenv("NEOPUSH_TRUSTED_PROXIES", "bad-cidr/99")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected invalid trusted_proxies to fail")
+		}
+		t.Setenv("NEOPUSH_TRUSTED_PROXIES", "10.0.0.0/8")
+
+		t.Setenv("NEOPUSH_WS_MAX_CONNECTIONS", "0")
+		t.Setenv("NEOPUSH_MODE", "gateway")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected production gateway with max_connections=0 to fail")
+		}
 	})
 
 	t.Run("auto node id and kafka bus validation", func(t *testing.T) {
@@ -713,4 +755,304 @@ func TestExampleTOMLConfigIsValid(t *testing.T) {
 	if cfg.Env != EnvDevelopment || cfg.Mode != ModeAll {
 		t.Fatalf("unexpected example config: env=%q mode=%q", cfg.Env, cfg.Mode)
 	}
+}
+
+func TestComponentTOMLConfigsAreValid(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join("..", "..", "deploy", "config")
+	expectedModes := map[string]Mode{
+		"gateway.toml":    ModeGateway,
+		"logic.toml":      ModeLogic,
+		"dispatcher.toml": ModeDispatcher,
+		"scheduler.toml":  ModeScheduler,
+		"admin.toml":      ModeAdmin,
+		"portal.toml":     ModePortal,
+	}
+	for file, wantMode := range expectedModes {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := LoadFromFile(filepath.Join(dir, file))
+			if err != nil {
+				t.Fatalf("LoadFromFile(%s) failed: %v", file, err)
+			}
+			if cfg.Mode != wantMode {
+				t.Fatalf("%s mode = %q, want %q", file, cfg.Mode, wantMode)
+			}
+			if cfg.BootstrapAppKey != "" || cfg.BootstrapSecret != "" {
+				t.Fatalf("%s must not ship demo bootstrap credentials", file)
+			}
+		})
+	}
+	if _, err := LoadPostgresDSN(filepath.Join(dir, "migrate.toml")); err != nil {
+		t.Fatalf("LoadPostgresDSN(migrate.toml) failed: %v", err)
+	}
+}
+
+func TestProductionGatewayAllowsPlainHTTPBehindProxy(t *testing.T) {
+	t.Setenv("NEOPUSH_ENV", "production")
+	t.Setenv("NEOPUSH_POSTGRES_HOST", "pg.internal")
+	t.Setenv("NEOPUSH_POSTGRES_PORT", "5432")
+	t.Setenv("NEOPUSH_POSTGRES_USERNAME", "user")
+	t.Setenv("NEOPUSH_POSTGRES_PASSWORD", "pass")
+	t.Setenv("NEOPUSH_POSTGRES_DATABASE", "neopush")
+	t.Setenv("NEOPUSH_POSTGRES_SSLMODE", "verify-full")
+	t.Setenv("NEOPUSH_REDIS_ADDR", "redis.internal:6379")
+	t.Setenv("NEOPUSH_MASTER_KEY", strings.Repeat("ab", 32))
+	t.Setenv("NEOPUSH_TRUSTED_PROXIES", "10.0.0.0/8")
+	t.Setenv("NEOPUSH_TLS_CERT_FILE", "")
+	t.Setenv("NEOPUSH_TLS_KEY_FILE", "")
+	t.Setenv("NEOPUSH_ADMIN_TLS_CERT_FILE", "")
+	t.Setenv("NEOPUSH_ADMIN_TLS_KEY_FILE", "")
+
+	cfg, err := LoadFromFile(filepath.Join("..", "..", "deploy", "config", "gateway.toml"))
+	if err != nil {
+		t.Fatalf("production gateway without TLS behind proxy should succeed: %v", err)
+	}
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
+		t.Fatalf("expected empty TLS config, got cert=%q key=%q", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
+	if cfg.AdminTLSCertFile != "" || cfg.AdminTLSKeyFile != "" {
+		t.Fatalf("expected empty admin TLS config, got cert=%q key=%q", cfg.AdminTLSCertFile, cfg.AdminTLSKeyFile)
+	}
+}
+
+func TestPostgresSplitConfig(t *testing.T) {
+	t.Run("loads split fields from TOML with untrimmed password and TLS", func(t *testing.T) {
+		t.Parallel()
+		tomlSrc := `
+env = "production"
+node_id = 1
+gateway_id = "gw-pg-1"
+
+[postgres]
+host = "pg.internal"
+port = 5433
+username = "neopush"
+password = "  p@ss:/?#  "
+database = "neopush_prod"
+
+[postgres.tls]
+enabled = true
+ca_file = "/etc/tls/pg-ca.pem"
+insecure_skip_verify = false
+
+[redis]
+addr = "redis.internal:6379"
+
+[crypto]
+master_key = "` + strings.Repeat("ab", 32) + `"
+
+[dispatcher]
+dry_run_vendors = false
+
+[bootstrap]
+app_key = ""
+app_secret = ""
+`
+		cfg, err := LoadFromReader(strings.NewReader(tomlSrc))
+		if err != nil {
+			t.Fatalf("LoadFromReader failed: %v", err)
+		}
+		if cfg.PostgresHost != "pg.internal" || cfg.PostgresPort != 5433 || cfg.PostgresUsername != "neopush" ||
+			cfg.PostgresPassword != "  p@ss:/?#  " || cfg.PostgresDatabase != "neopush_prod" ||
+			!cfg.PostgresTLSEnabled || cfg.PostgresTLSCAFile != "/etc/tls/pg-ca.pem" || cfg.PostgresTLSInsecureSkipVerify {
+			t.Fatalf("unexpected split postgres config: %+v", cfg)
+		}
+		dsn := cfg.EffectivePostgresDSN()
+		if !strings.HasPrefix(dsn, "postgres://neopush:%20%20p%40ss%3A%2F%3F%23%20%20@pg.internal:5433/neopush_prod?") {
+			t.Fatalf("unexpected EffectivePostgresDSN: %q", dsn)
+		}
+		if !strings.Contains(dsn, "sslmode=verify-full") || !strings.Contains(dsn, "sslrootcert=%2Fetc%2Ftls%2Fpg-ca.pem") {
+			t.Fatalf("expected sslmode=verify-full and sslrootcert in DSN, got %q", dsn)
+		}
+	})
+
+	t.Run("EffectivePostgresDSN handles IPv6, unix socket, TLS defaults, and explicit sslmode", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			cfg  Config
+			want string
+		}{
+			{
+				name: "empty host",
+				cfg:  Config{PostgresPort: 5432},
+				want: "",
+			},
+			{
+				name: "ipv6 with password and explicit sslmode",
+				cfg: Config{
+					PostgresHost:     "::1",
+					PostgresPort:     5432,
+					PostgresUsername: "u",
+					PostgresPassword: "p@s",
+					PostgresDatabase: "db",
+					PostgresSSLMode:  "disable",
+				},
+				want: "postgres://u:p%40s@[::1]:5432/db?sslmode=disable",
+			},
+			{
+				name: "unix socket with user only",
+				cfg: Config{
+					PostgresHost:     "/var/run/postgresql",
+					PostgresPort:     5432,
+					PostgresUsername: "u",
+					PostgresDatabase: "db",
+				},
+				want: "postgres://u@/db?host=%2Fvar%2Frun%2Fpostgresql&port=5432",
+			},
+			{
+				name: "tls enabled defaults to verify-full",
+				cfg: Config{
+					PostgresHost:       "pg.local",
+					PostgresPort:       5432,
+					PostgresDatabase:   "db",
+					PostgresTLSEnabled: true,
+				},
+				want: "postgres://pg.local:5432/db?sslmode=verify-full",
+			},
+			{
+				name: "tls ca file defaults to verify-full",
+				cfg: Config{
+					PostgresHost:      "pg.local",
+					PostgresPort:      5432,
+					PostgresDatabase:  "db",
+					PostgresTLSCAFile: "/etc/ca.pem",
+				},
+				want: "postgres://pg.local:5432/db?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem",
+			},
+			{
+				name: "insecure skip verify defaults to require",
+				cfg: Config{
+					PostgresHost:                  "pg.local",
+					PostgresPort:                  5432,
+					PostgresDatabase:              "db",
+					PostgresTLSInsecureSkipVerify: true,
+				},
+				want: "postgres://pg.local:5432/db?sslmode=require",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := tc.cfg.EffectivePostgresDSN(); got != tc.want {
+					t.Fatalf("EffectivePostgresDSN() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("split env overrides TOML dsn and env dsn overrides TOML split", func(t *testing.T) {
+		tomlDSN := "[postgres]\ndsn = \"postgres://old/db\"\n"
+		t.Setenv("NEOPUSH_POSTGRES_HOST", "env-pg")
+		t.Setenv("NEOPUSH_POSTGRES_DATABASE", "env_db")
+		t.Setenv("NEOPUSH_POSTGRES_PORT", "5434")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "")
+		cfg, err := LoadFromReader(strings.NewReader(tomlDSN))
+		if err != nil {
+			t.Fatalf("split env overriding TOML dsn failed: %v", err)
+		}
+		if got := cfg.EffectivePostgresDSN(); got != "postgres://env-pg:5434/env_db" {
+			t.Fatalf("EffectivePostgresDSN() = %q, want postgres://env-pg:5434/env_db", got)
+		}
+
+		// Now flip: env DSN overrides TOML split fields.
+		tomlSplit := "[postgres]\nhost = \"toml-pg\"\ndatabase = \"toml_db\"\nport = 5435\n"
+		t.Setenv("NEOPUSH_POSTGRES_HOST", "")
+		t.Setenv("NEOPUSH_POSTGRES_DATABASE", "")
+		t.Setenv("NEOPUSH_POSTGRES_PORT", "")
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://env-dsn/db")
+		cfg, err = LoadFromReader(strings.NewReader(tomlSplit))
+		if err != nil {
+			t.Fatalf("env dsn overriding TOML split failed: %v", err)
+		}
+		if got := cfg.EffectivePostgresDSN(); got != "postgres://env-dsn/db" {
+			t.Fatalf("EffectivePostgresDSN() = %q, want postgres://env-dsn/db", got)
+		}
+	})
+
+	t.Run("validation rejects conflicting and invalid postgres configs", func(t *testing.T) {
+		// TOML dsn + split field
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\ndsn = \"postgres://u/d\"\nhost = \"pg\"\n")); err == nil {
+			t.Fatalf("expected error for postgres.dsn + postgres.host in TOML")
+		}
+		// Env DSN + split env
+		t.Run("env dsn + split env", func(t *testing.T) {
+			t.Setenv("NEOPUSH_POSTGRES_DSN", "postgres://u/d")
+			t.Setenv("NEOPUSH_POSTGRES_HOST", "pg")
+			if _, err := LoadFromEnv(); err == nil {
+				t.Fatalf("expected error for NEOPUSH_POSTGRES_DSN + NEOPUSH_POSTGRES_HOST")
+			}
+		})
+		// Invalid port
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\nhost = \"pg\"\ndatabase = \"db\"\nport = 70000\n")); err == nil {
+			t.Fatalf("expected error for out-of-range postgres port")
+		}
+		// Invalid sslmode
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\nhost = \"pg\"\ndatabase = \"db\"\nsslmode = \"bogus\"\n")); err == nil {
+			t.Fatalf("expected error for invalid postgres sslmode")
+		}
+		// sslmode=disable conflicts with tls.enabled=true
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\nhost = \"pg\"\ndatabase = \"db\"\nsslmode = \"disable\"\n[postgres.tls]\nenabled = true\n")); err == nil {
+			t.Fatalf("expected error for sslmode=disable + tls.enabled=true")
+		}
+		// Missing host when other split fields set
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\ndatabase = \"db\"\n")); err == nil {
+			t.Fatalf("expected error for missing postgres host when database is set")
+		}
+		// Missing database when host set
+		if _, err := LoadFromReader(strings.NewReader("[postgres]\nhost = \"pg\"\n")); err == nil {
+			t.Fatalf("expected error for missing postgres database when host is set")
+		}
+		// Production forbids insecure_skip_verify
+		prodInsecure := `
+env = "production"
+node_id = 1
+gateway_id = "gw-1"
+[postgres]
+host = "pg"
+database = "db"
+[postgres.tls]
+insecure_skip_verify = true
+[redis]
+addr = "redis:6379"
+[crypto]
+master_key = "` + strings.Repeat("ab", 32) + `"
+[dispatcher]
+dry_run_vendors = false
+[bootstrap]
+app_key = ""
+app_secret = ""
+`
+		if _, err := LoadFromReader(strings.NewReader(prodInsecure)); err == nil {
+			t.Fatalf("expected error for postgres tls insecure_skip_verify in production")
+		}
+	})
+
+	t.Run("LoadPostgresDSN resolves split TOML and split env", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "split.toml")
+		content := "[postgres]\nhost = \"pg-file\"\nport = 5432\nusername = \"neopush\"\npassword = \"sec\"\ndatabase = \"np\"\nsslmode = \"disable\"\n"
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write split.toml: %v", err)
+		}
+		t.Setenv("NEOPUSH_POSTGRES_DSN", "")
+		t.Setenv("NEOPUSH_POSTGRES_HOST", "")
+		got, err := LoadPostgresDSN(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadPostgresDSN split TOML failed: %v", err)
+		}
+		if got != "postgres://neopush:sec@pg-file:5432/np?sslmode=disable" {
+			t.Fatalf("got %q", got)
+		}
+
+		t.Setenv("NEOPUSH_POSTGRES_HOST", "pg-env")
+		t.Setenv("NEOPUSH_POSTGRES_DATABASE", "np_env")
+		got, err = LoadPostgresDSN(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadPostgresDSN split env override failed: %v", err)
+		}
+		if got != "postgres://neopush:sec@pg-env:5432/np_env?sslmode=disable" {
+			t.Fatalf("got %q", got)
+		}
+	})
 }

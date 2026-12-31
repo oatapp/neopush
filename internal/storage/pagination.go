@@ -93,6 +93,7 @@ type DevicePage struct {
 // TaskListFilter filters paginated push task queries.
 type TaskListFilter struct {
 	Status *TaskStatus
+	Source string
 	Search string
 }
 

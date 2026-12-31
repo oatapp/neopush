@@ -1,0 +1,29 @@
+# NeoPush isolated Admin Dashboard component configuration.
+# Bind to localhost or a private ops network only; never expose publicly.
+env = "staging"
+log_format = "json"
+mode = "admin"
+node_id = "auto"
+gateway_id = "admin-1"
+
+[server]
+admin_addr = "127.0.0.1:9090"
+admin_token = ""
+drain_timeout = "15s"
+trusted_proxies = []
+
+[server.admin_tls]
+cert_file = ""
+key_file = ""
+
+[bus]
+driver = "auto"
+max_pending_lag = 200000
+
+[dispatcher]
+dry_run_vendors = false
+allow_custom_vendor_endpoints = false
+
+[bootstrap]
+app_key = ""
+app_secret = ""

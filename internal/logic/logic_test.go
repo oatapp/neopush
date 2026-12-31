@@ -476,3 +476,72 @@ func TestAppCacheTimezoneCacheFreqEvictionAndMultiUserBatch(t *testing.T) {
 		t.Fatalf("multi-user SubmitPush = (%+v, %v), want OfflineSent=2", res, err)
 	}
 }
+
+func TestSubmitPushSourceAndValidationHardening(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("aa", 32)})
+	idGen, _ := snowflake.New(9)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(32)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+
+	secEnc, _ := ring.Encrypt([]byte("secret-src-0123456789abcdef012345"))
+	_, _ = st.CreateApp(ctx, storage.App{AppID: 1, AppKey: "k-src", AppSecretEnc: secEnc, Name: "Src", Status: 1})
+	_, _ = st.RegisterDevice(ctx, storage.Device{AppID: 1, DeviceID: "d1", UserID: "u1", Platform: "web", Vendor: "none"})
+
+	// Default source is "api".
+	resAPI, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "API"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPush default source: %v", err)
+	}
+	tAPI, _ := st.GetPushTask(ctx, 1, resAPI.TaskID)
+	if tAPI.Source != SourceAPI {
+		t.Fatalf("task.Source = %q, want %q", tAPI.Source, SourceAPI)
+	}
+
+	// Explicit source "WEB" is normalized to "web" and propagates into inbox PushMessage.
+	resWeb, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, Source: "WEB", TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "Web", DeepLink: "https://example.com/a"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPush web source: %v", err)
+	}
+	tWeb, _ := st.GetPushTask(ctx, 1, resWeb.TaskID)
+	if tWeb.Source != SourceWeb {
+		t.Fatalf("task.Source = %q, want %q", tWeb.Source, SourceWeb)
+	}
+	msgs, _, _, err := eng.SyncUserInbox(ctx, 1, "u1", "d1", 0, 10)
+	if err != nil || len(msgs) != 2 || msgs[0].Source != SourceAPI || msgs[1].Source != SourceWeb {
+		t.Fatalf("SyncUserInbox sources mismatch: msgs=%+v err=%v", msgs, err)
+	}
+
+	// Invalid source and unsafe deep_link must be rejected.
+	if _, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, Source: "bad source!", TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "Bad"},
+	}); err == nil {
+		t.Fatalf("expected invalid source to fail")
+	}
+	if _, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, Source: "api", TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "Bad", DeepLink: "javascript:alert(1)"},
+	}); err == nil {
+		t.Fatalf("expected javascript: deep_link to fail")
+	}
+	if _, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, Source: "api", TargetType: "user", UserIDs: []string{"u1"},
+		Payload: PushPayload{Title: "Hi", Body: "Bad", ImageURL: "ftp://example.com/a.png"},
+	}); err == nil {
+		t.Fatalf("expected non-http(s) image_url to fail")
+	}
+}

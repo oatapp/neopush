@@ -1,12 +1,12 @@
 -- name: CreatePushTask :one
 INSERT INTO push_tasks (
-    task_id, app_id, biz_msg_id, target_type, target_expr,
+    task_id, app_id, biz_msg_id, target_type, target_expr, source,
     template_code, payload, qos, collapse_key, ttl_sec,
     schedule_at, respect_timezone, rate_limit_qps, status
 ) VALUES (
-    $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10,
-    $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10, $11,
+    $12, $13, $14, $15
 )
 RETURNING *;
 

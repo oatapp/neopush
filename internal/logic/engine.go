@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,11 +20,40 @@ import (
 	"github.com/oatapp/neopush/internal/deviceenv"
 	"github.com/oatapp/neopush/internal/dispatcher"
 	"github.com/oatapp/neopush/internal/gateway"
+	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/protocol"
 	"github.com/oatapp/neopush/pkg/snowflake"
 )
+
+const (
+	// SourceAPI identifies pushes submitted via the S2S REST API.
+	SourceAPI = "api"
+	// SourceWeb identifies pushes submitted from a web console or portal UI.
+	SourceWeb = "web"
+
+	maxPayloadTitleLen = 256
+	maxPayloadBodyLen  = 4096
+	maxCollapseKeyLen  = 64
+	maxBizMsgIDLen     = 128
+	maxExtraEntries    = 32
+	maxExtraBytes      = 8192
+)
+
+var validSourceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// NormalizeSource lowercases and validates a push source identifier, defaulting empty to SourceAPI.
+func NormalizeSource(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return SourceAPI, nil
+	}
+	if !validSourceRe.MatchString(s) {
+		return "", fmt.Errorf("%w: invalid source %q (expected ^[a-z0-9][a-z0-9_.-]{0,31}$)", ErrValidation, raw)
+	}
+	return s, nil
+}
 
 var (
 	// ErrValidation indicates an invalid client push request or parameter.
@@ -53,6 +84,7 @@ type PushPayload struct {
 type PushRequest struct {
 	AppID           int64             `json:"app_id"`
 	BizMsgID        string            `json:"biz_msg_id,omitempty"`
+	Source          string            `json:"source,omitempty"`
 	TargetType      string            `json:"target_type"` // user | device | topic | tag | broadcast
 	UserIDs         []string          `json:"user_ids,omitempty"`
 	DeviceIDs       []string          `json:"device_ids,omitempty"`
@@ -490,6 +522,7 @@ func (e *Engine) OnOfflineFallback(ctx context.Context, appID int64, userID, dev
 			DeepLink:     msg.DeepLink,
 			ImageURL:     msg.ImageURL,
 			TTLSec:       ttlSec,
+			Source:       msg.Source,
 			Extra:        msg.Extra,
 			MarkFallback: true,
 		})
@@ -500,7 +533,7 @@ func (e *Engine) OnOfflineFallback(ctx context.Context, appID int64, userID, dev
 		return
 	}
 	creds := e.decryptVendorCreds(app)
-	if ok := e.sendVendor(ctx, app, creds, dev, msg.TaskID, msg.MsgID, msg.Title, msg.Body, msg.CollapseKey, msg.DeepLink, msg.ImageURL, ttlSec, msg.Extra); ok {
+	if ok := e.sendVendor(ctx, app, creds, dev, msg.TaskID, msg.MsgID, msg.Title, msg.Body, msg.CollapseKey, msg.DeepLink, msg.ImageURL, ttlSec, msg.Source, msg.Extra); ok {
 		since := e.nowFunc().UTC().Add(-e.maxTTL)
 		_ = e.store.MarkInboxFallbackDevice(ctx, appID, msg.MsgID, deviceID, since)
 	}
@@ -520,6 +553,42 @@ func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, e
 	}
 	if req.RateLimitQPS < 0 {
 		return PushResult{}, fmt.Errorf("%w: rate_limit_qps must be non-negative", ErrValidation)
+	}
+	source, err := NormalizeSource(req.Source)
+	if err != nil {
+		return PushResult{}, err
+	}
+	if len(req.BizMsgID) > maxBizMsgIDLen {
+		return PushResult{}, fmt.Errorf("%w: biz_msg_id exceeds %d bytes", ErrValidation, maxBizMsgIDLen)
+	}
+	if len(req.CollapseKey) > maxCollapseKeyLen {
+		return PushResult{}, fmt.Errorf("%w: collapse_key exceeds %d bytes", ErrValidation, maxCollapseKeyLen)
+	}
+	if len(req.Payload.Title) > maxPayloadTitleLen {
+		return PushResult{}, fmt.Errorf("%w: payload.title exceeds %d bytes", ErrValidation, maxPayloadTitleLen)
+	}
+	if len(req.Payload.Body) > maxPayloadBodyLen {
+		return PushResult{}, fmt.Errorf("%w: payload.body exceeds %d bytes", ErrValidation, maxPayloadBodyLen)
+	}
+	if len(req.Payload.Extra) > maxExtraEntries {
+		return PushResult{}, fmt.Errorf("%w: payload.extra exceeds %d entries", ErrValidation, maxExtraEntries)
+	}
+	extraBytes := 0
+	for k, v := range req.Payload.Extra {
+		extraBytes += len(k) + len(v)
+	}
+	if extraBytes > maxExtraBytes {
+		return PushResult{}, fmt.Errorf("%w: payload.extra exceeds %d bytes", ErrValidation, maxExtraBytes)
+	}
+	if req.Payload.DeepLink != "" {
+		if err := netguard.ValidateSafeDeepLink(req.Payload.DeepLink); err != nil {
+			return PushResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+	}
+	if req.Payload.ImageURL != "" {
+		if _, err := netguard.ValidateHTTPOrHTTPSURL(req.Payload.ImageURL); err != nil {
+			return PushResult{}, fmt.Errorf("%w: invalid payload.image_url: %v", ErrValidation, err)
+		}
 	}
 	app, err := e.store.GetAppByID(ctx, req.AppID)
 	if err != nil {
@@ -570,6 +639,7 @@ func (e *Engine) SubmitPush(ctx context.Context, req PushRequest) (PushResult, e
 		BizMsgID:        req.BizMsgID,
 		TargetType:      req.TargetType,
 		TargetExpr:      targetExpr,
+		Source:          source,
 		TemplateCode:    req.TemplateCode,
 		Payload:         payloadRaw,
 		QoS:             qos,
@@ -1052,14 +1122,14 @@ func (e *Engine) deliverToUserWithDevices(
 				AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID, UserID: userID, DeviceID: dev.DeviceID,
 				Vendor: dev.Vendor, PushToken: dev.PushToken, WebPushSub: dev.WebPushSub,
 				Title: devPM.Title, Body: devPM.Body, CollapseKey: task.CollapseKey,
-				DeepLink: devPM.DeepLink, ImageURL: devPM.ImageURL, TTLSec: task.TTLSec, Extra: devPM.Extra,
+				DeepLink: devPM.DeepLink, ImageURL: devPM.ImageURL, TTLSec: task.TTLSec, Source: devPM.Source, Extra: devPM.Extra,
 				MarkFallback: task.QoS == 1,
 			}) {
 				offlineSent++
 			}
 			continue
 		}
-		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, devPM.Title, devPM.Body, task.CollapseKey, devPM.DeepLink, devPM.ImageURL, task.TTLSec, devPM.Extra) {
+		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, devPM.Title, devPM.Body, task.CollapseKey, devPM.DeepLink, devPM.ImageURL, task.TTLSec, devPM.Source, devPM.Extra) {
 			offlineSent++
 			if task.QoS == 1 {
 				// Record fallback_devices so this device skips duplicating the OS push on reconnect SYNC.
@@ -1113,13 +1183,13 @@ func (e *Engine) deliverQoS0DeviceWithCache(
 				AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID, UserID: dev.UserID, DeviceID: dev.DeviceID,
 				Vendor: dev.Vendor, PushToken: dev.PushToken, WebPushSub: dev.WebPushSub,
 				Title: pm.Title, Body: pm.Body, CollapseKey: task.CollapseKey,
-				DeepLink: pm.DeepLink, ImageURL: pm.ImageURL, TTLSec: task.TTLSec, Extra: pm.Extra,
+				DeepLink: pm.DeepLink, ImageURL: pm.ImageURL, TTLSec: task.TTLSec, Source: pm.Source, Extra: pm.Extra,
 			}) {
 				return 0, 1, 0
 			}
 			return 0, 0, 0
 		}
-		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, pm.Title, pm.Body, task.CollapseKey, pm.DeepLink, pm.ImageURL, task.TTLSec, pm.Extra) {
+		if e.sendVendor(ctx, app, creds, dev, task.TaskID, msgID, pm.Title, pm.Body, task.CollapseKey, pm.DeepLink, pm.ImageURL, task.TTLSec, pm.Source, pm.Extra) {
 			return 0, 1, 0
 		}
 	}
@@ -1182,6 +1252,7 @@ func (e *Engine) buildPushMessageWithCache(ctx context.Context, appID int64, tas
 		Extra:       extra,
 		CreatedAtMS: now.UnixMilli(),
 		ExpireAtMS:  now.Add(time.Duration(task.TTLSec) * time.Second).UnixMilli(),
+		Source:      task.Source,
 	}
 }
 
@@ -1193,6 +1264,7 @@ func (e *Engine) sendVendor(
 	taskID, msgID int64,
 	title, body, collapseKey, deepLink, imageURL string,
 	ttlSec int,
+	source string,
 	extra map[string]string,
 ) bool {
 	if e.dispatcher == nil {
@@ -1213,6 +1285,7 @@ func (e *Engine) sendVendor(
 		DeepLink:    deepLink,
 		ImageURL:    imageURL,
 		TTLSec:      ttlSec,
+		Source:      source,
 		Extra:       extra,
 		Creds:       creds,
 	})

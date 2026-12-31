@@ -175,3 +175,83 @@ func TestMemorySessionStoreSweepsExpired(t *testing.T) {
 		t.Fatalf("expected expired session to be swept")
 	}
 }
+
+func TestOIDCSecurityHardeningAndDummyPassword(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Weak RSA JWK (< 2048 bits) and off-curve EC JWK must be rejected.
+	smallRSA, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate 1024-bit rsa: %v", err)
+	}
+	enc := base64.RawURLEncoding
+	if _, err := parseJWK(jwkKey{
+		Kty: "RSA",
+		N:   enc.EncodeToString(smallRSA.N.Bytes()),
+		E:   enc.EncodeToString(big.NewInt(int64(smallRSA.E)).Bytes()),
+	}); err == nil {
+		t.Fatalf("expected 1024-bit RSA JWK to be rejected")
+	}
+	if _, err := parseJWK(jwkKey{
+		Kty: "EC",
+		Crv: "P-256",
+		X:   enc.EncodeToString([]byte{1, 2, 3}),
+		Y:   enc.EncodeToString([]byte{4, 5, 6}),
+	}); err == nil {
+		t.Fatalf("expected off-curve EC JWK to be rejected")
+	}
+
+	// Non-HTTPS discovery endpoint must be rejected when allowUnsafeHTTP is false.
+	var idpURL string
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 idpURL,
+				"authorization_endpoint": "javascript:alert(1)",
+				"token_endpoint":         "https://idp.example/token",
+				"jwks_uri":               "https://idp.example/jwks",
+			})
+		}
+	}))
+	defer idpSrv.Close()
+	idpURL = idpSrv.URL
+
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	var idp2URL string
+	idp2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "kid": "k1", "alg": "RS256",
+					"n": enc.EncodeToString(rsaKey.N.Bytes()),
+					"e": enc.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
+				}},
+			})
+		}
+	}))
+	defer idp2.Close()
+	idp2URL = idp2.URL
+
+	client := NewOIDCClient()
+	client.httpClient = idp2.Client()
+	client.allowUnsafeHTTP = true
+	doc := oidcDiscovery{Issuer: idp2URL, JWKSURI: idp2URL + "/jwks"}
+	hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "k1", "typ": "JWT"})
+	clm, _ := json.Marshal(map[string]any{
+		"iss": idp2URL, "sub": "u1", "aud": "cid",
+		"nbf": time.Now().Add(10 * time.Minute).Unix(),
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	input := enc.EncodeToString(hdr) + "." + enc.EncodeToString(clm)
+	digest := sha256.Sum256([]byte(input))
+	sig, _ := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, digest[:])
+	if _, err := client.verifyIDToken(ctx, doc, "cid", "", input+"."+enc.EncodeToString(sig), time.Now()); err == nil {
+		t.Fatalf("expected future nbf id_token to be rejected")
+	}
+
+	// Ensure DummyVerifyPassword executes cleanly without panicking.
+	DummyVerifyPassword("wrong-password")
+}

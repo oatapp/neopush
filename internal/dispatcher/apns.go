@@ -80,6 +80,9 @@ func (a *APNsProvider) Send(ctx context.Context, req Request) (Result, error) {
 		"deep_link": req.DeepLink,
 		"extra":     req.Extra,
 	}
+	if req.Source != "" {
+		apsBody["source"] = req.Source
+	}
 	rawBody, err := json.Marshal(apsBody)
 	if err != nil {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: a.Name(), Code: "marshal_failed", Message: err.Error(), Err: err}
@@ -147,6 +150,13 @@ func (a *APNsProvider) getOrMintJWT(cfg *APNsConfig) (string, error) {
 	}
 
 	a.mu.Lock()
+	if len(a.tokens) > 1000 {
+		for k, v := range a.tokens {
+			if now.Sub(v.issuedAt) >= 45*time.Minute {
+				delete(a.tokens, k)
+			}
+		}
+	}
 	a.tokens[cacheKey] = cachedAPNsToken{token: tok, issuedAt: now}
 	a.mu.Unlock()
 	return tok, nil

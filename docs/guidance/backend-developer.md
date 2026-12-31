@@ -5,7 +5,8 @@
 **Never embed `AppSecret` in browsers, mobile apps, or public repositories.** Your backend service signs requests to NeoPush `/v1/*` using HMAC-SHA256, manages device registration/binding, sends pushes, and mints short-lived HS256 client JWTs for WebSocket connections.
 
 - Request bodies are capped at **1 MiB** (`413` if exceeded).
-- Per-app QPS limits return **`429 Too Many Requests`** with `Retry-After: 1`.
+- Per-app QPS limits return **`429 Too Many Requests`** with `Retry-After: 1`, and repeated HMAC authentication failures are throttled per trusted client IP.
+- `app_key` format is validated on creation, and `app_secret` (when caller-supplied) must be at least **16 bytes**.
 - During an `AppSecret` rotation grace window, NeoPush accepts signatures made with either the active secret or the unexpired previous secret.
 
 ## S2S HMAC-SHA256 authentication
@@ -16,8 +17,8 @@ Every `/v1/*` call requires four headers:
 | :--- | :--- |
 | `X-App-Key` | Your application's `app_key` |
 | `X-Timestamp` | Unix timestamp in seconds (validated within **±5 minutes**) |
-| `X-Nonce` | Unique random string per request (replay-protected via Redis `SET NX EX` in distributed mode) |
-| `X-Signature` | Lowercase hex HMAC-SHA256 using `app_secret` over the canonical string below |
+| `X-Nonce` | Unique random string per request matching `^[A-Za-z0-9._-]{1,128}$` (replay-protected via Redis `SET NX EX` in distributed mode; bounded in-memory cache in dev) |
+| `X-Signature` | 64-char lowercase hex HMAC-SHA256 using `app_secret` over the canonical string below |
 
 **Canonical string** (newline-separated `\n`):
 
@@ -164,10 +165,10 @@ Response:
 | Method & Path | Purpose | Key request fields |
 | :--- | :--- | :--- |
 | `POST /v1/templates` | Create/update localized template | `template_code`, `locale`, `title_tpl`, `body_tpl`, optional `extra_tpl` |
-| `POST /v1/push` | Submit immediate/scheduled push | Same payload as [Tenant Owner & Operator Guide](tenant-operator.md#sending--managing-push-campaigns); returns `202 Accepted` with `task_id`, `scheduled`, `effective_qos`, `status` (`completed`\|`queued`\|`scheduled`) |
+| `POST /v1/push` | Submit immediate/scheduled push | Same payload as [Tenant Owner & Operator Guide](tenant-operator.md#sending--managing-push-campaigns); `source` defaults to `"api"` (optional custom value matching `^[a-z0-9][a-z0-9_.-]{0,31}$`); payload bounds and safe `deep_link`/`image_url` schemes are enforced; returns `202 Accepted` with `task_id`, `scheduled`, `effective_qos`, `status` (`completed`\|`queued`\|`scheduled`) |
 | `POST /v1/push/revoke` | Revoke a sent message (marks inbox revoked + pushes `REVOKE` online) | `msg_id` (string or int), optional `user_id`, `reason` |
 | `GET /v1/overview` | App overview summary | Returns `device_count`, `task_count`, batched `funnel_totals` (last 20 tasks), and `recent_tasks` |
-| `GET /v1/tasks` | List push tasks | Keyset pagination `?cursor=<unix_micro:task_id>`, `?limit=50` (max 200), optional `?status=` (`0..4` or name), `?q=` (returns `next_cursor`, `has_more`, `limit`) |
+| `GET /v1/tasks` | List push tasks | Keyset pagination `?cursor=<unix_micro:task_id>`, `?limit=50` (max 200), optional `?status=` (`0..4` or name), `?source=` (e.g. `api`, `web`), `?q=` (returns `next_cursor`, `has_more`, `limit`) |
 | `POST /v1/tasks/{task_id}/cancel` | Cancel pending/running task | — |
 | `POST /v1/receipts` | Report system-notification receipts (e.g., from Service Worker or app extension) | `msg_id`, `task_id`, `device_id`, `event_type` (`displayed`\|`clicked`), optional `user_id` |
 | `GET /v1/tasks/{task_id}/stats` | Query 5-stage funnel + `failed`/`revoked` | — |

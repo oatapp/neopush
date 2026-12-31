@@ -226,6 +226,7 @@ func TestPayloadCodecsRoundTrip(t *testing.T) {
 		Extra:       map[string]string{"order_id": "1001", "tier": "vip"},
 		CreatedAtMS: 1735689600123,
 		ExpireAtMS:  1735776000123,
+		Source:      "web",
 	}
 
 	for _, codec := range []Codec{CodecProto, CodecJSON} {

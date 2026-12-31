@@ -20,6 +20,14 @@ var (
 	ErrInvalidToken = errors.New("gateway: invalid auth token")
 )
 
+const (
+	maxTokenLen         = 4096
+	maxClaimIDLen       = 128
+	jwtClockSkewSec     = 60
+	maxTokenLifetimeSec = 7 * 86400
+	maxSecretCacheSize  = 50000
+)
+
 // ClientClaims represents the HS256 JWT payload issued to client SDKs for long-connection AUTH.
 type ClientClaims struct {
 	AppID    int64  `json:"app_id"`
@@ -27,6 +35,7 @@ type ClientClaims struct {
 	DeviceID string `json:"dev"`
 	Exp      int64  `json:"exp"`
 	Iat      int64  `json:"iat"`
+	Nbf      int64  `json:"nbf,omitempty"`
 	KeyID    string `json:"kid,omitempty"`
 }
 
@@ -65,8 +74,26 @@ func SignClientToken(claims ClientClaims, appSecret []byte) (string, error) {
 	return signingInput + "." + sig, nil
 }
 
-// VerifyClientToken verifies an HS256 JWT signature and expiration timestamp.
+func validClaimID(s string) bool {
+	if len(s) > maxClaimIDLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// VerifyClientToken verifies an HS256 JWT signature, lifetime, and claim constraints.
 func VerifyClientToken(token string, appSecret []byte, now time.Time) (ClientClaims, error) {
+	if len(appSecret) == 0 || token == "" || len(token) > maxTokenLen {
+		return ClientClaims{}, fmt.Errorf("%w: invalid token length or secret", ErrInvalidToken)
+	}
+	if strings.ContainsAny(token, " \t\r\n") {
+		return ClientClaims{}, fmt.Errorf("%w: whitespace not allowed", ErrInvalidToken)
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return ClientClaims{}, fmt.Errorf("%w: wrong segment count", ErrInvalidToken)
@@ -79,6 +106,9 @@ func VerifyClientToken(token string, appSecret []byte, now time.Time) (ClientCla
 	var hdr jwtHeader
 	if err := json.Unmarshal(hdrRaw, &hdr); err != nil || hdr.Alg != "HS256" {
 		return ClientClaims{}, fmt.Errorf("%w: unsupported alg %q", ErrInvalidToken, hdr.Alg)
+	}
+	if hdr.Typ != "" && !strings.EqualFold(hdr.Typ, "JWT") {
+		return ClientClaims{}, fmt.Errorf("%w: unsupported typ %q", ErrInvalidToken, hdr.Typ)
 	}
 
 	signingInput := parts[0] + "." + parts[1]
@@ -99,8 +129,24 @@ func VerifyClientToken(token string, appSecret []byte, now time.Time) (ClientCla
 	if err := json.Unmarshal(payRaw, &claims); err != nil {
 		return ClientClaims{}, fmt.Errorf("%w: unmarshal claims: %w", ErrInvalidToken, err)
 	}
-	if claims.Exp <= now.Unix() {
+	if claims.AppID <= 0 {
+		return ClientClaims{}, fmt.Errorf("%w: invalid app_id", ErrInvalidToken)
+	}
+	nowUnix := now.Unix()
+	if claims.Exp <= nowUnix {
 		return ClientClaims{}, fmt.Errorf("%w: token expired", ErrInvalidToken)
+	}
+	if claims.Nbf > 0 && claims.Nbf > nowUnix+jwtClockSkewSec {
+		return ClientClaims{}, fmt.Errorf("%w: token not yet valid", ErrInvalidToken)
+	}
+	if claims.Iat > 0 && claims.Iat > nowUnix+jwtClockSkewSec {
+		return ClientClaims{}, fmt.Errorf("%w: token issued in future", ErrInvalidToken)
+	}
+	if (claims.Iat > 0 && claims.Exp-claims.Iat > maxTokenLifetimeSec) || claims.Exp-nowUnix > maxTokenLifetimeSec {
+		return ClientClaims{}, fmt.Errorf("%w: token lifetime exceeds maximum", ErrInvalidToken)
+	}
+	if !validClaimID(claims.UserID) || !validClaimID(claims.DeviceID) {
+		return ClientClaims{}, fmt.Errorf("%w: invalid claim identifier", ErrInvalidToken)
 	}
 	return claims, nil
 }
@@ -191,7 +237,9 @@ func (c *SecretCache) GetAll(ctx context.Context, appID int64) ([][]byte, error)
 				}
 			}
 		}
-		c.entries[appID] = cachedSecret{notFound: true, exp: now.Add(c.negativeTTL)}
+		if len(c.entries) < maxSecretCacheSize {
+			c.entries[appID] = cachedSecret{notFound: true, exp: now.Add(c.negativeTTL)}
+		}
 		c.mu.Unlock()
 		return nil, err
 	}

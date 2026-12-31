@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neopush-dispatcher
+  namespace: neopush
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neopush-dispatcher-config
+  namespace: neopush
+data:
+  dispatcher.toml: |
+    env = "production"
+    log_format = "json"
+    mode = "dispatcher"
+    node_id = "auto"
+
+    [server]
+    admin_addr = ":9090"
+    admin_token = ""
+    drain_timeout = "30s"
+
+    [bus]
+    driver = "auto"
+    max_pending_lag = 200000
+
+    [dispatcher]
+    concurrency = 32
+    dry_run_vendors = false
+    allow_custom_vendor_endpoints = false
+
+    [bootstrap]
+    app_key = ""
+    app_secret = ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-dispatcher
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: neopush-dispatcher
+  template:
+    metadata:
+      labels:
+        app: neopush-dispatcher
+    spec:
+      serviceAccountName: neopush-dispatcher
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dispatcher
+          image: ghcr.io/oatapp/neopush-dispatcher:latest
+          args: ["--mode=dispatcher", "--config=/etc/neopush/dispatcher.toml", "--admin-addr=:9090"]
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef:
+                name: neopush-dispatcher-secrets
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
+            - name: NEOPUSH_GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: config
+              mountPath: /etc/neopush/dispatcher.toml
+              subPath: dispatcher.toml
+              readOnly: true
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "1Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet: { path: /livez, port: 9090 }
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: { path: /readyz, port: 9090 }
+            initialDelaySeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: neopush-dispatcher-config
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-dispatcher-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: neopush-dispatcher
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-dispatcher-netpol
+  namespace: neopush
+spec:
+  podSelector:
+    matchLabels:
+      app: neopush-dispatcher
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - { protocol: TCP, port: 9090 }
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }
+        - { protocol: TCP, port: 9092 }
+        - { protocol: TCP, port: 9093 }
+        - { protocol: TCP, port: 443 }

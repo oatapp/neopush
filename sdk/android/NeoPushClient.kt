@@ -185,6 +185,7 @@ class NeoPushClient(
     @Volatile
     private var lastInboxSeq: Long = 0
 
+    /** Invoked on each deduplicated incoming push JSON payload (includes msg_id, task_id, source, title, body, etc.). */
     var onMessage: ((JSONObject) -> Unit)? = null
     var onRevoke: ((msgId: String, reason: String) -> Unit)? = null
     var onStatusChange: ((Boolean) -> Unit)? = null

@@ -5,12 +5,14 @@ package portal
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,26 +36,32 @@ const (
 	defaultRotateWait = 24 * time.Hour
 )
 
-// Options configures Tenant Portal OIDC defaults, cookie flags, and cache invalidation hooks.
+// Options configures Tenant Portal OIDC defaults, cookie flags, proxy trust, and cache invalidation hooks.
 type Options struct {
-	DefaultOIDC        *authn.OIDCConfig
-	OIDCClient         *authn.OIDCClient
-	SecureCookies      bool
-	OnInvalidateSecret func(appID int64)
+	DefaultOIDC           *authn.OIDCConfig
+	OIDCClient            *authn.OIDCClient
+	SecureCookies         bool
+	EnableHSTS            bool
+	AllowUnsafeWebhookURL bool
+	TrustedProxies        []netip.Prefix
+	OnInvalidateSecret    func(appID int64)
 }
+
+var validPortalVendorRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 
 // Service exposes /portal/v1/* endpoints and optional embedded Tenant Portal UI.
 type Service struct {
-	store     storage.Store
-	engine    *logic.Engine
-	analytics *analytics.Service
-	sessions  authn.SessionStore
-	oidc      *authn.OIDCClient
-	keyring   *config.KeyRing
-	idGen     *snowflake.Generator
-	uiHandler http.Handler
-	opts      Options
-	mux       *http.ServeMux
+	store         storage.Store
+	engine        *logic.Engine
+	analytics     *analytics.Service
+	sessions      authn.SessionStore
+	authThrottler *authn.LoginThrottler
+	oidc          *authn.OIDCClient
+	keyring       *config.KeyRing
+	idGen         *snowflake.Generator
+	uiHandler     http.Handler
+	opts          Options
+	mux           *http.ServeMux
 }
 
 // New creates a configured Tenant Portal Service.
@@ -75,24 +83,35 @@ func New(
 		oidcClient = authn.NewOIDCClient()
 	}
 	s := &Service{
-		store:     store,
-		engine:    engine,
-		analytics: sink,
-		sessions:  sessions,
-		oidc:      oidcClient,
-		keyring:   keyring,
-		idGen:     idGen,
-		uiHandler: uiHandler,
-		opts:      opts,
-		mux:       http.NewServeMux(),
+		store:         store,
+		engine:        engine,
+		analytics:     sink,
+		sessions:      sessions,
+		authThrottler: authn.NewLoginThrottler(20, 5*time.Minute),
+		oidc:          oidcClient,
+		keyring:       keyring,
+		idGen:         idGen,
+		uiHandler:     uiHandler,
+		opts:          opts,
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
-// Handler returns the Tenant Portal HTTP handler.
+// Handler returns the Tenant Portal HTTP handler with security headers applied.
 func (s *Service) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		if s.opts.EnableHSTS {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Service) registerRoutes() {
@@ -165,12 +184,21 @@ type oidcFlowState struct {
 	Nonce      string `json:"nonce"`
 	Verifier   string `json:"verifier"`
 	TenantSlug string `json:"tenant_slug,omitempty"`
+	ExpiresAt  int64  `json:"expires_at"`
 }
 
 func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC()
+	ip := clientIP(r, s.opts.TrustedProxies)
+	if err := s.authThrottler.Check("oidc:"+ip, now); err != nil {
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, "too many authentication attempts")
+		return
+	}
 	tenantSlug := strings.TrimSpace(r.URL.Query().Get("tenant"))
 	cfg, err := s.resolveOIDCConfig(r.Context(), tenantSlug)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		writeJSONError(w, http.StatusServiceUnavailable, "SSO is not configured for this tenant")
 		return
 	}
@@ -192,58 +220,80 @@ func (s *Service) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 
 	authURL, err := s.oidc.AuthCodeURL(r.Context(), cfg, state, nonce, verifier)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		s.writeError(w, r, err)
 		return
 	}
 
-	// Encrypt OIDC PKCE state in an HttpOnly SameSite=Lax cookie (compatible with IdP callback redirects).
-	flowJSON, _ := json.Marshal(oidcFlowState{State: state, Nonce: nonce, Verifier: verifier, TenantSlug: tenantSlug})
+	// Encrypt OIDC PKCE state in an HttpOnly SameSite=Lax cookie scoped to /portal.
+	flowJSON, _ := json.Marshal(oidcFlowState{
+		State:      state,
+		Nonce:      nonce,
+		Verifier:   verifier,
+		TenantSlug: tenantSlug,
+		ExpiresAt:  now.Add(10 * time.Minute).Unix(),
+	})
 	flowEnc, err := s.keyring.Encrypt(flowJSON)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	authn.SetSessionCookie(w, oidcFlowCookie, encodeCookieBytes(flowEnc), 600, s.opts.SecureCookies)
+	authn.SetSessionCookieWithPath(w, oidcFlowCookie, encodeCookieBytes(flowEnc), "/portal", 600, s.opts.SecureCookies)
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().UTC()
+	ip := clientIP(r, s.opts.TrustedProxies)
+	if err := s.authThrottler.Check("oidc:"+ip, now); err != nil {
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, "too many authentication attempts")
+		return
+	}
 	code := r.URL.Query().Get("code")
 	state := r.URL.Query().Get("state")
-	if code == "" || state == "" {
-		writeJSONError(w, http.StatusBadRequest, "missing code or state")
+	if code == "" || state == "" || len(code) > 2048 || len(state) > 256 {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
+		writeJSONError(w, http.StatusBadRequest, "missing or invalid code or state")
 		return
 	}
 	c, err := r.Cookie(oidcFlowCookie)
 	if err != nil || c.Value == "" {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		writeJSONError(w, http.StatusBadRequest, "missing oidc flow cookie")
 		return
 	}
-	authn.ClearSessionCookie(w, oidcFlowCookie, s.opts.SecureCookies)
+	authn.ClearSessionCookieWithPath(w, oidcFlowCookie, "/portal", s.opts.SecureCookies)
 
 	encBytes, err := decodeCookieBytes(c.Value)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		writeJSONError(w, http.StatusBadRequest, "invalid oidc flow cookie")
 		return
 	}
 	plain, err := s.keyring.Decrypt(encBytes)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		writeJSONError(w, http.StatusBadRequest, "invalid oidc flow state")
 		return
 	}
 	var flow oidcFlowState
-	if err := json.Unmarshal(plain, &flow); err != nil || flow.State != state {
-		writeJSONError(w, http.StatusUnauthorized, "oidc state mismatch")
+	if err := json.Unmarshal(plain, &flow); err != nil || flow.ExpiresAt < now.Unix() ||
+		subtle.ConstantTimeCompare([]byte(flow.State), []byte(state)) != 1 {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
+		writeJSONError(w, http.StatusUnauthorized, "oidc state mismatch or expired")
 		return
 	}
 
 	cfg, err := s.resolveOIDCConfig(r.Context(), flow.TenantSlug)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		writeJSONError(w, http.StatusServiceUnavailable, "oidc provider unavailable")
 		return
 	}
 	claims, err := s.oidc.ExchangeAndVerify(r.Context(), cfg, code, flow.Verifier, flow.Nonce)
 	if err != nil {
+		s.authThrottler.RecordFailure("oidc:"+ip, now)
 		slog.WarnContext(r.Context(), "portal oidc verification failed", "error", err)
 		writeJSONError(w, http.StatusUnauthorized, "SSO authentication failed")
 		return
@@ -276,7 +326,8 @@ func (s *Service) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	authn.SetSessionCookie(w, authn.PortalCookieName, sess.ID, int(portalAbsTTL.Seconds()), s.opts.SecureCookies)
+	s.authThrottler.Reset("oidc:" + ip)
+	authn.SetSessionCookieWithPath(w, authn.PortalCookieName, sess.ID, "/portal", int(portalAbsTTL.Seconds()), s.opts.SecureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id":    strconv.FormatInt(user.UserID, 10),
 		"email":      user.Email,
@@ -378,7 +429,7 @@ func (s *Service) resolveOwnedApp(ctx context.Context, r *http.Request) (int64, 
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	p, _ := authz.TenantFromContext(r.Context())
 	_ = s.sessions.Delete(r.Context(), authn.NamespacePortal, p.SessionID)
-	authn.ClearSessionCookie(w, authn.PortalCookieName, s.opts.SecureCookies)
+	authn.ClearSessionCookieWithPath(w, authn.PortalCookieName, "/portal", s.opts.SecureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -572,7 +623,7 @@ func (s *Service) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.WebhookURL != "" {
+	if req.WebhookURL != "" && !s.opts.AllowUnsafeWebhookURL {
 		if _, err := netguard.ValidateHTTPSURL(req.WebhookURL); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed webhook_url")
 			return
@@ -650,6 +701,7 @@ func (s *Service) handleSubmitPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AppID = app.AppID
+	req.Source = logic.SourceWeb
 	res, err := s.engine.SubmitPush(r.Context(), req)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -677,6 +729,7 @@ func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
 		Status: statusPtr,
+		Source: strings.TrimSpace(r.URL.Query().Get("source")),
 		Search: q,
 	}, cursor, limit)
 	if err != nil {
@@ -702,6 +755,7 @@ func toPortalTaskMap(t storage.PushTask) map[string]any {
 		"biz_msg_id":       t.BizMsgID,
 		"target_type":      t.TargetType,
 		"target_expr":      t.TargetExpr,
+		"source":           t.Source,
 		"template_code":    t.TemplateCode,
 		"payload":          t.Payload,
 		"qos":              t.QoS,
@@ -887,6 +941,35 @@ func (s *Service) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	if req.Platform != "web" && req.Platform != "ios" && req.Platform != "android" {
 		writeJSONError(w, http.StatusBadRequest, "platform must be web, ios, or android")
 		return
+	}
+	if req.Vendor != "" && req.Vendor != "none" {
+		if !validPortalVendorRe.MatchString(req.Vendor) {
+			writeJSONError(w, http.StatusBadRequest, "invalid vendor identifier")
+			return
+		}
+		if req.Vendor == "webpush" {
+			var sub struct {
+				Endpoint string `json:"endpoint"`
+				Keys     struct {
+					P256dh string `json:"p256dh"`
+					Auth   string `json:"auth"`
+				} `json:"keys"`
+			}
+			if len(req.WebPushSub) == 0 || len(req.WebPushSub) > 4096 ||
+				json.Unmarshal(req.WebPushSub, &sub) != nil || sub.Endpoint == "" || sub.Keys.P256dh == "" || sub.Keys.Auth == "" {
+				writeJSONError(w, http.StatusBadRequest, "invalid web_push_sub")
+				return
+			}
+			if !s.opts.AllowUnsafeWebhookURL {
+				if _, err := netguard.ValidateHTTPSURL(sub.Endpoint); err != nil {
+					writeJSONError(w, http.StatusBadRequest, "web_push_sub endpoint must use public https")
+					return
+				}
+			}
+		} else if req.PushToken == "" || len(req.PushToken) > 512 {
+			writeJSONError(w, http.StatusBadRequest, "valid push_token is required")
+			return
+		}
 	}
 	env := deviceenv.EnrichAndSanitize(deviceenv.Info{
 		OSName:         req.OSName,
@@ -1237,10 +1320,12 @@ func (s *Service) recordAudit(r *http.Request, userID int64, action string, tena
 	if diff != nil {
 		raw, _ = json.Marshal(diff)
 	}
-	_ = s.store.InsertAuditLog(context.Background(), storage.AuditLog{
+	auditCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = s.store.InsertAuditLog(auditCtx, storage.AuditLog{
 		ActorType: "tenant_user",
 		ActorID:   userID,
-		ActorIP:   clientIP(r),
+		ActorIP:   clientIP(r, s.opts.TrustedProxies),
 		Action:    action,
 		TenantID:  tenantID,
 		AppID:     appID,
@@ -1265,12 +1350,8 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+func clientIP(r *http.Request, trusted []netip.Prefix) string {
+	return netguard.ClientIP(r, trusted)
 }
 
 func encodeCookieBytes(b []byte) string {
@@ -1331,6 +1412,7 @@ func decodeJSON(r *http.Request, dst any) error {
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }

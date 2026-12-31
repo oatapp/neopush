@@ -65,7 +65,7 @@ func (w *WebPushProvider) Send(ctx context.Context, req Request) (Result, error)
 		}
 	}
 
-	payloadBytes, err := json.Marshal(map[string]any{
+	payloadMap := map[string]any{
 		"msg_id":       req.MsgID,
 		"task_id":      req.TaskID,
 		"title":        req.Title,
@@ -74,7 +74,11 @@ func (w *WebPushProvider) Send(ctx context.Context, req Request) (Result, error)
 		"image_url":    req.ImageURL,
 		"collapse_key": req.CollapseKey,
 		"extra":        req.Extra,
-	})
+	}
+	if req.Source != "" {
+		payloadMap["source"] = req.Source
+	}
+	payloadBytes, err := json.Marshal(payloadMap)
 	if err != nil {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: w.Name(), Code: "marshal_failed", Message: err.Error(), Err: err}
 	}

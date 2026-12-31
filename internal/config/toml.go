@@ -83,12 +83,14 @@ type fileConfig struct {
 }
 
 type fileServerConfig struct {
-	HTTPAddr     *string             `toml:"http_addr"`
-	AdminAddr    *string             `toml:"admin_addr"`
-	AdminToken   *string             `toml:"admin_token"`
-	WSAddr       *string             `toml:"ws_addr"`
-	DrainTimeout *tomlDuration       `toml:"drain_timeout"`
-	TLS          fileServerTLSConfig `toml:"tls"`
+	HTTPAddr       *string             `toml:"http_addr"`
+	AdminAddr      *string             `toml:"admin_addr"`
+	AdminToken     *string             `toml:"admin_token"`
+	WSAddr         *string             `toml:"ws_addr"`
+	DrainTimeout   *tomlDuration       `toml:"drain_timeout"`
+	TrustedProxies *[]string           `toml:"trusted_proxies"`
+	TLS            fileServerTLSConfig `toml:"tls"`
+	AdminTLS       fileServerTLSConfig `toml:"admin_tls"`
 }
 
 type fileServerTLSConfig struct {
@@ -97,19 +99,30 @@ type fileServerTLSConfig struct {
 }
 
 type fileWSConfig struct {
-	AllowedOrigins    *[]string     `toml:"allowed_origins"`
-	AuthTimeout       *tomlDuration `toml:"auth_timeout"`
-	MaxConnections    *int64        `toml:"max_connections"`
-	MaxConnsPerUser   *int64        `toml:"max_conns_per_user"`
-	MaxPendingAuth    *int64        `toml:"max_pending_auth"`
-	UpgradeRPSPerIP   *float64      `toml:"upgrade_rps_per_ip"`
-	HeartbeatInterval *tomlDuration `toml:"heartbeat_interval"`
-	HeartbeatTimeout  *tomlDuration `toml:"heartbeat_timeout"`
-	InflightTimeout   *tomlDuration `toml:"inflight_timeout"`
+	AllowedOrigins       *[]string     `toml:"allowed_origins"`
+	AuthTimeout          *tomlDuration `toml:"auth_timeout"`
+	MaxConnections       *int64        `toml:"max_connections"`
+	MaxConnsPerUser      *int64        `toml:"max_conns_per_user"`
+	MaxConnsPerIP        *int64        `toml:"max_conns_per_ip"`
+	MaxPendingAuth       *int64        `toml:"max_pending_auth"`
+	UpgradeRPSPerIP      *float64      `toml:"upgrade_rps_per_ip"`
+	MaxAuthFailuresPerIP *int64        `toml:"max_auth_failures_per_ip"`
+	AuthBlockDuration    *tomlDuration `toml:"auth_block_duration"`
+	MaxFramesPerSec      *float64      `toml:"max_frames_per_sec"`
+	HeartbeatInterval    *tomlDuration `toml:"heartbeat_interval"`
+	HeartbeatTimeout     *tomlDuration `toml:"heartbeat_timeout"`
+	InflightTimeout      *tomlDuration `toml:"inflight_timeout"`
 }
 
 type filePostgresConfig struct {
-	DSN *string `toml:"dsn"`
+	Host     *string             `toml:"host"`
+	Port     *int64              `toml:"port"`
+	Username *string             `toml:"username"`
+	Password *string             `toml:"password"`
+	Database *string             `toml:"database"`
+	SSLMode  *string             `toml:"sslmode"`
+	TLS      fileClientTLSConfig `toml:"tls"`
+	DSN      *string             `toml:"dsn"`
 }
 
 type fileRedisConfig struct {
@@ -194,6 +207,9 @@ func decodeTOML(r io.Reader) (*fileConfig, error) {
 		return nil, fmt.Errorf("unknown config key(s): %s", strings.Join(keys, ", "))
 	}
 
+	if fc.Postgres.DSN != nil && strings.TrimSpace(*fc.Postgres.DSN) != "" && hasActivePostgresSplitTOML(fc.Postgres) {
+		return nil, fmt.Errorf("postgres.dsn cannot be combined with split postgres.* fields")
+	}
 	if fc.Redis.Addr != nil && strings.TrimSpace(*fc.Redis.Addr) != "" &&
 		fc.Redis.Addrs != nil && len(trimStringSlice(*fc.Redis.Addrs)) > 0 {
 		return nil, fmt.Errorf("redis.addr and redis.addrs cannot both be set")
@@ -238,8 +254,8 @@ func decodeTOMLFile(path string) (*fileConfig, error) {
 	return fc, nil
 }
 
-// LoadPostgresDSN resolves the PostgreSQL DSN from NEOPUSH_POSTGRES_DSN or, if unset,
-// from postgres.dsn in the TOML file at configPath. When configPath is non-empty,
+// LoadPostgresDSN resolves the PostgreSQL DSN from NEOPUSH_POSTGRES_* env vars or
+// the [postgres] section of the TOML file at configPath. When configPath is non-empty,
 // the file is always decoded and validated so missing files or syntax errors fail fast.
 func LoadPostgresDSN(configPath string) (string, error) {
 	var fc *fileConfig
@@ -251,13 +267,45 @@ func LoadPostgresDSN(configPath string) (string, error) {
 			return "", err
 		}
 	}
-	if dsn := strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_DSN")); dsn != "" {
-		return dsn, nil
+	pg, err := resolvePostgresConfig(fc)
+	if err != nil {
+		return "", err
 	}
-	if fc != nil && fc.Postgres.DSN != nil {
-		return strings.TrimSpace(*fc.Postgres.DSN), nil
+	if err := pg.validate(false); err != nil {
+		return "", err
 	}
-	return "", nil
+	return pg.effectiveDSN(), nil
+}
+
+func hasActivePostgresSplitTOML(pg filePostgresConfig) bool {
+	if pg.Host != nil && strings.TrimSpace(*pg.Host) != "" {
+		return true
+	}
+	if pg.Port != nil && *pg.Port != 5432 {
+		return true
+	}
+	if pg.Username != nil && strings.TrimSpace(*pg.Username) != "" {
+		return true
+	}
+	if pg.Password != nil && *pg.Password != "" {
+		return true
+	}
+	if pg.Database != nil && strings.TrimSpace(*pg.Database) != "" {
+		return true
+	}
+	if pg.SSLMode != nil && strings.TrimSpace(*pg.SSLMode) != "" {
+		return true
+	}
+	if pg.TLS.Enabled != nil && *pg.TLS.Enabled {
+		return true
+	}
+	if pg.TLS.CAFile != nil && strings.TrimSpace(*pg.TLS.CAFile) != "" {
+		return true
+	}
+	if pg.TLS.InsecureSkipVerify != nil && *pg.TLS.InsecureSkipVerify {
+		return true
+	}
+	return false
 }
 
 func trimStringSlice(in []string) []string {

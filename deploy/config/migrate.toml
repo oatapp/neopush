@@ -1,0 +1,14 @@
+# NeoPush schema migration configuration.
+# Supply PostgreSQL connection settings via NEOPUSH_POSTGRES_* at runtime (never commit credentials).
+[postgres]
+host = ""
+port = 5432
+username = ""
+password = ""
+database = ""
+sslmode = ""
+
+[postgres.tls]
+enabled = false
+ca_file = ""
+insecure_skip_verify = false

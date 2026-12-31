@@ -218,6 +218,7 @@ type Request struct {
 	DeepLink    string
 	ImageURL    string
 	TTLSec      int
+	Source      string
 	Extra       map[string]string
 	Creds       VendorCredentials
 }

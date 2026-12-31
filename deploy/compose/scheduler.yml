@@ -1,0 +1,37 @@
+services:
+  scheduler:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/scheduler.Dockerfile
+    command: ["--mode=scheduler", "--config=/etc/neopush/scheduler.toml", "--admin-addr=:9090"]
+    volumes:
+      - ../config/scheduler.toml:/etc/neopush/scheduler.toml:ro
+    environment:
+      NEOPUSH_ENV: ${NEOPUSH_ENV:-staging}
+      NEOPUSH_POSTGRES_HOST: ${NEOPUSH_POSTGRES_HOST:-postgres}
+      NEOPUSH_POSTGRES_PORT: ${NEOPUSH_POSTGRES_PORT:-5432}
+      NEOPUSH_POSTGRES_USERNAME: ${NEOPUSH_POSTGRES_USERNAME:-neopush}
+      NEOPUSH_POSTGRES_PASSWORD: ${NEOPUSH_POSTGRES_PASSWORD:-neopush_dev_password}
+      NEOPUSH_POSTGRES_DATABASE: ${NEOPUSH_POSTGRES_DATABASE:-neopush}
+      NEOPUSH_POSTGRES_SSLMODE: ${NEOPUSH_POSTGRES_SSLMODE:-disable}
+      NEOPUSH_REDIS_ADDR: ${NEOPUSH_REDIS_ADDR:-redis:6379}
+      NEOPUSH_MASTER_KEY: ${NEOPUSH_MASTER_KEY:-1111111111111111111111111111111111111111111111111111111111111111}
+      NEOPUSH_NODE_ID: ${NEOPUSH_SCHEDULER_NODE_ID:-auto}
+      NEOPUSH_GATEWAY_ID: ${NEOPUSH_SCHEDULER_ID:-sched-1}
+      NEOPUSH_DRY_RUN_VENDORS: ${NEOPUSH_DRY_RUN_VENDORS:-true}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    healthcheck:
+      test: ["/usr/local/bin/neopush", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - neopush-internal
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy

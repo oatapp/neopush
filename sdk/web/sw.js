@@ -109,6 +109,7 @@ self.addEventListener("push", (event) => {
     data: {
       msg_id: data.msg_id,
       task_id: data.task_id,
+      source: data.source || "",
       deep_link: data.deep_link || "/",
     },
   };

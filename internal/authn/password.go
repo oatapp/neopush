@@ -22,7 +22,27 @@ const (
 	pbkdf2SaltLen    = 16
 	pbkdf2KeyLen     = 32
 	minPasswordLen   = 10
+	maxThrottleKeys  = 50000
 )
+
+var (
+	dummyHashOnce sync.Once
+	dummyHashVal  string
+)
+
+// DummyVerifyPassword runs a PBKDF2 verification against a fixed valid hash so
+// login endpoints equalize timing when a username does not exist or is disabled.
+func DummyVerifyPassword(plain string) {
+	dummyHashOnce.Do(func() {
+		h, err := HashPassword("neopush-dummy-timing-equalizer")
+		if err == nil {
+			dummyHashVal = h
+		}
+	})
+	if dummyHashVal != "" {
+		_ = VerifyPassword(plain, dummyHashVal)
+	}
+}
 
 var (
 	// ErrWeakPassword indicates a password shorter than the minimum policy length.
@@ -120,13 +140,19 @@ func (t *LoginThrottler) RecordFailure(key string, now time.Time) {
 	defer t.mu.Unlock()
 	if len(t.entries) > 10000 {
 		for k, e := range t.entries {
-			if now.Sub(e.lastSeen) > t.lockWindow*2 {
+			if now.Sub(e.lastSeen) > t.lockWindow*2 && !e.lockedUntil.After(now) {
 				delete(t.entries, k)
 			}
 		}
 	}
 	e, ok := t.entries[key]
-	if !ok || now.Sub(e.lastSeen) > t.lockWindow {
+	if !ok {
+		if len(t.entries) >= maxThrottleKeys {
+			return
+		}
+		e = &throttleEntry{}
+		t.entries[key] = e
+	} else if now.Sub(e.lastSeen) > t.lockWindow {
 		e = &throttleEntry{}
 		t.entries[key] = e
 	}

@@ -7,6 +7,21 @@ import (
 	"os"
 )
 
+// BuildServerTLSConfig returns a hardened TLS 1.2+ server configuration using strong AEAD cipher suites.
+func BuildServerTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+	}
+}
+
 // BuildTLSConfig constructs a TLS 1.2+ configuration with an optional custom CA PEM file.
 func BuildTLSConfig(caFile string, insecureSkipVerify bool) (*tls.Config, error) {
 	cfg := &tls.Config{

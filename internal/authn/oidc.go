@@ -198,13 +198,33 @@ func (c *OIDCClient) discover(ctx context.Context, issuerURL string) (oidcDiscov
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return oidcDiscovery{}, errors.New("authn: incomplete oidc discovery document")
 	}
+	if !c.allowUnsafeHTTP {
+		for name, endpoint := range map[string]string{
+			"authorization_endpoint": doc.AuthorizationEndpoint,
+			"token_endpoint":         doc.TokenEndpoint,
+			"jwks_uri":               doc.JWKSURI,
+		} {
+			if _, err := netguard.ValidateHTTPSURL(endpoint); err != nil {
+				return oidcDiscovery{}, fmt.Errorf("authn: invalid %s: %w", name, err)
+			}
+		}
+	}
 	if doc.Issuer == "" {
 		doc.Issuer = issuer
 	}
 	doc.fetchedAt = now
 
 	c.mu.Lock()
-	c.discoveryCache[issuer] = doc
+	if len(c.discoveryCache) >= 1000 {
+		for k, v := range c.discoveryCache {
+			if now.Sub(v.fetchedAt) >= c.discoveryTTL {
+				delete(c.discoveryCache, k)
+			}
+		}
+	}
+	if len(c.discoveryCache) < 1000 {
+		c.discoveryCache[issuer] = doc
+	}
 	c.mu.Unlock()
 	return doc, nil
 }
@@ -255,7 +275,16 @@ func (c *OIDCClient) getJWKSKey(ctx context.Context, jwksURI, kid string) (any, 
 		}
 	}
 	c.mu.Lock()
-	c.jwksCache[jwksURI] = cachedJWKS{keys: keys, fetchedAt: now}
+	if len(c.jwksCache) >= 1000 {
+		for k, v := range c.jwksCache {
+			if now.Sub(v.fetchedAt) >= c.jwksTTL {
+				delete(c.jwksCache, k)
+			}
+		}
+	}
+	if len(c.jwksCache) < 1000 {
+		c.jwksCache[jwksURI] = cachedJWKS{keys: keys, fetchedAt: now}
+	}
 	c.mu.Unlock()
 
 	if pub, found := keys[kid]; found {
@@ -276,11 +305,18 @@ func parseJWK(k jwkKey) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(eBytes) == 0 || len(eBytes) > 4 {
+			return nil, errors.New("invalid rsa exponent")
+		}
 		e := 0
 		for _, b := range eBytes {
 			e = (e << 8) | int(b)
 		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: e}, nil
+		n := new(big.Int).SetBytes(nBytes)
+		if n.BitLen() < 2048 || e < 3 || e%2 == 0 {
+			return nil, errors.New("weak or invalid rsa jwk")
+		}
+		return &rsa.PublicKey{N: n, E: e}, nil
 	case "EC":
 		if k.Crv != "P-256" {
 			return nil, fmt.Errorf("unsupported curve %q", k.Crv)
@@ -293,10 +329,15 @@ func parseJWK(k jwkKey) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		x := new(big.Int).SetBytes(xBytes)
+		y := new(big.Int).SetBytes(yBytes)
+		if !elliptic.P256().IsOnCurve(x, y) {
+			return nil, errors.New("ec jwk point not on P-256 curve")
+		}
 		return &ecdsa.PublicKey{
 			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(xBytes),
-			Y:     new(big.Int).SetBytes(yBytes),
+			X:     x,
+			Y:     y,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported kty %q", k.Kty)
@@ -304,6 +345,9 @@ func parseJWK(k jwkKey) (any, error) {
 }
 
 func (c *OIDCClient) verifyIDToken(ctx context.Context, doc oidcDiscovery, clientID, expectedNonce, rawToken string, now time.Time) (OIDCClaims, error) {
+	if len(rawToken) == 0 || len(rawToken) > 16384 {
+		return OIDCClaims{}, errors.New("authn: invalid id_token length")
+	}
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != 3 {
 		return OIDCClaims{}, errors.New("authn: malformed id_token")
@@ -363,6 +407,8 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, doc oidcDiscovery, clien
 		Sub   string `json:"sub"`
 		Aud   any    `json:"aud"`
 		Exp   int64  `json:"exp"`
+		Iat   int64  `json:"iat"`
+		Nbf   int64  `json:"nbf"`
 		Nonce string `json:"nonce"`
 		Email string `json:"email"`
 		Name  string `json:"name"`
@@ -376,8 +422,15 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, doc oidcDiscovery, clien
 	if !audienceMatches(rawClaims.Aud, clientID) {
 		return OIDCClaims{}, errors.New("authn: audience mismatch")
 	}
-	if rawClaims.Exp <= now.Unix() {
+	nowUnix := now.Unix()
+	if rawClaims.Exp <= nowUnix {
 		return OIDCClaims{}, errors.New("authn: id_token expired")
+	}
+	if rawClaims.Nbf > 0 && rawClaims.Nbf > nowUnix+60 {
+		return OIDCClaims{}, errors.New("authn: id_token not yet valid")
+	}
+	if rawClaims.Iat > 0 && rawClaims.Iat > nowUnix+60 {
+		return OIDCClaims{}, errors.New("authn: id_token issued in future")
 	}
 	if expectedNonce != "" && rawClaims.Nonce != expectedNonce {
 		return OIDCClaims{}, errors.New("authn: nonce mismatch")

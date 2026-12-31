@@ -522,7 +522,7 @@
                 return (
                   `<button type="button" class="list-row" data-inspect-task="${esc(task.task_id)}">` +
                   `<div class="row-between w-full"><span class="text-xs font-medium truncate">${esc(p.title || task.template_code || t("portal.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
-                  `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div></button>`
+                  `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · ${esc(task.source || "api")} · QoS ${esc(task.qos)}</span></div></button>`
                 );
               }).join("") +
               "</div>"
@@ -557,7 +557,7 @@
       return (
         `<tr class="row-clickable" tabindex="0" data-inspect-task="${esc(task.task_id)}">` +
         `<td><div class="font-medium">${esc(p.title || task.template_code || t("portal.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted tabular-nums">${esc(task.task_id)}</div></td>` +
-        `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+        `<td class="mono text-11 text-muted"><div>${esc(task.target_type)}</div><div class="text-11 text-muted">${esc(task.source || "api")}</div></td>` +
         `<td class="tabular-nums text-muted">QoS ${esc(task.qos)}</td>` +
         `<td>${UI.statusBadge(task.status)}</td>` +
         `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(task.created_at))}</td>` +
@@ -1104,7 +1104,8 @@
         ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
           `<div class="metric-strip-item"><div class="kpi-label">${esc(t("funnel." + k))}</div><div class="metric-strip-value">${fmt(funnel[k] || 0)}</div></div>`
         ).join("") +
-        `</div><pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
+        `</div><div class="text-xs text-muted mb-2 mono">${esc(t("common.source"))}: ${esc(task?.source || "api")}</div>` +
+        `<pre class="code-block code-block-soft">${esc(JSON.stringify(task || {}, null, 2))}</pre>`,
       footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
       onMount: () => document.getElementById("m-ok").addEventListener("click", UI.closeModal),
     });

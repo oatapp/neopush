@@ -467,3 +467,80 @@ func TestDispatcherLargeRetryAfterSkipsInlineSleep(t *testing.T) {
 		t.Fatalf("expected fast return with RetryAfter hook, err=%v dur=%v hooked=%v", err, time.Since(start), hookedDelay)
 	}
 }
+
+func TestDispatcherPropagatesSourceAcrossVendors(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	p8PEM, _, _ := generateTestP256PEM(t)
+
+	var gotAPNs, gotFCM, gotHMS map[string]any
+	var gotXiaomi string
+
+	apnsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotAPNs)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apnsSrv.Close()
+
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotFCM)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"m1"}`))
+	}))
+	defer fcmSrv.Close()
+
+	hmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotHMS)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":"80000000","requestId":"r1"}`))
+	}))
+	defer hmsSrv.Close()
+
+	miSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotXiaomi = string(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"id":"mi-1"}}`))
+	}))
+	defer miSrv.Close()
+
+	d := NewDispatcherWithOptions(Options{AllowCustomEndpoints: true, HTTPClient: &http.Client{Timeout: 5 * time.Second}})
+
+	if _, err := d.Dispatch(ctx, Request{
+		MsgID: 1, TaskID: 2, Vendor: "apns", PushToken: "t", Title: "T", Body: "B", Source: "web",
+		Creds: VendorCredentials{APNs: &APNsConfig{KeyID: "K", TeamID: "T", BundleID: "B", PrivateKey: p8PEM, Endpoint: apnsSrv.URL}},
+	}); err != nil || gotAPNs["source"] != "web" {
+		t.Fatalf("APNs source = %v, err=%v", gotAPNs["source"], err)
+	}
+
+	if _, err := d.Dispatch(ctx, Request{
+		MsgID: 1, TaskID: 2, Vendor: "fcm", PushToken: "t", Title: "T", Body: "B", Source: "api",
+		Extra: map[string]string{"source": "spoofed"},
+		Creds: VendorCredentials{FCM: &FCMConfig{ProjectID: "p1", AccessToken: "tok", Endpoint: fcmSrv.URL}},
+	}); err != nil {
+		t.Fatalf("FCM dispatch: %v", err)
+	}
+	fcmData := gotFCM["message"].(map[string]any)["data"].(map[string]any)
+	if fcmData["source"] != "api" {
+		t.Fatalf("FCM data.source = %v, want api (must override extra)", fcmData["source"])
+	}
+
+	if _, err := d.Dispatch(ctx, Request{
+		MsgID: 1, TaskID: 2, Vendor: "hms", PushToken: "t", Title: "T", Body: "B", Source: "web",
+		Creds: VendorCredentials{HMS: &HMSConfig{AppID: "123", AccessToken: "tok", Endpoint: hmsSrv.URL}},
+	}); err != nil {
+		t.Fatalf("HMS dispatch: %v", err)
+	}
+	hmsDataStr := gotHMS["message"].(map[string]any)["data"].(string)
+	if !strings.Contains(hmsDataStr, `"source":"web"`) {
+		t.Fatalf("HMS message.data = %s, want source=web", hmsDataStr)
+	}
+
+	if _, err := d.Dispatch(ctx, Request{
+		MsgID: 1, TaskID: 2, Vendor: "xiaomi", PushToken: "t", Title: "T", Body: "B", Source: "web",
+		Creds: VendorCredentials{Xiaomi: &XiaomiConfig{AppSecret: "s", PackageName: "dev.np", Endpoint: miSrv.URL}},
+	}); err != nil || !strings.Contains(gotXiaomi, "extra.source=web") {
+		t.Fatalf("Xiaomi body = %q, err=%v", gotXiaomi, err)
+	}
+}

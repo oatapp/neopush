@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oatapp/neopush/internal/netguard"
 )
 
 const (
@@ -47,65 +51,81 @@ const (
 
 // Config holds process-wide NeoPush configuration parsed from environment variables and flags.
 type Config struct {
-	Env                        string
-	LogFormat                  string
-	Mode                       Mode
-	NodeID                     int64
-	NodeIDAuto                 bool
-	GatewayID                  string
-	HTTPAddr                   string
-	AdminAddr                  string
-	AdminToken                 string
-	WSAddr                     string
-	WSAllowedOrigins           []string
-	WSAuthTimeout              time.Duration
-	WSMaxConnections           int64
-	WSMaxConnsPerUser          int
-	WSMaxPendingAuth           int64
-	WSUpgradeRPSPerIP          float64
-	PostgresDSN                string
-	RedisAddr                  string
-	RedisMasterName            string
-	RedisUsername              string
-	RedisPassword              string
-	RedisSentinelPassword      string
-	RedisDB                    int
-	RedisTLSEnabled            bool
-	RedisTLSCAFile             string
-	RedisTLSInsecureSkipVerify bool
-	BusDriver                  string
-	BusMaxPendingLag           int64
-	AnalyticsViaBus            bool
-	KafkaBrokers               []string
-	KafkaTopicPrefix           string
-	KafkaSASLMechanism         string
-	KafkaSASLUsername          string
-	KafkaSASLPassword          string
-	KafkaTLSEnabled            bool
-	KafkaTLSCAFile             string
-	KafkaTLSInsecureSkipVerify bool
-	KafkaCompression           string
-	KafkaAutoCreateTopics      bool
-	MasterKeyVersion           string
-	MasterKeys                 map[string]string
-	HeartbeatInterval          time.Duration
-	HeartbeatTimeout           time.Duration
-	InflightTimeout            time.Duration
-	DrainTimeout               time.Duration
-	PartitionAhead             int
-	RetentionDays              int
-	DispatcherConcurrency      int
-	SchedulerWorkers           int
-	DryRunVendors              bool
-	AllowCustomVendorEndpoints bool
-	BootstrapAppKey            string
-	BootstrapSecret            string
-	PortalOIDCIssuer           string
-	PortalOIDCClientID         string
-	PortalOIDCClientSecret     string
-	PortalOIDCRedirectURL      string
-	TLSCertFile                string
-	TLSKeyFile                 string
+	Env                           string
+	LogFormat                     string
+	Mode                          Mode
+	NodeID                        int64
+	NodeIDAuto                    bool
+	GatewayID                     string
+	HTTPAddr                      string
+	AdminAddr                     string
+	AdminToken                    string
+	TrustedProxies                []string
+	WSAddr                        string
+	WSAllowedOrigins              []string
+	WSAuthTimeout                 time.Duration
+	WSMaxConnections              int64
+	WSMaxConnsPerUser             int
+	WSMaxConnsPerIP               int
+	WSMaxPendingAuth              int64
+	WSUpgradeRPSPerIP             float64
+	WSMaxAuthFailuresPerIP        int
+	WSAuthBlockDuration           time.Duration
+	WSMaxFramesPerSec             float64
+	PostgresHost                  string
+	PostgresPort                  int
+	PostgresUsername              string
+	PostgresPassword              string
+	PostgresDatabase              string
+	PostgresSSLMode               string
+	PostgresTLSEnabled            bool
+	PostgresTLSCAFile             string
+	PostgresTLSInsecureSkipVerify bool
+	PostgresDSN                   string
+	RedisAddr                     string
+	RedisMasterName               string
+	RedisUsername                 string
+	RedisPassword                 string
+	RedisSentinelPassword         string
+	RedisDB                       int
+	RedisTLSEnabled               bool
+	RedisTLSCAFile                string
+	RedisTLSInsecureSkipVerify    bool
+	BusDriver                     string
+	BusMaxPendingLag              int64
+	AnalyticsViaBus               bool
+	KafkaBrokers                  []string
+	KafkaTopicPrefix              string
+	KafkaSASLMechanism            string
+	KafkaSASLUsername             string
+	KafkaSASLPassword             string
+	KafkaTLSEnabled               bool
+	KafkaTLSCAFile                string
+	KafkaTLSInsecureSkipVerify    bool
+	KafkaCompression              string
+	KafkaAutoCreateTopics         bool
+	MasterKeyVersion              string
+	MasterKeys                    map[string]string
+	HeartbeatInterval             time.Duration
+	HeartbeatTimeout              time.Duration
+	InflightTimeout               time.Duration
+	DrainTimeout                  time.Duration
+	PartitionAhead                int
+	RetentionDays                 int
+	DispatcherConcurrency         int
+	SchedulerWorkers              int
+	DryRunVendors                 bool
+	AllowCustomVendorEndpoints    bool
+	BootstrapAppKey               string
+	BootstrapSecret               string
+	PortalOIDCIssuer              string
+	PortalOIDCClientID            string
+	PortalOIDCClientSecret        string
+	PortalOIDCRedirectURL         string
+	TLSCertFile                   string
+	TLSKeyFile                    string
+	AdminTLSCertFile              string
+	AdminTLSKeyFile               string
 }
 
 // IsProduction reports whether the configuration targets production.
@@ -116,6 +136,161 @@ func (c Config) IsProduction() bool {
 // RedisAddrs splits comma-separated Redis addresses into a trimmed slice.
 func (c Config) RedisAddrs() []string {
 	return splitCSV(c.RedisAddr)
+}
+
+// EffectivePostgresDSN returns the configured legacy PostgresDSN or builds a PostgreSQL URI
+// from the split Postgres* fields. Returns empty when PostgreSQL is not configured.
+func (c Config) EffectivePostgresDSN() string {
+	return postgresResolved{
+		host:                  c.PostgresHost,
+		port:                  c.PostgresPort,
+		username:              c.PostgresUsername,
+		password:              c.PostgresPassword,
+		database:              c.PostgresDatabase,
+		sslMode:               c.PostgresSSLMode,
+		tlsEnabled:            c.PostgresTLSEnabled,
+		tlsCAFile:             c.PostgresTLSCAFile,
+		tlsInsecureSkipVerify: c.PostgresTLSInsecureSkipVerify,
+		dsn:                   c.PostgresDSN,
+	}.effectiveDSN()
+}
+
+type postgresResolved struct {
+	host                  string
+	port                  int
+	username              string
+	password              string
+	database              string
+	sslMode               string
+	tlsEnabled            bool
+	tlsCAFile             string
+	tlsInsecureSkipVerify bool
+	dsn                   string
+}
+
+func (p postgresResolved) effectiveDSN() string {
+	if p.dsn != "" {
+		return p.dsn
+	}
+	if p.host == "" {
+		return ""
+	}
+	port := p.port
+	if port == 0 {
+		port = 5432
+	}
+	sslMode := p.sslMode
+	if sslMode == "" {
+		if p.tlsInsecureSkipVerify {
+			sslMode = "require"
+		} else if p.tlsEnabled || p.tlsCAFile != "" {
+			sslMode = "verify-full"
+		}
+	}
+	u := &url.URL{
+		Scheme: "postgres",
+		Path:   "/" + p.database,
+	}
+	if p.username != "" || p.password != "" {
+		if p.password != "" {
+			u.User = url.UserPassword(p.username, p.password)
+		} else {
+			u.User = url.User(p.username)
+		}
+	}
+	q := url.Values{}
+	if strings.HasPrefix(p.host, "/") {
+		q.Set("host", p.host)
+		q.Set("port", strconv.Itoa(port))
+	} else {
+		u.Host = net.JoinHostPort(p.host, strconv.Itoa(port))
+	}
+	if sslMode != "" {
+		q.Set("sslmode", sslMode)
+	}
+	if p.tlsCAFile != "" {
+		q.Set("sslrootcert", p.tlsCAFile)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (p postgresResolved) validate(isProd bool) error {
+	if p.port < 1 || p.port > 65535 {
+		return fmt.Errorf("postgres port %d out of range [1, 65535]", p.port)
+	}
+	switch p.sslMode {
+	case "", "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		return fmt.Errorf("invalid postgres sslmode %q (want disable|allow|prefer|require|verify-ca|verify-full)", p.sslMode)
+	}
+	if p.sslMode == "disable" && (p.tlsEnabled || p.tlsCAFile != "") {
+		return fmt.Errorf(`postgres.sslmode="disable" conflicts with postgres TLS settings`)
+	}
+	if isProd && p.tlsInsecureSkipVerify {
+		return fmt.Errorf("production forbids NEOPUSH_POSTGRES_TLS_INSECURE_SKIP_VERIFY=true")
+	}
+	if p.dsn == "" {
+		hasOtherSplit := p.username != "" || p.password != "" || p.database != "" ||
+			p.sslMode != "" || p.tlsEnabled || p.tlsCAFile != "" || p.tlsInsecureSkipVerify
+		if p.host == "" && hasOtherSplit {
+			return fmt.Errorf("postgres host (NEOPUSH_POSTGRES_HOST) is required when other postgres settings are configured")
+		}
+		if p.host != "" && p.database == "" {
+			return fmt.Errorf("postgres database (NEOPUSH_POSTGRES_DATABASE) is required when postgres host is configured")
+		}
+	}
+	return nil
+}
+
+func resolvePostgresConfig(fc *fileConfig) (postgresResolved, error) {
+	if fc == nil {
+		fc = &fileConfig{}
+	}
+	envDSN := strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_DSN"))
+	hasEnvSplit := strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_HOST")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_PORT")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_USERNAME")) != "" ||
+		os.Getenv("NEOPUSH_POSTGRES_PASSWORD") != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_DATABASE")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_SSLMODE")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_TLS_ENABLED")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_TLS_CA_FILE")) != "" ||
+		strings.TrimSpace(os.Getenv("NEOPUSH_POSTGRES_TLS_INSECURE_SKIP_VERIFY")) != ""
+
+	if envDSN != "" && hasEnvSplit {
+		return postgresResolved{}, fmt.Errorf("NEOPUSH_POSTGRES_DSN cannot be combined with split NEOPUSH_POSTGRES_* variables")
+	}
+	if envDSN != "" {
+		return postgresResolved{dsn: envDSN, port: 5432}, nil
+	}
+	if !hasEnvSplit && fc.Postgres.DSN != nil && strings.TrimSpace(*fc.Postgres.DSN) != "" {
+		return postgresResolved{dsn: strings.TrimSpace(*fc.Postgres.DSN), port: 5432}, nil
+	}
+
+	pgPort, err := resolveInt64("NEOPUSH_POSTGRES_PORT", fc.Postgres.Port, 5432)
+	if err != nil {
+		return postgresResolved{}, err
+	}
+	pgTLSEnabled, err := resolveBool("NEOPUSH_POSTGRES_TLS_ENABLED", fc.Postgres.TLS.Enabled, false)
+	if err != nil {
+		return postgresResolved{}, err
+	}
+	pgTLSInsecure, err := resolveBool("NEOPUSH_POSTGRES_TLS_INSECURE_SKIP_VERIFY", fc.Postgres.TLS.InsecureSkipVerify, false)
+	if err != nil {
+		return postgresResolved{}, err
+	}
+	return postgresResolved{
+		host:                  resolveString("NEOPUSH_POSTGRES_HOST", fc.Postgres.Host, "", true),
+		port:                  int(pgPort),
+		username:              resolveString("NEOPUSH_POSTGRES_USERNAME", fc.Postgres.Username, "", true),
+		password:              resolveStringUntrimmed("NEOPUSH_POSTGRES_PASSWORD", fc.Postgres.Password),
+		database:              resolveString("NEOPUSH_POSTGRES_DATABASE", fc.Postgres.Database, "", true),
+		sslMode:               strings.ToLower(resolveString("NEOPUSH_POSTGRES_SSLMODE", fc.Postgres.SSLMode, "", true)),
+		tlsEnabled:            pgTLSEnabled,
+		tlsCAFile:             resolveString("NEOPUSH_POSTGRES_TLS_CA_FILE", fc.Postgres.TLS.CAFile, "", true),
+		tlsInsecureSkipVerify: pgTLSInsecure,
+	}, nil
 }
 
 // EffectiveBusDriver resolves BusDriver ("", "auto", "memory", "redis", "kafka") to a concrete driver name.
@@ -202,6 +377,10 @@ func load(fc *fileConfig) (Config, error) {
 		}
 	}
 
+	pg, err := resolvePostgresConfig(fc)
+	if err != nil {
+		return Config{}, err
+	}
 	redisDB, err := resolveInt64("NEOPUSH_REDIS_DB", fc.Redis.DB, 0)
 	if err != nil {
 		return Config{}, err
@@ -234,11 +413,19 @@ func load(fc *fileConfig) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	wsMaxConns, err := resolveInt64("NEOPUSH_WS_MAX_CONNECTIONS", fc.WS.MaxConnections, 0)
+	defaultWSMaxConns := int64(0)
+	if isProd {
+		defaultWSMaxConns = 100000
+	}
+	wsMaxConns, err := resolveInt64("NEOPUSH_WS_MAX_CONNECTIONS", fc.WS.MaxConnections, defaultWSMaxConns)
 	if err != nil {
 		return Config{}, err
 	}
 	wsMaxConnsPerUser, err := resolveInt64("NEOPUSH_WS_MAX_CONNS_PER_USER", fc.WS.MaxConnsPerUser, 16)
+	if err != nil {
+		return Config{}, err
+	}
+	wsMaxConnsPerIP, err := resolveInt64("NEOPUSH_WS_MAX_CONNS_PER_IP", fc.WS.MaxConnsPerIP, 256)
 	if err != nil {
 		return Config{}, err
 	}
@@ -247,6 +434,18 @@ func load(fc *fileConfig) (Config, error) {
 		return Config{}, err
 	}
 	wsUpgradeRPS, err := resolveFloat64("NEOPUSH_WS_UPGRADE_RPS_PER_IP", fc.WS.UpgradeRPSPerIP, 20)
+	if err != nil {
+		return Config{}, err
+	}
+	wsMaxAuthFailures, err := resolveInt64("NEOPUSH_WS_MAX_AUTH_FAILURES_PER_IP", fc.WS.MaxAuthFailuresPerIP, 20)
+	if err != nil {
+		return Config{}, err
+	}
+	wsAuthBlockDuration, err := resolveDuration("NEOPUSH_WS_AUTH_BLOCK_DURATION", fc.WS.AuthBlockDuration, 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	wsMaxFramesPerSec, err := resolveFloat64("NEOPUSH_WS_MAX_FRAMES_PER_SEC", fc.WS.MaxFramesPerSec, 60)
 	if err != nil {
 		return Config{}, err
 	}
@@ -316,64 +515,80 @@ func load(fc *fileConfig) (Config, error) {
 	}
 
 	cfg := Config{
-		Env:                        env,
-		LogFormat:                  strings.ToLower(resolveString("NEOPUSH_LOG_FORMAT", fc.LogFormat, defaultLogFmt, false)),
-		Mode:                       Mode(resolveString("NEOPUSH_MODE", fc.Mode, string(ModeAll), true)),
-		NodeID:                     nodeID,
-		NodeIDAuto:                 nodeIDAuto,
-		GatewayID:                  gwID,
-		HTTPAddr:                   resolveString("NEOPUSH_HTTP_ADDR", fc.Server.HTTPAddr, ":8080", false),
-		AdminAddr:                  resolveString("NEOPUSH_ADMIN_ADDR", fc.Server.AdminAddr, "127.0.0.1:9090", true),
-		AdminToken:                 resolveString("NEOPUSH_ADMIN_TOKEN", fc.Server.AdminToken, "", true),
-		WSAddr:                     resolveString("NEOPUSH_WS_ADDR", fc.Server.WSAddr, ":8081", false),
-		WSAllowedOrigins:           resolveStringSlice("NEOPUSH_WS_ALLOWED_ORIGINS", fc.WS.AllowedOrigins),
-		WSAuthTimeout:              wsAuthTimeout,
-		WSMaxConnections:           wsMaxConns,
-		WSMaxConnsPerUser:          int(wsMaxConnsPerUser),
-		WSMaxPendingAuth:           wsMaxPendingAuth,
-		WSUpgradeRPSPerIP:          wsUpgradeRPS,
-		PostgresDSN:                resolveString("NEOPUSH_POSTGRES_DSN", fc.Postgres.DSN, "", true),
-		RedisAddr:                  redisAddr,
-		RedisMasterName:            resolveString("NEOPUSH_REDIS_MASTER_NAME", fc.Redis.MasterName, "", true),
-		RedisUsername:              resolveString("NEOPUSH_REDIS_USERNAME", fc.Redis.Username, "", true),
-		RedisPassword:              resolveStringUntrimmed("NEOPUSH_REDIS_PASSWORD", fc.Redis.Password),
-		RedisSentinelPassword:      resolveStringUntrimmed("NEOPUSH_REDIS_SENTINEL_PASSWORD", fc.Redis.SentinelPassword),
-		RedisDB:                    int(redisDB),
-		RedisTLSEnabled:            redisTLSEnabled,
-		RedisTLSCAFile:             resolveString("NEOPUSH_REDIS_TLS_CA_FILE", fc.Redis.TLS.CAFile, "", true),
-		RedisTLSInsecureSkipVerify: redisTLSInsecure,
-		BusDriver:                  strings.ToLower(resolveString("NEOPUSH_BUS_DRIVER", fc.Bus.Driver, "", true)),
-		BusMaxPendingLag:           busMaxPendingLag,
-		KafkaBrokers:               resolveStringSlice("NEOPUSH_KAFKA_BROKERS", fc.Kafka.Brokers),
-		KafkaTopicPrefix:           resolveString("NEOPUSH_KAFKA_TOPIC_PREFIX", fc.Kafka.TopicPrefix, "neopush", false),
-		KafkaSASLMechanism:         strings.ToLower(resolveString("NEOPUSH_KAFKA_SASL_MECHANISM", fc.Kafka.SASLMechanism, "", true)),
-		KafkaSASLUsername:          resolveString("NEOPUSH_KAFKA_SASL_USERNAME", fc.Kafka.SASLUsername, "", true),
-		KafkaSASLPassword:          resolveStringUntrimmed("NEOPUSH_KAFKA_SASL_PASSWORD", fc.Kafka.SASLPassword),
-		KafkaTLSEnabled:            kafkaTLSEnabled,
-		KafkaTLSCAFile:             resolveString("NEOPUSH_KAFKA_TLS_CA_FILE", fc.Kafka.TLS.CAFile, "", true),
-		KafkaTLSInsecureSkipVerify: kafkaTLSInsecure,
-		KafkaCompression:           strings.ToLower(resolveString("NEOPUSH_KAFKA_COMPRESSION", fc.Kafka.Compression, "zstd", false)),
-		KafkaAutoCreateTopics:      kafkaAutoCreate,
-		MasterKeyVersion:           resolveString("NEOPUSH_MASTER_KEY_VERSION", fc.Crypto.MasterKeyVersion, "v1", false),
-		MasterKeys:                 make(map[string]string),
-		HeartbeatInterval:          hbInterval,
-		HeartbeatTimeout:           hbTimeout,
-		InflightTimeout:            inflightTimeout,
-		DrainTimeout:               drainTimeout,
-		PartitionAhead:             int(partAhead),
-		RetentionDays:              int(retentionDays),
-		DispatcherConcurrency:      int(dispConc),
-		SchedulerWorkers:           int(schedWorkers),
-		DryRunVendors:              dryRun,
-		AllowCustomVendorEndpoints: allowCustomEndpoints,
-		BootstrapAppKey:            resolveString("NEOPUSH_BOOTSTRAP_APP_KEY", fc.Bootstrap.AppKey, defaultBootstrapKey, true),
-		BootstrapSecret:            resolveString("NEOPUSH_BOOTSTRAP_APP_SECRET", fc.Bootstrap.AppSecret, defaultBootstrapSecret, true),
-		PortalOIDCIssuer:           resolveString("NEOPUSH_PORTAL_OIDC_ISSUER", fc.Portal.OIDC.Issuer, "", true),
-		PortalOIDCClientID:         resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_ID", fc.Portal.OIDC.ClientID, "", true),
-		PortalOIDCClientSecret:     resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_SECRET", fc.Portal.OIDC.ClientSecret, "", true),
-		PortalOIDCRedirectURL:      resolveString("NEOPUSH_PORTAL_OIDC_REDIRECT_URL", fc.Portal.OIDC.RedirectURL, "", true),
-		TLSCertFile:                resolveString("NEOPUSH_TLS_CERT_FILE", fc.Server.TLS.CertFile, "", true),
-		TLSKeyFile:                 resolveString("NEOPUSH_TLS_KEY_FILE", fc.Server.TLS.KeyFile, "", true),
+		Env:                           env,
+		LogFormat:                     strings.ToLower(resolveString("NEOPUSH_LOG_FORMAT", fc.LogFormat, defaultLogFmt, false)),
+		Mode:                          Mode(resolveString("NEOPUSH_MODE", fc.Mode, string(ModeAll), true)),
+		NodeID:                        nodeID,
+		NodeIDAuto:                    nodeIDAuto,
+		GatewayID:                     gwID,
+		HTTPAddr:                      resolveString("NEOPUSH_HTTP_ADDR", fc.Server.HTTPAddr, ":8080", false),
+		AdminAddr:                     resolveString("NEOPUSH_ADMIN_ADDR", fc.Server.AdminAddr, "127.0.0.1:9090", true),
+		AdminToken:                    resolveString("NEOPUSH_ADMIN_TOKEN", fc.Server.AdminToken, "", true),
+		TrustedProxies:                resolveStringSlice("NEOPUSH_TRUSTED_PROXIES", fc.Server.TrustedProxies),
+		WSAddr:                        resolveString("NEOPUSH_WS_ADDR", fc.Server.WSAddr, ":8081", false),
+		WSAllowedOrigins:              resolveStringSlice("NEOPUSH_WS_ALLOWED_ORIGINS", fc.WS.AllowedOrigins),
+		WSAuthTimeout:                 wsAuthTimeout,
+		WSMaxConnections:              wsMaxConns,
+		WSMaxConnsPerUser:             int(wsMaxConnsPerUser),
+		WSMaxConnsPerIP:               int(wsMaxConnsPerIP),
+		WSMaxPendingAuth:              wsMaxPendingAuth,
+		WSUpgradeRPSPerIP:             wsUpgradeRPS,
+		WSMaxAuthFailuresPerIP:        int(wsMaxAuthFailures),
+		WSAuthBlockDuration:           wsAuthBlockDuration,
+		WSMaxFramesPerSec:             wsMaxFramesPerSec,
+		PostgresHost:                  pg.host,
+		PostgresPort:                  pg.port,
+		PostgresUsername:              pg.username,
+		PostgresPassword:              pg.password,
+		PostgresDatabase:              pg.database,
+		PostgresSSLMode:               pg.sslMode,
+		PostgresTLSEnabled:            pg.tlsEnabled,
+		PostgresTLSCAFile:             pg.tlsCAFile,
+		PostgresTLSInsecureSkipVerify: pg.tlsInsecureSkipVerify,
+		PostgresDSN:                   pg.dsn,
+		RedisAddr:                     redisAddr,
+		RedisMasterName:               resolveString("NEOPUSH_REDIS_MASTER_NAME", fc.Redis.MasterName, "", true),
+		RedisUsername:                 resolveString("NEOPUSH_REDIS_USERNAME", fc.Redis.Username, "", true),
+		RedisPassword:                 resolveStringUntrimmed("NEOPUSH_REDIS_PASSWORD", fc.Redis.Password),
+		RedisSentinelPassword:         resolveStringUntrimmed("NEOPUSH_REDIS_SENTINEL_PASSWORD", fc.Redis.SentinelPassword),
+		RedisDB:                       int(redisDB),
+		RedisTLSEnabled:               redisTLSEnabled,
+		RedisTLSCAFile:                resolveString("NEOPUSH_REDIS_TLS_CA_FILE", fc.Redis.TLS.CAFile, "", true),
+		RedisTLSInsecureSkipVerify:    redisTLSInsecure,
+		BusDriver:                     strings.ToLower(resolveString("NEOPUSH_BUS_DRIVER", fc.Bus.Driver, "", true)),
+		BusMaxPendingLag:              busMaxPendingLag,
+		KafkaBrokers:                  resolveStringSlice("NEOPUSH_KAFKA_BROKERS", fc.Kafka.Brokers),
+		KafkaTopicPrefix:              resolveString("NEOPUSH_KAFKA_TOPIC_PREFIX", fc.Kafka.TopicPrefix, "neopush", false),
+		KafkaSASLMechanism:            strings.ToLower(resolveString("NEOPUSH_KAFKA_SASL_MECHANISM", fc.Kafka.SASLMechanism, "", true)),
+		KafkaSASLUsername:             resolveString("NEOPUSH_KAFKA_SASL_USERNAME", fc.Kafka.SASLUsername, "", true),
+		KafkaSASLPassword:             resolveStringUntrimmed("NEOPUSH_KAFKA_SASL_PASSWORD", fc.Kafka.SASLPassword),
+		KafkaTLSEnabled:               kafkaTLSEnabled,
+		KafkaTLSCAFile:                resolveString("NEOPUSH_KAFKA_TLS_CA_FILE", fc.Kafka.TLS.CAFile, "", true),
+		KafkaTLSInsecureSkipVerify:    kafkaTLSInsecure,
+		KafkaCompression:              strings.ToLower(resolveString("NEOPUSH_KAFKA_COMPRESSION", fc.Kafka.Compression, "zstd", false)),
+		KafkaAutoCreateTopics:         kafkaAutoCreate,
+		MasterKeyVersion:              resolveString("NEOPUSH_MASTER_KEY_VERSION", fc.Crypto.MasterKeyVersion, "v1", false),
+		MasterKeys:                    make(map[string]string),
+		HeartbeatInterval:             hbInterval,
+		HeartbeatTimeout:              hbTimeout,
+		InflightTimeout:               inflightTimeout,
+		DrainTimeout:                  drainTimeout,
+		PartitionAhead:                int(partAhead),
+		RetentionDays:                 int(retentionDays),
+		DispatcherConcurrency:         int(dispConc),
+		SchedulerWorkers:              int(schedWorkers),
+		DryRunVendors:                 dryRun,
+		AllowCustomVendorEndpoints:    allowCustomEndpoints,
+		BootstrapAppKey:               resolveString("NEOPUSH_BOOTSTRAP_APP_KEY", fc.Bootstrap.AppKey, defaultBootstrapKey, true),
+		BootstrapSecret:               resolveString("NEOPUSH_BOOTSTRAP_APP_SECRET", fc.Bootstrap.AppSecret, defaultBootstrapSecret, true),
+		PortalOIDCIssuer:              resolveString("NEOPUSH_PORTAL_OIDC_ISSUER", fc.Portal.OIDC.Issuer, "", true),
+		PortalOIDCClientID:            resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_ID", fc.Portal.OIDC.ClientID, "", true),
+		PortalOIDCClientSecret:        resolveString("NEOPUSH_PORTAL_OIDC_CLIENT_SECRET", fc.Portal.OIDC.ClientSecret, "", true),
+		PortalOIDCRedirectURL:         resolveString("NEOPUSH_PORTAL_OIDC_REDIRECT_URL", fc.Portal.OIDC.RedirectURL, "", true),
+		TLSCertFile:                   resolveString("NEOPUSH_TLS_CERT_FILE", fc.Server.TLS.CertFile, "", true),
+		TLSKeyFile:                    resolveString("NEOPUSH_TLS_KEY_FILE", fc.Server.TLS.KeyFile, "", true),
+		AdminTLSCertFile:              resolveString("NEOPUSH_ADMIN_TLS_CERT_FILE", fc.Server.AdminTLS.CertFile, "", true),
+		AdminTLSKeyFile:               resolveString("NEOPUSH_ADMIN_TLS_KEY_FILE", fc.Server.AdminTLS.KeyFile, "", true),
 	}
 
 	if keysSpec := strings.TrimSpace(os.Getenv("NEOPUSH_MASTER_KEYS")); keysSpec != "" {
@@ -441,8 +656,35 @@ func (c Config) Validate() error {
 	if c.DrainTimeout <= 0 {
 		return fmt.Errorf("drain timeout must be positive")
 	}
+	if _, err := netguard.ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("invalid trusted_proxies: %w", err)
+	}
 	if c.WSAuthTimeout < 0 {
 		return fmt.Errorf("NEOPUSH_WS_AUTH_TIMEOUT must not be negative")
+	}
+	if c.WSMaxConnections < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_CONNECTIONS must not be negative")
+	}
+	if c.WSMaxConnsPerUser < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_CONNS_PER_USER must not be negative")
+	}
+	if c.WSMaxConnsPerIP < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_CONNS_PER_IP must not be negative")
+	}
+	if c.WSMaxPendingAuth < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_PENDING_AUTH must not be negative")
+	}
+	if c.WSUpgradeRPSPerIP < 0 {
+		return fmt.Errorf("NEOPUSH_WS_UPGRADE_RPS_PER_IP must not be negative")
+	}
+	if c.WSMaxAuthFailuresPerIP < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_AUTH_FAILURES_PER_IP must not be negative")
+	}
+	if c.WSAuthBlockDuration < 0 {
+		return fmt.Errorf("NEOPUSH_WS_AUTH_BLOCK_DURATION must not be negative")
+	}
+	if c.WSMaxFramesPerSec < 0 {
+		return fmt.Errorf("NEOPUSH_WS_MAX_FRAMES_PER_SEC must not be negative")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.BusDriver)) {
 	case "", "auto", "memory", "redis", "kafka":
@@ -479,13 +721,31 @@ func (c Config) Validate() error {
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		return fmt.Errorf("both NEOPUSH_TLS_CERT_FILE and NEOPUSH_TLS_KEY_FILE must be set together")
 	}
+	if (c.AdminTLSCertFile == "") != (c.AdminTLSKeyFile == "") {
+		return fmt.Errorf("both NEOPUSH_ADMIN_TLS_CERT_FILE and NEOPUSH_ADMIN_TLS_KEY_FILE must be set together")
+	}
+
+	if err := (postgresResolved{
+		host:                  c.PostgresHost,
+		port:                  c.PostgresPort,
+		username:              c.PostgresUsername,
+		password:              c.PostgresPassword,
+		database:              c.PostgresDatabase,
+		sslMode:               c.PostgresSSLMode,
+		tlsEnabled:            c.PostgresTLSEnabled,
+		tlsCAFile:             c.PostgresTLSCAFile,
+		tlsInsecureSkipVerify: c.PostgresTLSInsecureSkipVerify,
+		dsn:                   c.PostgresDSN,
+	}).validate(c.IsProduction()); err != nil {
+		return err
+	}
 
 	if c.IsProduction() {
 		if strings.EqualFold(activeKey, devFallbackMasterKey) {
 			return fmt.Errorf("production forbids the development fallback master key")
 		}
-		if c.PostgresDSN == "" {
-			return fmt.Errorf("production requires NEOPUSH_POSTGRES_DSN")
+		if c.EffectivePostgresDSN() == "" {
+			return fmt.Errorf("production requires PostgreSQL configuration (NEOPUSH_POSTGRES_HOST + NEOPUSH_POSTGRES_DATABASE, or NEOPUSH_POSTGRES_DSN)")
 		}
 		if len(c.RedisAddrs()) == 0 {
 			return fmt.Errorf("production requires NEOPUSH_REDIS_ADDR")
@@ -516,6 +776,14 @@ func (c Config) Validate() error {
 		}
 		if c.BootstrapAppKey != "" || c.BootstrapSecret != "" {
 			return fmt.Errorf("production forbids bootstrap demo app credentials")
+		}
+		for _, origin := range c.WSAllowedOrigins {
+			if strings.TrimSpace(origin) == "*" {
+				return fmt.Errorf("production forbids wildcard '*' in NEOPUSH_WS_ALLOWED_ORIGINS")
+			}
+		}
+		if (c.Mode == ModeAll || c.Mode == ModeGateway) && c.WSMaxConnections <= 0 {
+			return fmt.Errorf("production requires positive NEOPUSH_WS_MAX_CONNECTIONS")
 		}
 	}
 	return nil

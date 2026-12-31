@@ -19,12 +19,13 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 
 ## 目录速查
 
-- `cmd/neopush/`：主入口（`--mode=all|gateway|logic|dispatcher|scheduler`）
+- `cmd/neopush/`：主入口（`--mode=all|gateway|logic|dispatcher|scheduler|admin|portal`，含 `healthcheck` 子命令）
 - `cmd/bench/`：内置 WebSocket 与推送延迟压测工具
 - `pkg/protocol/`：16B 二进制帧编解码、压缩与 Proto3/JSON 消息载荷编解码
 - `pkg/snowflake/`：单调 64 位全局唯一 ID 生成器
 - `api/proto/v1/`：Protobuf 协议定义
-- `internal/config/`：TOML 文件与环境变量配置加载、优先级合并及 AES-256-GCM `KeyRing` 密钥轮换
+- `internal/netguard/`：SSRF 防护安全 HTTP 客户端、`trusted_proxies` 感知的客户端 IP 解析与 URL/DeepLink 校验
+- `internal/config/`：TOML 文件与环境变量配置加载、优先级合并、TLS 1.2+ 配置与 AES-256-GCM `KeyRing` 密钥轮换
 - `internal/storage/`：`Store` 接口、`MemoryStore`、`PostgresStore`，含 `migrations/` 迁移脚本与 `queries/` `sqlc` 查询
 - `internal/router/`：在线路由（内存 + Redis Lua CAS）与设备级单调 ACK 游标
 - `internal/gateway/`：64 分片连接管理器、HS256 JWT 缓存验签、WebSocket 二进制网关与优雅排空
@@ -37,7 +38,7 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 - `internal/server/`：`/v1` REST API、HMAC-SHA256 防重放鉴权中间件与 `/ws` / 管控台挂载
 - `web/`：`//go:embed` 零构建静态管控台
 - `sdk/web|ios|android/`：三端轻量客户端 SDK 与 Service Worker 示例
-- `deploy/`：本地 PostgreSQL 16 + Redis 7 `docker-compose.yml`
+- `deploy/`：基础设施 Compose（`docker-compose.yml`）、拆分构建 Dockerfile（`docker/` + `docker-bake.hcl`）、分组件配置模板（`config/`）、模块化 Compose（`compose/`）与 Kustomize K8s 加固清单（`k8s/`）
 
 ## 常用命令
 

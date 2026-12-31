@@ -7,29 +7,40 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/oatapp/neopush/internal/bus"
+	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/pkg/protocol"
 )
 
 const (
-	maxTopicsPerConn   = 128
-	maxFramesPerSecond = 60
-	maxFrameBurst      = 120
-	maxSyncedTracked   = 1000
-	maxPushTokenLen    = 512
-	maxWebPushSubBytes = 4096
+	maxTopicsPerConn            = 128
+	defaultMaxFramesPerSec      = 60
+	maxSyncedTracked            = 1000
+	maxPushTokenLen             = 512
+	maxWebPushSubBytes          = 4096
+	maxAuthFrameBytes           = 16 * 1024
+	maxTrackedIPs               = 50000
+	maxViolationsPerConn        = 10
+	maxPushAckMsgIDs            = 256
+	defaultMaxConnsPerIP        = 256
+	defaultMaxAuthFailuresPerIP = 20
+	defaultAuthBlockDuration    = 5 * time.Minute
 )
 
-var validVendorRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+var (
+	validVendorRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+	validTopicRe  = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,128}$`)
+)
 
 // ConnectedDeviceInfo carries device, push channel, and environment metadata reported over an
 // authenticated WebSocket session. AppID, UserID, and DeviceID are always server-authoritative.
@@ -86,19 +97,25 @@ type Backend interface {
 
 // Options configures gateway timeouts, heartbeat cadence, origin/connection hardening, and graceful drain behavior.
 type Options struct {
-	GatewayID              string
-	HeartbeatInterval      time.Duration
-	HeartbeatTimeout       time.Duration
-	InflightTimeout        time.Duration
-	DrainTimeout           time.Duration
-	SecretCacheTTL         time.Duration
-	AllowedOrigins         []string
-	AllowAnyOrigin         bool
-	AuthTimeout            time.Duration
-	MaxConnections         int64
-	MaxConnsPerUser        int
-	MaxPendingAuth         int64
-	MaxUpgradesPerIPPerSec float64
+	GatewayID                   string
+	HeartbeatInterval           time.Duration
+	HeartbeatTimeout            time.Duration
+	InflightTimeout             time.Duration
+	DrainTimeout                time.Duration
+	SecretCacheTTL              time.Duration
+	AllowedOrigins              []string
+	AllowAnyOrigin              bool
+	AuthTimeout                 time.Duration
+	MaxConnections              int64
+	MaxConnsPerUser             int
+	MaxConnsPerIP               int
+	MaxPendingAuth              int64
+	MaxUpgradesPerIPPerSec      float64
+	MaxAuthFailuresPerIP        int
+	AuthBlockDuration           time.Duration
+	MaxFramesPerSec             float64
+	TrustedProxies              []netip.Prefix
+	AllowUnsafeWebPushEndpoints bool
 }
 
 type ipBucket struct {
@@ -143,6 +160,9 @@ func (l *ipUpgradeLimiter) allow(ip string, now time.Time) bool {
 	}
 	b, ok := l.buckets[ip]
 	if !ok {
+		if len(l.buckets) >= maxTrackedIPs {
+			return false
+		}
 		l.buckets[ip] = &ipBucket{tokens: l.burst - 1, last: now}
 		return true
 	}
@@ -154,6 +174,102 @@ func (l *ipUpgradeLimiter) allow(ip string, now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+type ipAuthEntry struct {
+	failures     int
+	blockedUntil time.Time
+	lastSeen     time.Time
+}
+
+type ipAuthGuard struct {
+	mu          sync.Mutex
+	maxFailures int
+	blockDur    time.Duration
+	entries     map[string]*ipAuthEntry
+	nextSweep   time.Time
+}
+
+func newIPAuthGuard(maxFailures int, blockDur time.Duration) *ipAuthGuard {
+	if maxFailures <= 0 {
+		return nil
+	}
+	if blockDur <= 0 {
+		blockDur = defaultAuthBlockDuration
+	}
+	return &ipAuthGuard{
+		maxFailures: maxFailures,
+		blockDur:    blockDur,
+		entries:     make(map[string]*ipAuthEntry),
+	}
+}
+
+func (g *ipAuthGuard) sweepLocked(now time.Time) {
+	if now.Before(g.nextSweep) && len(g.entries) <= 10000 {
+		return
+	}
+	cutoff := now.Add(-g.blockDur * 2)
+	for k, e := range g.entries {
+		if e.lastSeen.Before(cutoff) && !e.blockedUntil.After(now) {
+			delete(g.entries, k)
+		}
+	}
+	g.nextSweep = now.Add(time.Minute)
+}
+
+func (g *ipAuthGuard) isBlocked(ip string, now time.Time) (bool, int) {
+	if g == nil || ip == "" {
+		return false, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sweepLocked(now)
+	e, ok := g.entries[ip]
+	if !ok || !e.blockedUntil.After(now) {
+		return false, 0
+	}
+	secs := int(e.blockedUntil.Sub(now).Seconds()) + 1
+	return true, max(secs, 1)
+}
+
+func (g *ipAuthGuard) recordFailure(ip string, now time.Time) {
+	if g == nil || ip == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sweepLocked(now)
+	e, ok := g.entries[ip]
+	if !ok {
+		if len(g.entries) >= maxTrackedIPs {
+			return
+		}
+		e = &ipAuthEntry{}
+		g.entries[ip] = e
+	} else if now.Sub(e.lastSeen) > g.blockDur && !e.blockedUntil.After(now) {
+		e.failures = 0
+	}
+	e.failures++
+	e.lastSeen = now
+	if e.failures >= g.maxFailures {
+		e.blockedUntil = now.Add(g.blockDur)
+	}
+}
+
+func (g *ipAuthGuard) recordSuccess(ip string) {
+	if g == nil || ip == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e, ok := g.entries[ip]
+	if !ok {
+		return
+	}
+	e.failures--
+	if e.failures <= 0 && !e.blockedUntil.After(time.Now()) {
+		delete(g.entries, ip)
+	}
 }
 
 type inflightEntry struct {
@@ -191,19 +307,30 @@ type ClientConn struct {
 	syncedMu sync.Mutex
 	synced   map[int64]int64 // msgID -> taskID for SYNC_RESP delivery ACK accounting
 
-	rlTokens float64
-	rlLast   time.Time
+	rlTokens        float64
+	rlLast          time.Time
+	maxFramesPerSec float64
+	maxFrameBurst   float64
+	violations      int
 }
 
 func (c *ClientConn) allowFrame(now time.Time) bool {
+	rps := c.maxFramesPerSec
+	if rps <= 0 {
+		rps = defaultMaxFramesPerSec
+	}
+	burst := c.maxFrameBurst
+	if burst <= 0 {
+		burst = max(rps*2, 20)
+	}
 	if c.rlLast.IsZero() {
 		c.rlLast = now
-		c.rlTokens = maxFrameBurst - 1
+		c.rlTokens = burst - 1
 		return true
 	}
 	elapsed := now.Sub(c.rlLast).Seconds()
 	c.rlLast = now
-	c.rlTokens = min(float64(maxFrameBurst), c.rlTokens+elapsed*maxFramesPerSecond)
+	c.rlTokens = min(burst, c.rlTokens+elapsed*rps)
 	if c.rlTokens < 1 {
 		return false
 	}
@@ -304,6 +431,9 @@ type Gateway struct {
 	secrets     *SecretCache
 	manager     *ConnManager
 	ipLimiter   *ipUpgradeLimiter
+	authGuard   *ipAuthGuard
+	ipConnsMu   sync.Mutex
+	ipConns     map[string]int
 	connSeq     atomic.Uint64
 	pendingAuth atomic.Int64
 	draining    atomic.Bool
@@ -339,8 +469,20 @@ func New(opts Options, rt router.Router, backend Backend) *Gateway {
 	if opts.MaxConnsPerUser == 0 {
 		opts.MaxConnsPerUser = 16
 	}
+	if opts.MaxConnsPerIP == 0 {
+		opts.MaxConnsPerIP = defaultMaxConnsPerIP
+	}
 	if opts.MaxPendingAuth == 0 {
 		opts.MaxPendingAuth = 2048
+	}
+	if opts.MaxAuthFailuresPerIP == 0 {
+		opts.MaxAuthFailuresPerIP = defaultMaxAuthFailuresPerIP
+	}
+	if opts.AuthBlockDuration <= 0 {
+		opts.AuthBlockDuration = defaultAuthBlockDuration
+	}
+	if opts.MaxFramesPerSec <= 0 {
+		opts.MaxFramesPerSec = defaultMaxFramesPerSec
 	}
 
 	g := &Gateway{
@@ -349,6 +491,8 @@ func New(opts Options, rt router.Router, backend Backend) *Gateway {
 		backend:    backend,
 		manager:    NewConnManager(),
 		ipLimiter:  newIPUpgradeLimiter(opts.MaxUpgradesPerIPPerSec),
+		authGuard:  newIPAuthGuard(opts.MaxAuthFailuresPerIP, opts.AuthBlockDuration),
+		ipConns:    make(map[string]int),
 		fallbackCh: make(chan fallbackJob, 2048),
 	}
 	if msb, ok := backend.(multiSecretBackend); ok {
@@ -539,27 +683,62 @@ func (g *Gateway) scanConnections(ctx context.Context) {
 	})
 }
 
+func (g *Gateway) acquireIPConn(ip string) bool {
+	if g.opts.MaxConnsPerIP <= 0 || ip == "" {
+		return true
+	}
+	g.ipConnsMu.Lock()
+	defer g.ipConnsMu.Unlock()
+	if g.ipConns[ip] >= g.opts.MaxConnsPerIP {
+		return false
+	}
+	g.ipConns[ip]++
+	return true
+}
+
+func (g *Gateway) releaseIPConn(ip string) {
+	if g.opts.MaxConnsPerIP <= 0 || ip == "" {
+		return
+	}
+	g.ipConnsMu.Lock()
+	if n := g.ipConns[ip]; n <= 1 {
+		delete(g.ipConns, ip)
+	} else {
+		g.ipConns[ip] = n - 1
+	}
+	g.ipConnsMu.Unlock()
+}
+
 // ServeHTTP upgrades an HTTP request to a NeoPush WebSocket Binary long connection.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	if g.draining.Load() {
 		http.Error(w, "gateway draining", http.StatusServiceUnavailable)
 		return
 	}
-	if g.ipLimiter != nil {
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
-		}
-		if !g.ipLimiter.allow(ip, time.Now()) {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "upgrade rate limit exceeded", http.StatusTooManyRequests)
-			return
-		}
+	now := time.Now()
+	ip := netguard.ClientIP(r, g.opts.TrustedProxies)
+	if blocked, retryAfter := g.authGuard.isBlocked(ip, now); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+		return
+	}
+	if g.ipLimiter != nil && !g.ipLimiter.allow(ip, now) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "upgrade rate limit exceeded", http.StatusTooManyRequests)
+		return
 	}
 	if g.opts.MaxConnections > 0 && g.manager.Count() >= g.opts.MaxConnections {
 		http.Error(w, "gateway at max connections", http.StatusServiceUnavailable)
 		return
 	}
+	if !g.acquireIPConn(ip) {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "too many connections from ip", http.StatusTooManyRequests)
+		return
+	}
+	defer g.releaseIPConn(ip)
 	if g.opts.MaxPendingAuth > 0 {
 		if cur := g.pendingAuth.Add(1); cur > g.opts.MaxPendingAuth {
 			g.pendingAuth.Add(-1)
@@ -594,14 +773,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.DebugContext(r.Context(), "websocket accept failed", "error", err)
 		return
 	}
-	wsConn.SetReadLimit(int64(protocol.HeaderSize) + 60 + int64(protocol.MaxBodyLen))
+	// Tight pre-auth read limit; raised to MaxBodyLen after AUTH succeeds.
+	wsConn.SetReadLimit(int64(protocol.HeaderSize) + 60 + maxAuthFrameBytes)
 
 	g.wg.Add(1)
 	defer g.wg.Done()
-	g.handleConnection(r.Context(), wsConn, r.UserAgent(), releasePendingAuth)
+	g.handleConnection(r.Context(), wsConn, ip, r.UserAgent(), releasePendingAuth)
 }
 
-func validatePushChannel(vendor, pushToken string, webPushSub json.RawMessage, clearPushToken bool) error {
+func validatePushChannel(vendor, pushToken string, webPushSub json.RawMessage, clearPushToken, allowUnsafeEndpoints bool) error {
 	if clearPushToken {
 		return nil
 	}
@@ -631,6 +811,15 @@ func validatePushChannel(vendor, pushToken string, webPushSub json.RawMessage, c
 		if err := json.Unmarshal(webPushSub, &sub); err != nil || sub.Endpoint == "" || sub.Keys.P256dh == "" || sub.Keys.Auth == "" {
 			return errors.New("web_push_sub requires endpoint, keys.p256dh, and keys.auth")
 		}
+		if allowUnsafeEndpoints {
+			if _, err := netguard.ValidateHTTPOrHTTPSURL(sub.Endpoint); err != nil {
+				return errors.New("web_push_sub endpoint must be a valid http or https url")
+			}
+		} else {
+			if _, err := netguard.ValidateHTTPSURL(sub.Endpoint); err != nil {
+				return errors.New("web_push_sub endpoint must be a public https url")
+			}
+		}
 		return nil
 	}
 	if pushToken == "" {
@@ -639,55 +828,77 @@ func validatePushChannel(vendor, pushToken string, webPushSub json.RawMessage, c
 	return nil
 }
 
-func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn, httpUserAgent string, releasePendingAuth func()) {
+func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn, clientIP, httpUserAgent string, releasePendingAuth func()) {
 	connCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
-	// Step 1: Expect AUTH_REQ within configured AuthTimeout.
+	// Step 1: Expect uncompressed binary AUTH_REQ within configured AuthTimeout.
 	authCtx, authCancel := context.WithTimeout(connCtx, g.opts.AuthTimeout)
 	msgType, raw, err := wsConn.Read(authCtx)
 	authCancel()
 	if err != nil || msgType != websocket.MessageBinary {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "expected binary AUTH_REQ")
 		return
 	}
+	if len(raw) >= protocol.HeaderSize {
+		if hdr, hErr := protocol.DecodeHeader(raw[:protocol.HeaderSize]); hErr == nil && hdr.Compress != protocol.CompressNone {
+			g.authGuard.recordFailure(clientIP, time.Now())
+			_ = wsConn.Close(websocket.StatusPolicyViolation, "compressed AUTH_REQ rejected")
+			return
+		}
+	}
 	frame, err := protocol.DecodeFrame(raw)
-	if err != nil || frame.Header.Cmd != protocol.CmdAuthReq {
+	if err != nil || frame.Header.Cmd != protocol.CmdAuthReq || frame.Header.Compress != protocol.CompressNone {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "invalid AUTH_REQ frame")
 		return
 	}
 
 	var authReq protocol.AuthReq
 	if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &authReq); err != nil {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "malformed auth payload"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "malformed auth payload")
+		return
+	}
+	if authReq.Platform != "" && authReq.Platform != "web" && authReq.Platform != "ios" && authReq.Platform != "android" {
+		g.authGuard.recordFailure(clientIP, time.Now())
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "invalid platform"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "invalid platform")
 		return
 	}
 
 	secrets, err := g.secrets.GetAll(connCtx, authReq.AppID)
 	if err != nil {
-		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unknown app"})
-		_ = wsConn.Close(websocket.StatusPolicyViolation, "unknown app")
+		g.authGuard.recordFailure(clientIP, time.Now())
+		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unauthorized"})
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "unauthorized")
 		return
 	}
 	claims, err := VerifyClientTokenAny(authReq.Token, secrets, time.Now())
 	if err != nil || claims.AppID != authReq.AppID {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "unauthorized"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "unauthorized")
 		return
 	}
 	if claims.DeviceID == "" {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id claim required"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id claim required")
 		return
 	}
 	if authReq.DeviceID != "" && authReq.DeviceID != claims.DeviceID {
+		g.authGuard.recordFailure(clientIP, time.Now())
 		_ = writeImmediateFrame(connCtx, wsConn, frame.Header.Codec, protocol.CmdAuthResp, frame.Header.SeqID, protocol.AuthResp{OK: false, Error: "device_id mismatch"})
 		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_id mismatch")
 		return
 	}
+	g.authGuard.recordSuccess(clientIP)
 	authReq.DeviceID = claims.DeviceID
 	releasePendingAuth()
+	wsConn.SetReadLimit(int64(protocol.HeaderSize) + 60 + int64(protocol.MaxBodyLen))
 
 	connID := fmt.Sprintf("%s-%d", g.opts.GatewayID, g.connSeq.Add(1))
 	ua := authReq.UserAgent
@@ -695,23 +906,29 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		ua = httpUserAgent
 	}
 	cc := &ClientConn{
-		ConnID:    connID,
-		AppID:     claims.AppID,
-		UserID:    claims.UserID,
-		DeviceID:  authReq.DeviceID,
-		Platform:  authReq.Platform,
-		UserAgent: ua,
-		Codec:     frame.Header.Codec,
-		ws:        wsConn,
-		sendCh:    make(chan []byte, 256),
-		closed:    make(chan struct{}),
-		inflight:  make(map[int64]*inflightEntry),
-		synced:    make(map[int64]int64),
+		ConnID:          connID,
+		AppID:           claims.AppID,
+		UserID:          claims.UserID,
+		DeviceID:        authReq.DeviceID,
+		Platform:        authReq.Platform,
+		UserAgent:       ua,
+		Codec:           frame.Header.Codec,
+		ws:              wsConn,
+		sendCh:          make(chan []byte, 256),
+		closed:          make(chan struct{}),
+		inflight:        make(map[int64]*inflightEntry),
+		synced:          make(map[int64]int64),
+		maxFramesPerSec: g.opts.MaxFramesPerSec,
+		maxFrameBurst:   max(g.opts.MaxFramesPerSec*2, 20),
 	}
 	cc.touch()
 
-	// Kick any stale local connection belonging to the exact same (appID, userID, deviceID)
-	// and enforce MaxConnsPerUser across distinct devices.
+	// Kick any stale local connection belonging to the exact same (appID, deviceID)
+	// including anonymous devices, and enforce MaxConnsPerUser across distinct devices.
+	if existing, ok := g.manager.GetByDevice(cc.AppID, cc.DeviceID); ok && existing.ConnID != cc.ConnID {
+		_ = existing.sendFrame(protocol.CmdKick, protocol.QoS0, false, existing.nextSeq(), protocol.KickNotice{Reason: "reconnected_elsewhere"})
+		existing.close(websocket.StatusPolicyViolation, "reconnected_elsewhere")
+	}
 	if cc.UserID != "" {
 		existingConns := g.manager.GetByUser(cc.AppID, cc.UserID)
 		otherDevices := 0
@@ -749,7 +966,7 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 	authVendor := authReq.Vendor
 	authPushToken := authReq.PushToken
 	authWebPushSub := authReq.WebPushSub
-	if err := validatePushChannel(authVendor, authPushToken, authWebPushSub, false); err != nil {
+	if err := validatePushChannel(authVendor, authPushToken, authWebPushSub, false, g.opts.AllowUnsafeWebPushEndpoints); err != nil {
 		slog.WarnContext(connCtx, "ignoring invalid push channel metadata on AUTH_REQ",
 			"app_id", cc.AppID, "device_id", cc.DeviceID, "error", err)
 		authVendor, authPushToken, authWebPushSub = "", "", nil
@@ -835,6 +1052,19 @@ func (g *Gateway) writeLoop(ctx context.Context, cc *ClientConn) {
 	}
 }
 
+func (g *Gateway) recordViolation(cc *ClientConn, code int32, msg string) bool {
+	cc.violations++
+	if cc.violations >= maxViolationsPerConn {
+		_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: code, Message: "protocol violation limit exceeded"})
+		cc.close(websocket.StatusPolicyViolation, "protocol violation limit exceeded")
+		return true
+	}
+	if code != 429 || cc.violations == 1 {
+		_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: code, Message: msg})
+	}
+	return false
+}
+
 func (g *Gateway) readLoop(ctx context.Context, cc *ClientConn) {
 	for {
 		msgType, raw, err := cc.ws.Read(ctx)
@@ -842,33 +1072,48 @@ func (g *Gateway) readLoop(ctx context.Context, cc *ClientConn) {
 			return
 		}
 		if msgType != websocket.MessageBinary {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "binary frame required"})
+			if g.recordViolation(cc, 400, "binary frame required") {
+				return
+			}
 			continue
 		}
 		frame, err := protocol.DecodeFrame(raw)
 		if err != nil {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: err.Error()})
+			if g.recordViolation(cc, 400, "invalid frame") {
+				return
+			}
 			continue
 		}
 		if !cc.allowFrame(time.Now()) {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 429, Message: "rate limit exceeded"})
+			if g.recordViolation(cc, 429, "rate limit exceeded") {
+				return
+			}
 			continue
 		}
 		cc.touch()
-		g.dispatchFrame(ctx, cc, frame)
+		valid, disconnect := g.dispatchFrame(ctx, cc, frame)
+		if disconnect {
+			return
+		}
+		if valid && cc.violations > 0 {
+			cc.violations--
+		}
 	}
 }
 
-func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame protocol.Frame) {
+func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame protocol.Frame) (valid bool, disconnect bool) {
 	switch frame.Header.Cmd {
 	case protocol.CmdPing:
 		_ = cc.sendFrame(protocol.CmdPong, protocol.QoS0, false, frame.Header.SeqID, nil)
+		return true, false
 
 	case protocol.CmdPushAck:
 		var ack protocol.PushAck
 		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &ack); err != nil {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid push_ack", RefSeqID: frame.Header.SeqID})
-			return
+			return false, g.recordViolation(cc, 400, "invalid push_ack")
+		}
+		if len(ack.MsgIDs) > maxPushAckMsgIDs || ack.MaxInboxSeq < 0 {
+			return false, g.recordViolation(cc, 400, "invalid push_ack bounds")
 		}
 		cc.inflightMu.Lock()
 		var ackedEntries []*inflightEntry
@@ -900,16 +1145,19 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		if cc.UserID != "" && ack.MaxInboxSeq > 0 {
 			_, _ = g.router.UpdateDeviceAckSeq(ctx, cc.AppID, cc.UserID, cc.DeviceID, ack.MaxInboxSeq)
 		}
+		return true, false
 
 	case protocol.CmdSyncReq:
 		if cc.UserID == "" {
 			_ = cc.sendFrame(protocol.CmdSyncResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SyncResp{})
-			return
+			return true, false
 		}
 		var req protocol.SyncReq
 		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid sync_req", RefSeqID: frame.Header.SeqID})
-			return
+			return false, g.recordViolation(cc, 400, "invalid sync_req")
+		}
+		if req.LastInboxSeq < 0 {
+			return false, g.recordViolation(cc, 400, "invalid last_inbox_seq")
 		}
 		limit := int(req.Limit)
 		if limit <= 0 || limit > 100 {
@@ -918,7 +1166,7 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		msgs, hasMore, latestSeq, err := g.backend.SyncUserInbox(ctx, cc.AppID, cc.UserID, cc.DeviceID, req.LastInboxSeq, limit)
 		if err != nil {
 			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 500, Message: "sync failed", RefSeqID: frame.Header.SeqID})
-			return
+			return true, false
 		}
 		cc.syncedMu.Lock()
 		for _, m := range msgs {
@@ -933,65 +1181,82 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 			HasMore:        hasMore,
 			LatestInboxSeq: latestSeq,
 		})
+		return true, false
 
 	case protocol.CmdSubReq:
 		var req protocol.SubReq
 		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
 			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "invalid sub_req"})
-			return
+			return false, false
 		}
 		if cc.UserID == "" {
 			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "user_id required for topics"})
-			return
+			return false, false
+		}
+		if len(req.Topics) == 0 || len(req.Topics) > maxTopicsPerConn {
+			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "invalid topics count"})
+			return false, false
+		}
+		for _, t := range req.Topics {
+			if !validTopicRe.MatchString(t) {
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "invalid topic name"})
+				return false, false
+			}
 		}
 		switch req.Action {
 		case "subscribe":
 			if len(cc.TopicsSnapshot())+len(req.Topics) > maxTopicsPerConn {
 				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "topic subscription limit exceeded"})
-				return
+				return false, false
 			}
 			if err := g.backend.SubscribeTopics(ctx, cc.AppID, cc.UserID, req.Topics); err != nil {
-				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: err.Error()})
-				return
+				slog.WarnContext(ctx, "subscribe topics backend failed", "app_id", cc.AppID, "user_id", cc.UserID, "error", err)
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "subscribe failed"})
+				return true, false
 			}
 			for _, t := range req.Topics {
 				g.manager.Subscribe(cc, t)
 			}
 		case "unsubscribe":
 			if err := g.backend.UnsubscribeTopics(ctx, cc.AppID, cc.UserID, req.Topics); err != nil {
-				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: err.Error()})
-				return
+				slog.WarnContext(ctx, "unsubscribe topics backend failed", "app_id", cc.AppID, "user_id", cc.UserID, "error", err)
+				_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "unsubscribe failed"})
+				return true, false
 			}
 			for _, t := range req.Topics {
 				g.manager.Unsubscribe(cc, t)
 			}
 		default:
 			_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: false, Error: "unknown action"})
-			return
+			return false, false
 		}
 		_ = cc.sendFrame(protocol.CmdSubResp, protocol.QoS0, false, frame.Header.SeqID, protocol.SubResp{OK: true})
+		return true, false
 
 	case protocol.CmdReceipt:
 		var report protocol.ReceiptReport
 		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &report); err != nil {
-			_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "invalid receipt", RefSeqID: frame.Header.SeqID})
-			return
+			return false, g.recordViolation(cc, 400, "invalid receipt")
+		}
+		if report.MsgID <= 0 || report.TaskID < 0 || (report.EventType != "displayed" && report.EventType != "clicked") {
+			return false, g.recordViolation(cc, 400, "invalid receipt fields")
 		}
 		g.backend.RecordReceipt(ctx, cc.AppID, cc.UserID, cc.DeviceID, report)
+		return true, false
 
 	case protocol.CmdDeviceUpdateReq:
 		var req protocol.DeviceUpdateReq
 		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
 			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "invalid device_update_req"})
-			return
+			return false, false
 		}
 		if req.Platform != "" && req.Platform != "web" && req.Platform != "ios" && req.Platform != "android" {
 			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "platform must be web, ios, or android"})
-			return
+			return false, false
 		}
-		if err := validatePushChannel(req.Vendor, req.PushToken, req.WebPushSub, req.ClearPushToken); err != nil {
+		if err := validatePushChannel(req.Vendor, req.PushToken, req.WebPushSub, req.ClearPushToken, g.opts.AllowUnsafeWebPushEndpoints); err != nil {
 			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: err.Error()})
-			return
+			return false, false
 		}
 		hasDND := false
 		var dndStart, dndEnd *int16
@@ -1000,11 +1265,11 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		} else if req.DNDStartMin != nil || req.DNDEndMin != nil {
 			if req.DNDStartMin == nil || req.DNDEndMin == nil {
 				_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "both dnd_start_min and dnd_end_min are required"})
-				return
+				return false, false
 			}
 			if *req.DNDStartMin < 0 || *req.DNDStartMin > 1439 || *req.DNDEndMin < 0 || *req.DNDEndMin > 1439 {
 				_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "dnd minutes must be in [0, 1439]"})
-				return
+				return false, false
 			}
 			hasDND = true
 			dndStart = req.DNDStartMin
@@ -1044,12 +1309,13 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 		}); err != nil {
 			slog.WarnContext(ctx, "device_update_req backend failed", "app_id", cc.AppID, "device_id", cc.DeviceID, "error", err)
 			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "update failed"})
-			return
+			return true, false
 		}
 		_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: true})
+		return true, false
 
 	default:
-		_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "unsupported command", RefSeqID: frame.Header.SeqID})
+		return false, g.recordViolation(cc, 400, "unsupported command")
 	}
 }
 

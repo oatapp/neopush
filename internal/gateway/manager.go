@@ -24,12 +24,18 @@ type topicShard struct {
 	topics map[string]map[string]*ClientConn // "appID:topic" -> connID -> conn
 }
 
-// ConnManager maintains sharded in-memory indexes of active connections by conn_id, user_id, and topic.
+type deviceShard struct {
+	mu      sync.RWMutex
+	devices map[string]*ClientConn // "appID:deviceID" -> conn
+}
+
+// ConnManager maintains sharded in-memory indexes of active connections by conn_id, device_id, user_id, and topic.
 type ConnManager struct {
-	connShards  [defaultShardCount]connShard
-	userShards  [defaultShardCount]userShard
-	topicShards [defaultShardCount]topicShard
-	totalConns  atomic.Int64
+	connShards   [defaultShardCount]connShard
+	deviceShards [defaultShardCount]deviceShard
+	userShards   [defaultShardCount]userShard
+	topicShards  [defaultShardCount]topicShard
+	totalConns   atomic.Int64
 }
 
 // NewConnManager creates a sharded ConnManager ready for concurrent use.
@@ -37,6 +43,7 @@ func NewConnManager() *ConnManager {
 	m := &ConnManager{}
 	for i := range defaultShardCount {
 		m.connShards[i].conns = make(map[string]*ClientConn)
+		m.deviceShards[i].devices = make(map[string]*ClientConn)
 		m.userShards[i].users = make(map[string]map[string]*ClientConn)
 		m.topicShards[i].topics = make(map[string]map[string]*ClientConn)
 	}
@@ -47,6 +54,10 @@ func shardIdx(key string) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
 	return h.Sum32() % defaultShardCount
+}
+
+func deviceBucketKey(appID int64, deviceID string) string {
+	return fmt.Sprintf("%d:%s", appID, deviceID)
 }
 
 func userBucketKey(appID int64, userID string) string {
@@ -64,6 +75,14 @@ func (m *ConnManager) Add(conn *ClientConn, topics []string) {
 	cs.conns[conn.ConnID] = conn
 	cs.mu.Unlock()
 	m.totalConns.Add(1)
+
+	if conn.DeviceID != "" {
+		dk := deviceBucketKey(conn.AppID, conn.DeviceID)
+		ds := &m.deviceShards[shardIdx(dk)]
+		ds.mu.Lock()
+		ds.devices[dk] = conn
+		ds.mu.Unlock()
+	}
 
 	if conn.UserID != "" {
 		uk := userBucketKey(conn.AppID, conn.UserID)
@@ -90,6 +109,16 @@ func (m *ConnManager) Remove(conn *ClientConn) {
 	cs.mu.Unlock()
 	if existed {
 		m.totalConns.Add(-1)
+	}
+
+	if conn.DeviceID != "" {
+		dk := deviceBucketKey(conn.AppID, conn.DeviceID)
+		ds := &m.deviceShards[shardIdx(dk)]
+		ds.mu.Lock()
+		if cur := ds.devices[dk]; cur == conn {
+			delete(ds.devices, dk)
+		}
+		ds.mu.Unlock()
 	}
 
 	if conn.UserID != "" {
@@ -144,6 +173,16 @@ func (m *ConnManager) GetByConnID(connID string) (*ClientConn, bool) {
 	cs.mu.RLock()
 	c, ok := cs.conns[connID]
 	cs.mu.RUnlock()
+	return c, ok
+}
+
+// GetByDevice returns the active connection registered for (appID, deviceID), if any.
+func (m *ConnManager) GetByDevice(appID int64, deviceID string) (*ClientConn, bool) {
+	dk := deviceBucketKey(appID, deviceID)
+	ds := &m.deviceShards[shardIdx(dk)]
+	ds.mu.RLock()
+	c, ok := ds.devices[dk]
+	ds.mu.RUnlock()
 	return c, ok
 }
 

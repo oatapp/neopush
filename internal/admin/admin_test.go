@@ -140,4 +140,25 @@ func TestAdminLoginCSRFCreateTenantAppAndAudit(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tenant_count":2`) || !strings.Contains(rec.Body.String(), `"app_count":2`) || !strings.Contains(rec.Body.String(), `"recent_dlq_count":1`) {
 		t.Fatalf("admin overview = %d %s", rec.Code, rec.Body.String())
 	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing security headers on admin response: %v", rec.Header())
+	}
+
+	// Reject non-HTTPS SSO issuer_url on tenant creation.
+	badSSOReq := httptest.NewRequest(http.MethodPost, "/admin/v1/tenants", bytes.NewBufferString(`{"slug":"bad-sso","name":"Bad","sso_config":{"issuer_url":"http://insecure.example","client_id":"cid"}}`))
+	badSSOReq.AddCookie(cookie)
+	badSSOReq.Header.Set("X-CSRF-Token", loginResp.CSRFToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badSSOReq)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("insecure SSO tenant create = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Nonexistent admin login still returns 401 cleanly (dummy PBKDF2 timing equalizer).
+	badLogin := httptest.NewRequest(http.MethodPost, "/admin/v1/auth/login", strings.NewReader(`{"username":"nobody","password":"wrong-password-123"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badLogin)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown admin login = %d, want 401", rec.Code)
+	}
 }

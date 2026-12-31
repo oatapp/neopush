@@ -50,6 +50,7 @@ message PushMessage {
   map<string, string> extra = 9;
   int64 created_at_ms = 10;
   int64 expire_at_ms = 11;
+  string source = 12; // Origin of the push (e.g. "api", "web")
 }
 
 // PushAck confirms one or more delivered messages and advances the device ACK cursor.

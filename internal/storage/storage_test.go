@@ -161,12 +161,38 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEmbeddedMigrations failed: %v", err)
 	}
-	if len(migs) < 4 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 || migs[3].Version != 4 {
+	if len(migs) < 5 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 || migs[3].Version != 4 || migs[4].Version != 5 {
 		t.Fatalf("unexpected embedded migrations: %+v", migs)
 	}
 	want, err := ExpectedSchemaVersion()
-	if err != nil || want != 4 {
-		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (4, nil)", want, err)
+	if err != nil || want != 5 {
+		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (5, nil)", want, err)
+	}
+}
+
+func TestMemoryStorePushTaskSourceFilter(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := NewMemoryStore()
+	_, err := st.CreatePushTask(ctx, PushTask{
+		TaskID: 1, AppID: 10, TargetType: "user", TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"api-task"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreatePushTask default: %v", err)
+	}
+	_, err = st.CreatePushTask(ctx, PushTask{
+		TaskID: 2, AppID: 10, TargetType: "user", Source: "web", TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"web-task"}`),
+	})
+	if err != nil {
+		t.Fatalf("CreatePushTask web: %v", err)
+	}
+	apiPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: "api"}, "", 10)
+	if err != nil || len(apiPage.Items) != 1 || apiPage.Items[0].TaskID != 1 || apiPage.Items[0].Source != "api" {
+		t.Fatalf("source=api page = (%+v, %v)", apiPage, err)
+	}
+	webPage, err := st.ListPushTasksPage(ctx, 10, TaskListFilter{Source: "web"}, "", 10)
+	if err != nil || len(webPage.Items) != 1 || webPage.Items[0].TaskID != 2 || webPage.Items[0].Source != "web" {
+		t.Fatalf("source=web page = (%+v, %v)", webPage, err)
 	}
 }
 

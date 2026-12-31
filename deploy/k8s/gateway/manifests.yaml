@@ -1,0 +1,177 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neopush-gateway
+  namespace: neopush
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neopush-gateway-config
+  namespace: neopush
+data:
+  gateway.toml: |
+    env = "production"
+    log_format = "json"
+    mode = "gateway"
+    node_id = "auto"
+
+    [server]
+    http_addr = ":8080"
+    admin_addr = ":9090"
+    admin_token = ""
+    drain_timeout = "30s"
+    # TLS is terminated at Nginx/Ingress; direct gateway TLS is optional and not required.
+    trusted_proxies = []
+
+    [ws]
+    allowed_origins = []
+    auth_timeout = "5s"
+    max_connections = 100000
+    max_conns_per_user = 16
+    max_conns_per_ip = 256
+    max_pending_auth = 2048
+    upgrade_rps_per_ip = 20.0
+    max_auth_failures_per_ip = 20
+    auth_block_duration = "5m"
+    max_frames_per_sec = 60.0
+    heartbeat_interval = "30s"
+    heartbeat_timeout = "90s"
+    inflight_timeout = "5s"
+
+    [bus]
+    driver = "auto"
+    max_pending_lag = 200000
+
+    [dispatcher]
+    dry_run_vendors = false
+    allow_custom_vendor_endpoints = false
+
+    [bootstrap]
+    app_key = ""
+    app_secret = ""
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neopush-gateway
+  namespace: neopush
+spec:
+  serviceName: neopush-gateway
+  replicas: 2
+  selector:
+    matchLabels:
+      app: neopush-gateway
+  template:
+    metadata:
+      labels:
+        app: neopush-gateway
+    spec:
+      serviceAccountName: neopush-gateway
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ghcr.io/oatapp/neopush-gateway:latest
+          args: ["--mode=gateway", "--config=/etc/neopush/gateway.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: ws, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef:
+                name: neopush-gateway-secrets
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
+            - name: NEOPUSH_GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: config
+              mountPath: /etc/neopush/gateway.toml
+              subPath: gateway.toml
+              readOnly: true
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "2Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            initialDelaySeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: neopush-gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-gateway
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector:
+    app: neopush-gateway
+  ports:
+    - { name: ws, port: 8080, targetPort: 8080 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-gateway-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: neopush-gateway
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-gateway-netpol
+  namespace: neopush
+spec:
+  podSelector:
+    matchLabels:
+      app: neopush-gateway
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - { protocol: TCP, port: 9090 }
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }
+        - { protocol: TCP, port: 9092 }
+        - { protocol: TCP, port: 9093 }

@@ -536,6 +536,7 @@
       if (r.key.trim()) extra[r.key.trim()] = r.value;
     });
     const req = {
+      source: "web",
       target_type: c.targetType,
       payload: {
         title: c.title,
@@ -670,7 +671,7 @@
             return (
               `<button type="button" class="list-row" data-inspect-task="${esc(task.task_id)}">` +
               `<div class="row-between w-full"><span class="text-xs font-medium truncate">${esc(p.title || task.template_code || t("static.overview.taskDefault"))}</span>${UI.statusBadge(task.status)}</div>` +
-              `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · QoS ${esc(task.qos)}</span></div>` +
+              `<div class="row-between w-full text-11 text-muted mono"><span>#${esc(task.task_id)}</span><span>${esc(task.target_type)} · ${esc(task.source || "api")} · QoS ${esc(task.qos)}</span></div>` +
               "</button>"
             );
           }).join("") +
@@ -706,7 +707,7 @@
       return (
         `<tr class="row-clickable" tabindex="0" data-inspect-task="${esc(task.task_id)}">` +
         `<td><div class="font-medium">${esc(p.title || task.template_code || t("static.campaigns.taskDefault"))}</div><div class="mono text-11 text-muted tabular-nums">${esc(task.task_id)}</div></td>` +
-        `<td class="mono text-11 text-muted">${esc(task.target_type)}</td>` +
+        `<td class="mono text-11 text-muted"><div>${esc(task.target_type)}</div><div class="text-11 text-muted">${esc(task.source || "api")}</div></td>` +
         `<td class="tabular-nums text-muted">QoS ${esc(task.qos)}</td>` +
         `<td>${UI.statusBadge(task.status)}</td>` +
         `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(task.created_at))}</td>` +
@@ -1043,18 +1044,19 @@
           `<div class="table-toolbar"><span class="card-title">${esc(t("static.receipts.capturedTitle"))}</span>` +
           (state.capturedEvents.length ? `<button type="button" id="btn-clear-captured" class="shadcn-btn-ghost btn-xs">${esc(t("common.clear"))}</button>` : "") +
           "</div>" +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("static.receipts.colMsgId"))}</th><th>${esc(t("static.receipts.colTaskId"))}</th><th>${esc(t("common.event"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.inspect"))}</th></tr></thead><tbody>` +
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("static.receipts.colMsgId"))}</th><th>${esc(t("static.receipts.colTaskId"))}</th><th>${esc(t("common.event"))}</th><th>${esc(t("common.source"))}</th><th>${esc(t("common.device"))}</th><th>${esc(t("common.time"))}</th><th class="text-right">${esc(t("common.inspect"))}</th></tr></thead><tbody>` +
           (state.capturedEvents.length
             ? state.capturedEvents.map((ev, i) => (
                 `<tr class="row-clickable" tabindex="0" data-cap-json="${i}">` +
                 `<td class="mono text-11">${esc(ev.msg_id)}</td>` +
                 `<td class="mono text-11">${esc(ev.task_id)}</td>` +
                 `<td>${UI.statusBadge("delivered")}</td>` +
+                `<td class="mono text-11 text-muted">${esc(ev.payload?.source || "—")}</td>` +
                 `<td class="mono text-11">${esc(ev.device_id)}</td>` +
                 `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(ev.timestamp))}</td>` +
                 `<td class="text-right"><button type="button" class="shadcn-btn-ghost btn-xs" data-cap-json="${i}">${esc(t("common.json"))}</button></td></tr>`
               )).join("")
-            : `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({ title: t("static.receipts.emptyCaptured") })}</td></tr>`) +
+            : `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({ title: t("static.receipts.emptyCaptured") })}</td></tr>`) +
           "</tbody></table></div></div></div>"
         : '<div class="card-grid-2">' +
           '<div class="shadcn-card card-pad stack-md">' +
@@ -1323,7 +1325,7 @@
           const title = document.getElementById("qt-title").value;
           const body = document.getElementById("qt-body").value;
           state.quickTest = { targetType: tt, target: tg, title, body, lastResult: null };
-          const req = { target_type: tt, payload: { title, body } };
+          const req = { source: "web", target_type: tt, payload: { title, body } };
           if (tt === "user") req.user_ids = [tg];
           if (tt === "device") req.device_ids = [tg];
           if (tt === "topic") req.topic = tg;

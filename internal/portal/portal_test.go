@@ -114,12 +114,12 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 		t.Fatalf("portal cancel task = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Enriched task list includes payload and target_expr.
+	// 5. Enriched task list includes payload, target_expr, and authoritative source="web".
 	reqTasks := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks", nil)
 	reqTasks.AddCookie(cookie)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, reqTasks)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"payload"`) || !strings.Contains(rec.Body.String(), `"target_expr"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"payload"`) || !strings.Contains(rec.Body.String(), `"target_expr"`) || !strings.Contains(rec.Body.String(), `"source":"web"`) {
 		t.Fatalf("portal list tasks = %d body=%s", rec.Code, rec.Body.String())
 	}
 

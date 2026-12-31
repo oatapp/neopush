@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: neopush-postgres
+    environment:
+      POSTGRES_USER: neopush
+      POSTGRES_PASSWORD: neopush_dev_password
+      POSTGRES_DB: neopush
+      TZ: UTC
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - neopush_pg_data:/var/lib/postgresql/data
+      - ../../internal/storage/migrations/000001_init_schema.up.sql:/docker-entrypoint-initdb.d/000001_init_schema.up.sql:ro
+    networks:
+      - neopush-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neopush -d neopush"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: neopush-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - neopush_redis_data:/data
+    networks:
+      - neopush-internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Optional Kafka broker (KRaft single-node dev mode):
+  # docker compose -f deploy/docker-compose.yml --profile kafka up -d
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: neopush-kafka
+    profiles: ["kafka"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "127.0.0.1:9092:9092"
+    networks:
+      - neopush-internal
+
+networks:
+  neopush-edge:
+    driver: bridge
+  neopush-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  neopush_pg_data:
+  neopush_redis_data:

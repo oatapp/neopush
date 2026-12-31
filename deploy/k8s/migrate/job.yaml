@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neopush-migrate
+  namespace: neopush
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neopush-migrate-config
+  namespace: neopush
+data:
+  migrate.toml: |
+    [postgres]
+    host = ""
+    port = 5432
+    username = ""
+    password = ""
+    database = ""
+    sslmode = ""
+
+    [postgres.tls]
+    enabled = false
+    ca_file = ""
+    insecure_skip_verify = false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: neopush-migrate
+  namespace: neopush
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: neopush-migrate
+    spec:
+      serviceAccountName: neopush-migrate
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/oatapp/neopush-migrate:latest
+          args: ["up", "--config=/etc/neopush/migrate.toml"]
+          envFrom:
+            - secretRef:
+                name: neopush-migrate-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/neopush/migrate.toml
+              subPath: migrate.toml
+              readOnly: true
+          resources:
+            requests: { cpu: "100m", memory: "64Mi" }
+            limits: { cpu: "500m", memory: "256Mi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: neopush-migrate-config
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-migrate-netpol
+  namespace: neopush
+spec:
+  podSelector:
+    matchLabels:
+      app: neopush-migrate
+  policyTypes: ["Egress"]
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }

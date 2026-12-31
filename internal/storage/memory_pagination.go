@@ -204,6 +204,7 @@ func (m *MemoryStore) ListPushTasksPage(_ context.Context, appID int64, filter T
 		return TaskPage{}, err
 	}
 	q := strings.ToLower(strings.TrimSpace(filter.Search))
+	srcFilter := strings.ToLower(strings.TrimSpace(filter.Source))
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -216,8 +217,12 @@ func (m *MemoryStore) ListPushTasksPage(_ context.Context, appID int64, filter T
 		if filter.Status != nil && t.Status != *filter.Status {
 			continue
 		}
+		if srcFilter != "" && strings.ToLower(t.Source) != srcFilter {
+			continue
+		}
 		if q != "" && !(containsCI(strconv.FormatInt(t.TaskID, 10), q) ||
 			containsCI(t.TargetType, q) ||
+			containsCI(t.Source, q) ||
 			containsCI(t.BizMsgID, q) ||
 			containsCI(t.TemplateCode, q) ||
 			containsCI(extractPayloadTitle(t.Payload), q)) {

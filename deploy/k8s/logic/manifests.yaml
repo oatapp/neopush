@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neopush-logic
+  namespace: neopush
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neopush-logic-config
+  namespace: neopush
+data:
+  logic.toml: |
+    env = "production"
+    log_format = "json"
+    mode = "logic"
+    node_id = "auto"
+
+    [server]
+    http_addr = ":8080"
+    admin_addr = ":9090"
+    admin_token = ""
+    drain_timeout = "20s"
+    trusted_proxies = []
+
+    [bus]
+    driver = "auto"
+    max_pending_lag = 200000
+
+    [dispatcher]
+    dry_run_vendors = false
+    allow_custom_vendor_endpoints = false
+
+    [bootstrap]
+    app_key = ""
+    app_secret = ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-logic
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: neopush-logic
+  template:
+    metadata:
+      labels:
+        app: neopush-logic
+    spec:
+      serviceAccountName: neopush-logic
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: logic
+          image: ghcr.io/oatapp/neopush-logic:latest
+          args: ["--mode=logic", "--config=/etc/neopush/logic.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef:
+                name: neopush-logic-secrets
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
+            - name: NEOPUSH_GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: config
+              mountPath: /etc/neopush/logic.toml
+              subPath: logic.toml
+              readOnly: true
+          resources:
+            requests: { cpu: "200m", memory: "256Mi" }
+            limits: { cpu: "2", memory: "1Gi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            initialDelaySeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: neopush-logic-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-logic
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector:
+    app: neopush-logic
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-logic-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: neopush-logic
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-logic-netpol
+  namespace: neopush
+spec:
+  podSelector:
+    matchLabels:
+      app: neopush-logic
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - { protocol: TCP, port: 9090 }
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }
+        - { protocol: TCP, port: 9092 }
+        - { protocol: TCP, port: 9093 }

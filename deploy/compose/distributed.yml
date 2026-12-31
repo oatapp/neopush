@@ -1,0 +1,11 @@
+# Full distributed NeoPush stack composed from per-component definitions.
+# Usage: docker compose -f deploy/compose/distributed.yml up -d --build
+include:
+  - infra.yml
+  - migrate.yml
+  - logic.yml
+  - gateway.yml
+  - dispatcher.yml
+  - scheduler.yml
+  - admin.yml
+  - portal.yml

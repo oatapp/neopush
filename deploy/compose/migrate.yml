@@ -1,0 +1,24 @@
+services:
+  migrate:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/migrate.Dockerfile
+    command: ["up", "--config=/etc/neopush/migrate.toml"]
+    volumes:
+      - ../config/migrate.toml:/etc/neopush/migrate.toml:ro
+    environment:
+      NEOPUSH_POSTGRES_HOST: ${NEOPUSH_POSTGRES_HOST:-postgres}
+      NEOPUSH_POSTGRES_PORT: ${NEOPUSH_POSTGRES_PORT:-5432}
+      NEOPUSH_POSTGRES_USERNAME: ${NEOPUSH_POSTGRES_USERNAME:-neopush}
+      NEOPUSH_POSTGRES_PASSWORD: ${NEOPUSH_POSTGRES_PASSWORD:-neopush_dev_password}
+      NEOPUSH_POSTGRES_DATABASE: ${NEOPUSH_POSTGRES_DATABASE:-neopush}
+      NEOPUSH_POSTGRES_SSLMODE: ${NEOPUSH_POSTGRES_SSLMODE:-disable}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    networks:
+      - neopush-internal
+    depends_on:
+      postgres:
+        condition: service_healthy

@@ -2,11 +2,11 @@
 
 Platform administrators manage the NeoPush cluster through the **Admin Dashboard** (`http://<NEOPUSH_ADMIN_ADDR>/admin/`) and the `/admin/v1/*` API, both served strictly on `NEOPUSH_ADMIN_ADDR`.
 
-> **Network isolation:** Never expose `NEOPUSH_ADMIN_ADDR` to the public internet. Bind it to `127.0.0.1`, a private VPC interface, or protect it via VPN/internal bastion.
+> **Network isolation:** Never expose `NEOPUSH_ADMIN_ADDR` to the public internet. Bind it to `127.0.0.1`, a private VPC interface, or protect it via VPN/internal bastion. To terminate TLS 1.2+ directly on the admin listener, set `NEOPUSH_ADMIN_TLS_CERT_FILE` and `NEOPUSH_ADMIN_TLS_KEY_FILE` (or `[server.admin_tls]` in TOML).
 
 ## Signing in & CSRF requirements
 
-Admin authentication uses local username/password credentials (PBKDF2-SHA256) with brute-force throttling (**5 failures / 15 minutes** per IP and per username) and isolated server-side sessions stored under the `admin` namespace (`np_admin_sid` HttpOnly cookie, **30 min idle / 8 hr absolute TTL**).
+Admin authentication uses local username/password credentials (PBKDF2-SHA256) with timing-equalized verification for unknown/disabled accounts, brute-force throttling (**5 failures / 15 minutes** per trusted client IP and per username, returning `Retry-After: 60` on lockout), and isolated server-side sessions stored under the `admin` namespace (`np_admin_sid` HttpOnly cookie scoped to `/admin`, **30 min idle / 8 hr absolute TTL**).
 
 When scripting against `/admin/v1/*`, save the session cookie and pass the returned `csrf_token` in the `X-CSRF-Token` header on every state-changing request (`POST`, `PUT`, `DELETE`):
 
@@ -34,7 +34,7 @@ Every application belongs to a **Tenant** (tenant ID `1`, slug `default`, is see
 
 ### Create a tenant (with optional dedicated OIDC SSO)
 
-If `sso_config` is omitted, users of that tenant authenticate using the platform-default `NEOPUSH_PORTAL_OIDC_*` provider. Supplying `sso_config` encrypts it with AES-256-GCM so the tenant can use its own identity provider:
+If `sso_config` is omitted, users of that tenant authenticate using the platform-default `NEOPUSH_PORTAL_OIDC_*` provider. Supplying `sso_config` validates `issuer_url` (HTTPS required outside unsafe dev overrides) and `client_id`, then encrypts it with AES-256-GCM so the tenant can use its own identity provider:
 
 ```bash
 curl -sS -b /tmp/admin.cookies -X POST http://127.0.0.1:9090/admin/v1/tenants \
@@ -56,7 +56,7 @@ curl -sS -b /tmp/admin.cookies -X POST http://127.0.0.1:9090/admin/v1/tenants \
 ### List, update, suspend, or reactivate a tenant
 
 - `GET /admin/v1/tenants` — lists tenants (`has_sso_config` boolean; credentials are never returned).
-- `PUT /admin/v1/tenants/{tenant_id}` — update `name`, rotate `sso_config`, or suspend/reactivate via `status` (`0` = suspended, `1` = active). Suspended tenants are immediately blocked from Tenant Portal access.
+- `PUT /admin/v1/tenants/{tenant_id}` — update `name`, rotate `sso_config`, or suspend/reactivate via `status` (`0` = suspended, `1` = active; other values are rejected). Suspended tenants are immediately blocked from Tenant Portal access.
 
 ```bash
 curl -sS -b /tmp/admin.cookies -X PUT http://127.0.0.1:9090/admin/v1/tenants/<tenant_id> \
@@ -111,7 +111,7 @@ NeoPush encrypts `app_secret_enc`, `vendor_configs_enc`, `webhook_secret_enc`, a
 
 ## Cluster overview, partition health & audit logs
 
-- `GET /admin/v1/overview` returns `active_connections`, `tenant_count`, `app_count`, process-wide `funnel_totals`, `recent_dlq_count` (recent webhook dead letters), and `partition_health` (checks whether `user_inbox` or `delivery_logs` DEFAULT catch-all partitions are non-empty, which indicates daily partitions are missing).
+- `GET /admin/v1/overview` returns `active_connections`, `tenant_count`, `app_count`, process-wide `funnel_totals`, `recent_dlq_count` (recent webhook dead letters), and `partition_health` (checks whether `user_inbox`, `delivery_logs`, or `audit_logs` DEFAULT catch-all partitions are non-empty, which indicates daily partitions are missing; the scheduler also emits alerts on non-empty `audit_logs` default partitions).
 - `GET /admin/v1/audit-logs` returns the latest 100 audit records across platform admins and tenant users (actor, IP, action, tenant/app ID, target, diff).
 - `GET /admin/v1/webhooks/dlq[?app_id=<id>&limit=50]` lists persisted dead-lettered webhook deliveries.
 - `POST /admin/v1/webhooks/dlq/{id}/replay` executes a fresh signed POST for a dead-lettered webhook and deletes the DLQ row on 2xx success (recorded in audit logs as `webhook.dlq.replay`).

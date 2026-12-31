@@ -7,7 +7,7 @@ make build
 ./bin/neopush --mode=all --http-addr=:8080
 ```
 
-In non-production mode without `NEOPUSH_POSTGRES_DSN` or `NEOPUSH_REDIS_ADDR`, NeoPush starts with in-memory storage, router, bus, nonce store, QPS limiter, and session store, with vendor DryRun enabled (`NEOPUSH_DRY_RUN_VENDORS=true`).
+In non-production mode without `NEOPUSH_POSTGRES_HOST` (or `NEOPUSH_POSTGRES_DSN`) or `NEOPUSH_REDIS_ADDR`, NeoPush starts with in-memory storage, router, bus, nonce store, QPS limiter, and session store, with vendor DryRun enabled (`NEOPUSH_DRY_RUN_VENDORS=true`).
 
 - **Bootstrapped demo application:**
   - `app_key`: `demo_app_key`
@@ -21,21 +21,34 @@ NeoPush requires **PostgreSQL 16** and **Redis 7** in production.
 ### Step 1: Start PostgreSQL & Redis (or full distributed stack)
 
 ```bash
-# Infrastructure only
+# Infrastructure only (uses deploy/docker-compose.yml -> deploy/compose/infra.yml)
 make docker-up
 
-# Or launch the full role-split Docker Compose topology
-docker compose -f deploy/docker-compose.yml --profile distributed up --build
+# Or launch the full role-split Docker Compose topology (deploy/compose/distributed.yml)
+make docker-up-distributed
+
+# Build individual distroless non-root component images (or `docker buildx bake -f deploy/docker-bake.hcl`)
+make docker-build
 ```
 
-Kubernetes base manifests are available in [deploy/k8s/neopush.yaml](../../deploy/k8s/neopush.yaml), and the multi-stage container build is defined in [Dockerfile](../../Dockerfile).
+Per-component deployment assets are organized under:
+
+- [deploy/docker/](../../deploy/docker/) & [deploy/docker-bake.hcl](../../deploy/docker-bake.hcl) — per-component distroless Dockerfiles (`gateway`, `logic`, `dispatcher`, `scheduler`, `admin`, `portal`, `migrate`; root [Dockerfile](../../Dockerfile) builds `all`)
+- [deploy/config/](../../deploy/config/) — per-component TOML configs (`gateway.toml`, `logic.toml`, `dispatcher.toml`, `scheduler.toml`, `admin.toml`, `portal.toml`, `migrate.toml`)
+- [deploy/compose/](../../deploy/compose/) — modular Compose files (`infra.yml`, `migrate.yml`, `gateway.yml`, `logic.yml`, `dispatcher.yml`, `scheduler.yml`, `admin.yml`, `portal.yml`, `distributed.yml`)
+- [deploy/k8s/](../../deploy/k8s/) — Kustomize-ready hardened manifests (`base/`, `migrate/`, and per-component directories with PSS `restricted`, default-deny Ingress/Egress `NetworkPolicy`, dedicated Secrets, and inline ConfigMaps; apply `deploy/k8s/migrate` Job explicitly before rolling out workloads)
 
 ### Step 2: Apply database migrations
 
 Production mode (`NEOPUSH_ENV=production`) does **not** auto-migrate on startup; it verifies the schema version and exits if migrations are pending.
 
 ```bash
-export NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable"
+export NEOPUSH_POSTGRES_HOST="127.0.0.1"
+export NEOPUSH_POSTGRES_PORT=5432
+export NEOPUSH_POSTGRES_USERNAME="neopush"
+export NEOPUSH_POSTGRES_PASSWORD="neopush_dev_password"
+export NEOPUSH_POSTGRES_DATABASE="neopush"
+export NEOPUSH_POSTGRES_SSLMODE="disable"
 
 ./bin/neopush migrate up
 ./bin/neopush migrate status
@@ -44,7 +57,12 @@ export NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5
 ### Step 3: Bootstrap the first platform administrator
 
 ```bash
-NEOPUSH_POSTGRES_DSN="postgres://neopush:neopush_dev_password@127.0.0.1:5432/neopush?sslmode=disable" \
+NEOPUSH_POSTGRES_HOST="127.0.0.1" \
+NEOPUSH_POSTGRES_PORT=5432 \
+NEOPUSH_POSTGRES_USERNAME="neopush" \
+NEOPUSH_POSTGRES_PASSWORD="neopush_dev_password" \
+NEOPUSH_POSTGRES_DATABASE="neopush" \
+NEOPUSH_POSTGRES_SSLMODE="disable" \
 ./bin/neopush admin create-user \
   --username=admin \
   --password="replace-with-strong-password" \
@@ -60,7 +78,12 @@ NEOPUSH_ENV=production \
 NEOPUSH_NODE_ID=auto \
 NEOPUSH_GATEWAY_ID=gw-prod-1 \
 NEOPUSH_DRY_RUN_VENDORS=false \
-NEOPUSH_POSTGRES_DSN="postgres://neopush:<password>@pg.internal:5432/neopush?sslmode=verify-full" \
+NEOPUSH_POSTGRES_HOST="pg.internal" \
+NEOPUSH_POSTGRES_PORT=5432 \
+NEOPUSH_POSTGRES_USERNAME="neopush" \
+NEOPUSH_POSTGRES_PASSWORD="<password>" \
+NEOPUSH_POSTGRES_DATABASE="neopush" \
+NEOPUSH_POSTGRES_SSLMODE="verify-full" \
 NEOPUSH_REDIS_ADDR="redis.internal:6379" \
 NEOPUSH_REDIS_TLS_ENABLED=true \
 NEOPUSH_MASTER_KEY="<64-hex-char-32-byte-aes-256-key>" \
@@ -107,7 +130,7 @@ NEOPUSH_CONFIG=/etc/neopush/config.toml ./bin/neopush
 - **Precedence (highest to lowest):** CLI flags (`--mode`, `--http-addr`, `--admin-addr`) → `NEOPUSH_*` environment variables → TOML file → built-in defaults.
 - **Strict validation:** Unknown/misspelled TOML keys are rejected at startup. Durations must be quoted strings (e.g. `"30s"`, `"5m"`), not bare integers. All production safety checks apply identically whether values come from TOML or environment variables.
 - **Mutual exclusion:** Specify either `redis.addr` or `redis.addrs` (not both), and either `crypto.master_key` or `[crypto.master_keys]` (not both).
-- **Subcommands (`migrate` / `admin create-user`):** Resolve the PostgreSQL DSN from `NEOPUSH_POSTGRES_DSN` if set, otherwise from `postgres.dsn` in the TOML file.
+- **Subcommands (`migrate` / `admin create-user`):** Resolve PostgreSQL connection settings from `NEOPUSH_POSTGRES_*` env vars (or legacy `NEOPUSH_POSTGRES_DSN`), falling back to `[postgres]` in the TOML file.
 
 ## Key environment variables
 
@@ -123,7 +146,17 @@ Parsed and validated in [internal/config/config.go](../../internal/config/config
 | `NEOPUSH_HTTP_ADDR` | `:8080` | Public listener (also `--http-addr`) |
 | `NEOPUSH_ADMIN_ADDR` | `127.0.0.1:9090` | Internal admin & `/metrics` listener (also `--admin-addr`) |
 | `NEOPUSH_ADMIN_TOKEN` | _(empty)_ | Interim `Bearer` routes in non-production only; **forbidden** in prod |
-| `NEOPUSH_POSTGRES_DSN` | _(empty)_ | **Required** in prod (use `sslmode=verify-full`) |
+| `NEOPUSH_TRUSTED_PROXIES` | _(empty)_ | Comma-separated proxy IPs/CIDRs trusted for `X-Forwarded-For` / `X-Real-IP` (`[server] trusted_proxies`) |
+| `NEOPUSH_POSTGRES_HOST` | _(empty)_ | **Required** in prod (host, IP, or Unix socket path starting with `/`) |
+| `NEOPUSH_POSTGRES_PORT` | `5432` | PostgreSQL port (`1–65535`) |
+| `NEOPUSH_POSTGRES_USERNAME` | _(empty)_ | Optional PostgreSQL username |
+| `NEOPUSH_POSTGRES_PASSWORD` | _(empty)_ | Optional PostgreSQL password (preserves whitespace) |
+| `NEOPUSH_POSTGRES_DATABASE` | _(empty)_ | **Required** when `NEOPUSH_POSTGRES_HOST` is set |
+| `NEOPUSH_POSTGRES_SSLMODE` | _(empty)_ | `disable` \| `allow` \| `prefer` \| `require` \| `verify-ca` \| `verify-full` (use `verify-full` in prod) |
+| `NEOPUSH_POSTGRES_TLS_ENABLED` | `false` | Defaults `sslmode` to `verify-full` when `NEOPUSH_POSTGRES_SSLMODE` is empty |
+| `NEOPUSH_POSTGRES_TLS_CA_FILE` | _(empty)_ | Optional custom CA PEM file (`sslrootcert`); defaults `sslmode` to `verify-full` if unset |
+| `NEOPUSH_POSTGRES_TLS_INSECURE_SKIP_VERIFY` | `false` | **Forbidden** (`true`) in prod |
+| `NEOPUSH_POSTGRES_DSN` | _(empty)_ | Optional legacy single-URI alternative (mutually exclusive with split `NEOPUSH_POSTGRES_*` vars) |
 | `NEOPUSH_REDIS_ADDR` | _(empty)_ | **Required** in prod; comma-separated for Sentinel or Cluster |
 | `NEOPUSH_REDIS_MASTER_NAME` | _(empty)_ | Redis Sentinel master name (enables Sentinel failover) |
 | `NEOPUSH_REDIS_USERNAME` | _(empty)_ | Optional Redis ACL username |
@@ -144,12 +177,16 @@ Parsed and validated in [internal/config/config.go](../../internal/config/config
 | `NEOPUSH_KAFKA_TLS_INSECURE_SKIP_VERIFY` | `false` | **Forbidden** (`true`) in prod |
 | `NEOPUSH_KAFKA_COMPRESSION` | `zstd` | `none` \| `zstd` \| `lz4` \| `snappy` \| `gzip` |
 | `NEOPUSH_KAFKA_AUTO_CREATE_TOPICS` | `true` (`false` in prod) | Allow automatic topic creation on brokers |
-| `NEOPUSH_WS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated allowed browser WebSocket origins (empty allows same-origin + native clients) |
+| `NEOPUSH_WS_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated allowed browser WebSocket origins (wildcard `*` **forbidden** in prod; empty allows same-origin + native clients) |
 | `NEOPUSH_WS_AUTH_TIMEOUT` | `5s` | Deadline for initial binary `AUTH_REQ` frame |
-| `NEOPUSH_WS_MAX_CONNECTIONS` | `0` | Per-gateway active connection cap (`0` = unlimited) |
+| `NEOPUSH_WS_MAX_CONNECTIONS` | `0` (`100000` in prod) | Per-gateway active connection cap (must be `> 0` in prod for `all`/`gateway`) |
 | `NEOPUSH_WS_MAX_CONNS_PER_USER` | `16` | Max concurrent device connections per `(app, user)` |
+| `NEOPUSH_WS_MAX_CONNS_PER_IP` | `256` | Max concurrent active & pending connections per client IP |
 | `NEOPUSH_WS_MAX_PENDING_AUTH` | `2048` | Cap on unauthenticated in-flight WebSocket handshakes |
 | `NEOPUSH_WS_UPGRADE_RPS_PER_IP` | `20` | Per-IP WebSocket upgrade rate limit (requests/sec) |
+| `NEOPUSH_WS_MAX_AUTH_FAILURES_PER_IP` | `20` | Auth failures per IP before temporary lockout |
+| `NEOPUSH_WS_AUTH_BLOCK_DURATION` | `5m` | Duration an IP remains blocked after exceeding auth failure limit |
+| `NEOPUSH_WS_MAX_FRAMES_PER_SEC` | `60` | Sustained per-connection inbound WebSocket frame rate limit |
 | `NEOPUSH_MASTER_KEY` | dev fallback (**forbidden** in prod) | Single 32-byte hex key for AES-256-GCM encryption |
 | `NEOPUSH_MASTER_KEYS` | _(empty)_ | Multi-version keyring: `v1=<hex>,v2=<hex>` (takes precedence over `NEOPUSH_MASTER_KEY`) |
 | `NEOPUSH_MASTER_KEY_VERSION` | `v1` | Active key version used for new encryptions and key rotation |
@@ -168,7 +205,8 @@ Parsed and validated in [internal/config/config.go](../../internal/config/config
 | `NEOPUSH_PORTAL_OIDC_CLIENT_ID` | _(empty)_ | Platform-default OIDC client ID |
 | `NEOPUSH_PORTAL_OIDC_CLIENT_SECRET` | _(empty)_ | Platform-default OIDC client secret |
 | `NEOPUSH_PORTAL_OIDC_REDIRECT_URL` | _(empty)_ | Callback URL ending in `/portal/v1/auth/callback` |
-| `NEOPUSH_TLS_CERT_FILE` / `NEOPUSH_TLS_KEY_FILE` | _(empty)_ | Must be set together if terminating TLS directly (otherwise terminate TLS at your LB/Ingress) |
+| `NEOPUSH_TLS_CERT_FILE` / `NEOPUSH_TLS_KEY_FILE` | _(empty)_ | Optional (must be set together). Not required when running behind Nginx/LB/Ingress; only needed when exposing the gateway/server directly to public traffic |
+| `NEOPUSH_ADMIN_TLS_CERT_FILE` / `NEOPUSH_ADMIN_TLS_KEY_FILE` | _(empty)_ | Must be set together to terminate TLS 1.2+ directly on `NEOPUSH_ADMIN_ADDR` (`[server.admin_tls]`) |
 
 ---
 

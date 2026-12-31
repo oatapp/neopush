@@ -13,16 +13,39 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/redis/go-redis/v9"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	maxNonceCacheSize   = 100000
+)
+
+var (
+	validAppKeyRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
+	validNonceRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+)
+
+func isHexString(s string) bool {
+	if len(s)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
 
 type ctxKeyApp struct{}
 
@@ -90,6 +113,9 @@ func (n *NonceCache) CheckAndMark(_ context.Context, key string, now time.Time) 
 	if exp, exists := n.entries[key]; exists && exp.After(now) {
 		return false, nil
 	}
+	if len(n.entries) >= maxNonceCacheSize {
+		return false, fmt.Errorf("server: nonce cache capacity reached")
+	}
 	n.entries[key] = now.Add(n.window)
 	return true, nil
 }
@@ -143,13 +169,25 @@ func (s *Server) requireHMACAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "missing HMAC auth headers (X-App-Key, X-Timestamp, X-Nonce, X-Signature)")
 			return
 		}
+		if len(appKey) > 128 || strings.ContainsAny(appKey, " \t\r\n:") || !validNonceRe.MatchString(nonce) || len(sig) != 64 || !isHexString(sig) {
+			writeJSONError(w, http.StatusUnauthorized, "malformed HMAC auth headers")
+			return
+		}
+		now := time.Now()
+		clientIP := netguard.ClientIP(r, s.trustedProxies)
+		if s.authThrottler != nil {
+			if err := s.authThrottler.Check("hmac:"+clientIP, now); err != nil {
+				w.Header().Set("Retry-After", "60")
+				writeJSONError(w, http.StatusTooManyRequests, "too many authentication failures")
+				return
+			}
+		}
 
 		tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
 		if err != nil {
 			writeJSONError(w, http.StatusUnauthorized, "invalid X-Timestamp")
 			return
 		}
-		now := time.Now()
 		skew := now.Sub(time.Unix(tsUnix, 0))
 		if skew < -5*time.Minute || skew > 5*time.Minute {
 			writeJSONError(w, http.StatusUnauthorized, "timestamp outside replay window")
@@ -169,6 +207,9 @@ func (s *Server) requireHMACAuth(next http.HandlerFunc) http.HandlerFunc {
 
 		app, secrets, err := s.engine.GetAppByKeyWithSecrets(r.Context(), appKey)
 		if err != nil {
+			if s.authThrottler != nil {
+				s.authThrottler.RecordFailure("hmac:"+clientIP, now)
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unknown or disabled app_key")
 			return
 		}
@@ -182,8 +223,14 @@ func (s *Server) requireHMACAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		if !matched {
+			if s.authThrottler != nil {
+				s.authThrottler.RecordFailure("hmac:"+clientIP, now)
+			}
 			writeJSONError(w, http.StatusUnauthorized, "invalid signature")
 			return
+		}
+		if s.authThrottler != nil {
+			s.authThrottler.Reset("hmac:" + clientIP)
 		}
 		fresh, err := s.nonces.CheckAndMark(r.Context(), appKey+":"+nonce, now)
 		if err != nil {

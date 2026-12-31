@@ -50,6 +50,7 @@ type VendorPushEnvelopePayload struct {
 	DeepLink     string            `json:"deep_link,omitempty"`
 	ImageURL     string            `json:"image_url,omitempty"`
 	TTLSec       int               `json:"ttl_sec"`
+	Source       string            `json:"source,omitempty"`
 	Extra        map[string]string `json:"extra,omitempty"`
 	MarkFallback bool              `json:"mark_fallback,omitempty"`
 }
@@ -450,7 +451,7 @@ func (e *Engine) RunDispatcherWorkers(ctx context.Context, concurrency int) {
 			PushToken:  job.PushToken,
 			WebPushSub: job.WebPushSub,
 		}
-		if ok := e.sendVendor(c, app, creds, dev, job.TaskID, job.MsgID, job.Title, job.Body, job.CollapseKey, job.DeepLink, job.ImageURL, job.TTLSec, job.Extra); ok && job.MarkFallback {
+		if ok := e.sendVendor(c, app, creds, dev, job.TaskID, job.MsgID, job.Title, job.Body, job.CollapseKey, job.DeepLink, job.ImageURL, job.TTLSec, job.Source, job.Extra); ok && job.MarkFallback {
 			since := e.nowFunc().UTC().Add(-e.maxTTL)
 			_ = e.store.MarkInboxFallbackDevice(c, job.AppID, job.MsgID, job.DeviceID, since)
 		}

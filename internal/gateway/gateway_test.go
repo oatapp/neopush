@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -552,4 +553,198 @@ func TestConnManagerForEachAndInflightCount(t *testing.T) {
 	if got := c1.inflightCount.Load(); got != 0 {
 		t.Fatalf("inflightCount after flush = %d, want 0", got)
 	}
+}
+
+func TestGatewaySecurityHardening(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("jwt claim bounds nbf iat ttl", func(t *testing.T) {
+		t.Parallel()
+		secret := []byte("0123456789abcdef0123456789abcdef")
+		now := time.Now()
+		// Future nbf rejected.
+		tokNbf, _ := SignClientToken(ClientClaims{
+			AppID: 1, UserID: "u1", DeviceID: "d1",
+			Iat: now.Unix(), Nbf: now.Add(5 * time.Minute).Unix(), Exp: now.Add(time.Hour).Unix(),
+		}, secret)
+		if _, err := VerifyClientToken(tokNbf, secret, now); err == nil {
+			t.Fatalf("expected future nbf token rejected")
+		}
+		// Future iat rejected.
+		tokIat, _ := SignClientToken(ClientClaims{
+			AppID: 1, UserID: "u1", DeviceID: "d1",
+			Iat: now.Add(5 * time.Minute).Unix(), Exp: now.Add(time.Hour).Unix(),
+		}, secret)
+		if _, err := VerifyClientToken(tokIat, secret, now); err == nil {
+			t.Fatalf("expected future iat token rejected")
+		}
+		// Excessive TTL rejected.
+		tokTTL, _ := SignClientToken(ClientClaims{
+			AppID: 1, UserID: "u1", DeviceID: "d1",
+			Iat: now.Unix(), Exp: now.Add(30 * 24 * time.Hour).Unix(),
+		}, secret)
+		if _, err := VerifyClientToken(tokTTL, secret, now); err == nil {
+			t.Fatalf("expected excessive TTL token rejected")
+		}
+		// Control char in device_id rejected.
+		tokCtrl, _ := SignClientToken(ClientClaims{
+			AppID: 1, UserID: "u1", DeviceID: "d1\nbad",
+			Iat: now.Unix(), Exp: now.Add(time.Hour).Unix(),
+		}, secret)
+		if _, err := VerifyClientToken(tokCtrl, secret, now); err == nil {
+			t.Fatalf("expected control char in device_id rejected")
+		}
+	})
+
+	t.Run("per-ip conn cap anonymous and auth failure lockout", func(t *testing.T) {
+		t.Parallel()
+		rt := router.NewMemoryRouter()
+		be := newStubBackend()
+		gw := New(Options{
+			GatewayID:              "gw-sec",
+			HeartbeatInterval:      2 * time.Second,
+			HeartbeatTimeout:       6 * time.Second,
+			DrainTimeout:           200 * time.Millisecond,
+			MaxConnsPerIP:          2,
+			MaxAuthFailuresPerIP:   2,
+			AuthBlockDuration:      time.Minute,
+			MaxUpgradesPerIPPerSec: 0,
+			TrustedProxies:         []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		}, rt, be)
+		gw.Start(ctx)
+		defer gw.Shutdown(ctx)
+
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		// Anonymous connections share MaxConnsPerIP=2 on spoofed-free peer IP.
+		c1, r1 := dialAndAuth(t, wsURL, 1, "", "anon-1", be.secret)
+		defer c1.CloseNow()
+		c2, r2 := dialAndAuth(t, wsURL, 1, "", "anon-2", be.secret)
+		defer c2.CloseNow()
+		if !r1.OK || !r2.OK {
+			t.Fatalf("expected anonymous conns OK, got %+v %+v", r1, r2)
+		}
+		if _, resp3, err := websocket.Dial(ctx, wsURL, nil); err == nil {
+			t.Fatalf("expected 3rd conn from same IP rejected")
+		} else if resp3 != nil && resp3.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("3rd conn status = %d, want 429", resp3.StatusCode)
+		}
+
+		// Auth failure lockout using trusted proxy X-Forwarded-For isolates IP 198.51.100.7.
+		badHdr := http.Header{"X-Forwarded-For": {"198.51.100.7"}}
+		for range 2 {
+			bc, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: badHdr})
+			if err != nil {
+				t.Fatalf("dial for bad auth failed: %v", err)
+			}
+			// Send compressed AUTH_REQ (must be rejected pre-auth and count as failure).
+			authBody, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{
+				AppID: 99999, Token: "bad.tok.sig", DeviceID: "dx", Platform: "web",
+			})
+			raw, _ := protocol.EncodeFrame(protocol.Frame{
+				Header: protocol.Header{Cmd: protocol.CmdAuthReq, Compress: protocol.CompressLZ4, SeqID: 1},
+				Body:   authBody,
+			})
+			_ = bc.Write(ctx, websocket.MessageBinary, raw)
+			_, _, _ = bc.Read(ctx)
+			_ = bc.CloseNow()
+		}
+		if _, respBlocked, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: badHdr}); err == nil {
+			t.Fatalf("expected blocked IP rejected before WS upgrade")
+		} else if respBlocked != nil && respBlocked.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("blocked IP status = %d, want 429", respBlocked.StatusCode)
+		}
+	})
+
+	t.Run("unknown app returns generic unauthorized error and invalid platform rejected", func(t *testing.T) {
+		t.Parallel()
+		rt := router.NewMemoryRouter()
+		be := newStubBackend()
+		gw := New(Options{GatewayID: "gw-err", MaxUpgradesPerIPPerSec: 0}, rt, be)
+		gw.Start(ctx)
+		defer gw.Shutdown(ctx)
+
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ws, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer ws.CloseNow()
+		body, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.AuthReq{
+			AppID: 99999, Token: "a.b.c", DeviceID: "d1", Platform: "web",
+		})
+		raw, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdAuthReq, SeqID: 1}, Body: body})
+		_ = ws.Write(ctx, websocket.MessageBinary, raw)
+		_, respBytes, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read resp: %v", err)
+		}
+		rf, _ := protocol.DecodeFrame(respBytes)
+		var ar protocol.AuthResp
+		_ = protocol.UnmarshalPayload(rf.Header.Codec, rf.Body, &ar)
+		if ar.OK || ar.Error != "unauthorized" {
+			t.Fatalf("expected generic unauthorized error, got %+v", ar)
+		}
+	})
+
+	t.Run("violation strike counter disconnects abusive client and validates topics/ack", func(t *testing.T) {
+		t.Parallel()
+		rt := router.NewMemoryRouter()
+		be := newStubBackend()
+		gw := New(Options{
+			GatewayID:              "gw-strike",
+			MaxUpgradesPerIPPerSec: 0,
+			MaxFramesPerSec:        1000,
+		}, rt, be)
+		gw.Start(ctx)
+		defer gw.Shutdown(ctx)
+
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ws, ar := dialAndAuth(t, wsURL, 1, "u1", "d-abuse", be.secret)
+		defer ws.CloseNow()
+		if !ar.OK {
+			t.Fatalf("auth failed: %+v", ar)
+		}
+
+		// Invalid topic name rejected cleanly.
+		subBody, _ := protocol.MarshalPayload(protocol.CodecProto, protocol.SubReq{Action: "subscribe", Topics: []string{"bad topic!"}})
+		subRaw, _ := protocol.EncodeFrame(protocol.Frame{Header: protocol.Header{Cmd: protocol.CmdSubReq, SeqID: 2}, Body: subBody})
+		_ = ws.Write(ctx, websocket.MessageBinary, subRaw)
+		_, srBytes, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read SubResp: %v", err)
+		}
+		srf, _ := protocol.DecodeFrame(srBytes)
+		var sr protocol.SubResp
+		_ = protocol.UnmarshalPayload(srf.Header.Codec, srf.Body, &sr)
+		if sr.OK {
+			t.Fatalf("expected invalid topic rejected")
+		}
+
+		// Send repeated invalid text frames until strike limit closes the socket.
+		closedByServer := false
+		for range maxViolationsPerConn + 2 {
+			if err := ws.Write(ctx, websocket.MessageText, []byte("not-binary")); err != nil {
+				closedByServer = true
+				break
+			}
+			_, _, err := ws.Read(ctx)
+			if err != nil {
+				closedByServer = true
+				break
+			}
+		}
+		if !closedByServer {
+			t.Fatalf("expected abusive connection to be closed after violation limit")
+		}
+	})
 }

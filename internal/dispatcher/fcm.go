@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 )
 
 const defaultGoogleTokenURL = "https://oauth2.googleapis.com/token"
+
+var validVendorIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 
 type cachedOAuthToken struct {
 	token     string
@@ -96,6 +99,9 @@ func (f *FCMProvider) Send(ctx context.Context, req Request) (Result, error) {
 	if projectID == "" || (!hasOAuth && cfg.AccessToken == "") {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: f.Name(), Code: "missing_config", Message: "fcm config incomplete"}
 	}
+	if !validVendorIDRe.MatchString(projectID) {
+		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: f.Name(), Code: "invalid_config", Message: "fcm project_id contains invalid characters"}
+	}
 	if req.PushToken == "" {
 		return Result{}, &DispatchError{Kind: ErrKindInvalidToken, Vendor: f.Name(), Code: "empty_token", Message: "fcm push_token is empty"}
 	}
@@ -105,7 +111,7 @@ func (f *FCMProvider) Send(ctx context.Context, req Request) (Result, error) {
 		return Result{}, &DispatchError{Kind: ErrKindFatal, Vendor: f.Name(), Code: "custom_endpoint_forbidden", Message: "custom vendor endpoint override is disabled"}
 	}
 	if endpoint == "" {
-		endpoint = fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", projectID)
+		endpoint = fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", url.PathEscape(projectID))
 	}
 
 	accessToken := cfg.AccessToken
@@ -123,7 +129,7 @@ func (f *FCMProvider) Send(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
-	data := make(map[string]string, len(req.Extra)+3)
+	data := make(map[string]string, len(req.Extra)+4)
 	for k, v := range req.Extra {
 		data[k] = v
 	}
@@ -131,6 +137,9 @@ func (f *FCMProvider) Send(ctx context.Context, req Request) (Result, error) {
 	data["task_id"] = strconv.FormatInt(req.TaskID, 10)
 	if req.DeepLink != "" {
 		data["deep_link"] = req.DeepLink
+	}
+	if req.Source != "" {
+		data["source"] = req.Source
 	}
 
 	androidCfg := map[string]any{"priority": "HIGH"}
@@ -265,6 +274,13 @@ func (f *FCMProvider) getOrMintAccessToken(ctx context.Context, cacheKey, client
 	}
 
 	f.mu.Lock()
+	if len(f.tokens) > 1000 {
+		for k, v := range f.tokens {
+			if !v.expiresAt.After(now) {
+				delete(f.tokens, k)
+			}
+		}
+	}
 	f.tokens[cacheKey] = cachedOAuthToken{token: tokResp.AccessToken, expiresAt: now.Add(ttl)}
 	f.mu.Unlock()
 	return tokResp.AccessToken, nil

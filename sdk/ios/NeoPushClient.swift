@@ -108,6 +108,7 @@ public final class NeoPushClient: NSObject {
         public let deep_link: String?
         public let image_url: String?
         public let extra: [String: String]?
+        public let source: String?
     }
 
     public struct DeviceUpdateError: Error {

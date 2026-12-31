@@ -228,6 +228,7 @@ type PushMessage struct {
 	Extra       map[string]string `json:"extra,omitempty"`
 	CreatedAtMS int64             `json:"created_at_ms"`
 	ExpireAtMS  int64             `json:"expire_at_ms"`
+	Source      string            `json:"source,omitempty"`
 }
 
 // MarshalJSON encodes MsgID and TaskID as JSON strings to preserve 64-bit precision in JS clients.
@@ -244,6 +245,7 @@ func (m PushMessage) MarshalJSON() ([]byte, error) {
 		Extra       map[string]string `json:"extra,omitempty"`
 		CreatedAtMS int64             `json:"created_at_ms"`
 		ExpireAtMS  int64             `json:"expire_at_ms"`
+		Source      string            `json:"source,omitempty"`
 	}
 	return json.Marshal(wire{
 		MsgID:       flexInt64(m.MsgID),
@@ -257,6 +259,7 @@ func (m PushMessage) MarshalJSON() ([]byte, error) {
 		Extra:       m.Extra,
 		CreatedAtMS: m.CreatedAtMS,
 		ExpireAtMS:  m.ExpireAtMS,
+		Source:      m.Source,
 	})
 }
 
@@ -274,6 +277,7 @@ func (m *PushMessage) UnmarshalJSON(data []byte) error {
 		Extra       map[string]string `json:"extra,omitempty"`
 		CreatedAtMS int64             `json:"created_at_ms"`
 		ExpireAtMS  int64             `json:"expire_at_ms"`
+		Source      string            `json:"source,omitempty"`
 	}
 	var w wire
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -290,6 +294,7 @@ func (m *PushMessage) UnmarshalJSON(data []byte) error {
 	m.Extra = w.Extra
 	m.CreatedAtMS = w.CreatedAtMS
 	m.ExpireAtMS = w.ExpireAtMS
+	m.Source = w.Source
 	return nil
 }
 
@@ -639,6 +644,7 @@ func appendPushMessage(b []byte, m PushMessage) []byte {
 	b = appendStringMap(b, 9, m.Extra)
 	b = appendInt64(b, 10, m.CreatedAtMS)
 	b = appendInt64(b, 11, m.ExpireAtMS)
+	b = appendString(b, 12, m.Source)
 	return b
 }
 
@@ -1097,6 +1103,10 @@ func unmarshalPushMessage(raw []byte, m *PushMessage) error {
 		case 11:
 			v, err := consumeVarint(typ, val)
 			m.ExpireAtMS = int64(v)
+			return err
+		case 12:
+			s, err := consumeString(typ, val)
+			m.Source = s
 			return err
 		}
 		return nil

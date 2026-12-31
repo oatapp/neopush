@@ -1,0 +1,166 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: neopush-portal
+  namespace: neopush
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: neopush-portal-config
+  namespace: neopush
+data:
+  portal.toml: |
+    env = "production"
+    log_format = "json"
+    mode = "portal"
+    node_id = "auto"
+
+    [server]
+    http_addr = ":8080"
+    admin_addr = ":9090"
+    admin_token = ""
+    drain_timeout = "20s"
+    trusted_proxies = []
+
+    [bus]
+    driver = "auto"
+    max_pending_lag = 200000
+
+    [dispatcher]
+    dry_run_vendors = false
+    allow_custom_vendor_endpoints = false
+
+    [bootstrap]
+    app_key = ""
+    app_secret = ""
+
+    [portal.oidc]
+    issuer = ""
+    client_id = ""
+    client_secret = ""
+    redirect_url = ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neopush-portal
+  namespace: neopush
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: neopush-portal
+  template:
+    metadata:
+      labels:
+        app: neopush-portal
+    spec:
+      serviceAccountName: neopush-portal
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal
+          image: ghcr.io/oatapp/neopush-portal:latest
+          args: ["--mode=portal", "--config=/etc/neopush/portal.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          envFrom:
+            - secretRef:
+                name: neopush-portal-secrets
+          env:
+            - { name: NEOPUSH_ENV, value: "production" }
+            - { name: NEOPUSH_NODE_ID, value: "auto" }
+            - name: NEOPUSH_GATEWAY_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: config
+              mountPath: /etc/neopush/portal.toml
+              subPath: portal.toml
+              readOnly: true
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits: { cpu: "1", memory: "512Mi" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            initialDelaySeconds: 5
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            initialDelaySeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: neopush-portal-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neopush-portal
+  namespace: neopush
+spec:
+  type: ClusterIP
+  selector:
+    app: neopush-portal
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: neopush-portal-pdb
+  namespace: neopush
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: neopush-portal
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neopush-portal-netpol
+  namespace: neopush
+spec:
+  podSelector:
+    matchLabels:
+      app: neopush-portal
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - { protocol: TCP, port: 9090 }
+  egress:
+    - ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 6379 }
+        - { protocol: TCP, port: 9092 }
+        - { protocol: TCP, port: 9093 }
+        - { protocol: TCP, port: 443 }

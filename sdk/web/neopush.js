@@ -24,6 +24,7 @@
  * @property {Record<string, string>} [extra]
  * @property {number} created_at_ms
  * @property {number} expire_at_ms
+ * @property {string} [source]
  */
 
 /**

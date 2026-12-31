@@ -9,8 +9,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -31,9 +31,12 @@ const (
 	maxAdminBody = 1 << 20
 )
 
-// Options configures Admin Dashboard security and optional secret-cache invalidation callbacks.
+// Options configures Admin Dashboard security, proxy trust, and optional secret-cache invalidation callbacks.
 type Options struct {
 	SecureCookies      bool
+	EnableHSTS         bool
+	AllowUnsafeURLs    bool
+	TrustedProxies     []netip.Prefix
 	OnInvalidateSecret func(appID int64)
 }
 
@@ -81,9 +84,19 @@ func New(
 	return s
 }
 
-// Handler returns the Admin Dashboard HTTP handler.
+// Handler returns the Admin Dashboard HTTP handler with security headers applied.
 func (s *Service) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		if s.opts.EnableHSTS {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Service) registerRoutes() {
@@ -161,18 +174,27 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	ip := clientIP(r)
+	ip := clientIP(r, s.opts.TrustedProxies)
 	if err := s.throttler.Check("ip:"+ip, now); err != nil {
+		w.Header().Set("Retry-After", "60")
 		writeJSONError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
 	if err := s.throttler.Check("user:"+req.Username, now); err != nil {
+		w.Header().Set("Retry-After", "60")
 		writeJSONError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
 
 	user, err := s.store.GetAdminUserByUsername(r.Context(), req.Username)
-	if err != nil || user.Status != 1 || !authn.VerifyPassword(req.Password, user.PasswordHash) {
+	if err != nil || user.Status != 1 {
+		authn.DummyVerifyPassword(req.Password)
+		s.throttler.RecordFailure("ip:"+ip, now)
+		s.throttler.RecordFailure("user:"+req.Username, now)
+		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	if !authn.VerifyPassword(req.Password, user.PasswordHash) {
 		s.throttler.RecordFailure("ip:"+ip, now)
 		s.throttler.RecordFailure("user:"+req.Username, now)
 		writeJSONError(w, http.StatusUnauthorized, "invalid username or password")
@@ -195,7 +217,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.UpdateAdminLastLogin(r.Context(), user.AdminID, now)
 	s.recordAudit(r, user.AdminID, "admin.login", 0, 0, user.Username, nil)
 
-	authn.SetSessionCookie(w, authn.AdminCookieName, sess.ID, int(adminAbsTTL.Seconds()), s.opts.SecureCookies)
+	authn.SetSessionCookieWithPath(w, authn.AdminCookieName, sess.ID, "/admin", int(adminAbsTTL.Seconds()), s.opts.SecureCookies)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"admin_id":   strconv.FormatInt(user.AdminID, 10),
 		"username":   user.Username,
@@ -207,7 +229,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	p, _ := authz.AdminFromContext(r.Context())
 	_ = s.sessions.Delete(r.Context(), authn.NamespaceAdmin, p.SessionID)
-	authn.ClearSessionCookie(w, authn.AdminCookieName, s.opts.SecureCookies)
+	authn.ClearSessionCookieWithPath(w, authn.AdminCookieName, "/admin", s.opts.SecureCookies)
 	s.recordAudit(r, p.AdminID, "admin.logout", 0, 0, p.Username, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -293,6 +315,27 @@ func (s *Service) handleListTenants(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func validateSSOConfig(raw json.RawMessage, allowUnsafe bool) error {
+	var cfg authn.OIDCConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return errors.New("invalid sso_config json")
+	}
+	if cfg.IssuerURL == "" || cfg.ClientID == "" {
+		return errors.New("sso_config requires issuer_url and client_id")
+	}
+	if !allowUnsafe {
+		if _, err := netguard.ValidateHTTPSURL(cfg.IssuerURL); err != nil {
+			return errors.New("sso_config issuer_url must be a public https url")
+		}
+		if cfg.RedirectURL != "" {
+			if _, err := netguard.ValidateHTTPSURL(cfg.RedirectURL); err != nil {
+				return errors.New("sso_config redirect_url must be a public https url")
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Service) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	p, _ := authz.AdminFromContext(r.Context())
 	var req struct {
@@ -306,6 +349,10 @@ func (s *Service) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	var ssoEnc []byte
 	if len(req.SSOConfig) > 0 {
+		if err := validateSSOConfig(req.SSOConfig, s.opts.AllowUnsafeURLs); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var err error
 		ssoEnc, err = s.keyring.Encrypt(req.SSOConfig)
 		if err != nil {
@@ -356,10 +403,18 @@ func (s *Service) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	status := existing.Status
 	if req.Status != nil {
+		if *req.Status != 0 && *req.Status != 1 {
+			writeJSONError(w, http.StatusBadRequest, "status must be 0 or 1")
+			return
+		}
 		status = *req.Status
 	}
 	var ssoEnc []byte
 	if len(req.SSOConfig) > 0 {
+		if err := validateSSOConfig(req.SSOConfig, s.opts.AllowUnsafeURLs); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		ssoEnc, err = s.keyring.Encrypt(req.SSOConfig)
 		if err != nil {
 			s.writeError(w, r, err)
@@ -485,7 +540,7 @@ func (s *Service) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.WebhookURL != "" {
+	if req.WebhookURL != "" && !s.opts.AllowUnsafeURLs {
 		if _, err := netguard.ValidateHTTPSURL(req.WebhookURL); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid or disallowed webhook_url")
 			return
@@ -571,6 +626,10 @@ func (s *Service) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Status != nil {
+		if *req.Status != 0 && *req.Status != 1 {
+			writeJSONError(w, http.StatusBadRequest, "status must be 0 or 1")
+			return
+		}
 		if err := s.store.UpdateAppStatus(r.Context(), appID, *req.Status); err != nil {
 			s.writeError(w, r, err)
 			return
@@ -877,10 +936,12 @@ func (s *Service) recordAudit(r *http.Request, adminID int64, action string, ten
 	if diff != nil {
 		raw, _ = json.Marshal(diff)
 	}
-	_ = s.store.InsertAuditLog(context.Background(), storage.AuditLog{
+	auditCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = s.store.InsertAuditLog(auditCtx, storage.AuditLog{
 		ActorType: "admin",
 		ActorID:   adminID,
-		ActorIP:   clientIP(r),
+		ActorIP:   clientIP(r, s.opts.TrustedProxies),
 		Action:    action,
 		TenantID:  tenantID,
 		AppID:     appID,
@@ -918,12 +979,8 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+func clientIP(r *http.Request, trusted []netip.Prefix) string {
+	return netguard.ClientIP(r, trusted)
 }
 
 func decodeJSON(r *http.Request, dst any) error {
@@ -942,6 +999,7 @@ func decodeJSON(r *http.Request, dst any) error {
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }

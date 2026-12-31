@@ -733,7 +733,7 @@ func (p *PostgresStore) GetTemplate(ctx context.Context, appID int64, code, loca
 }
 
 const taskSelectCols = `
-	task_id, app_id, COALESCE(biz_msg_id,''), target_type, target_expr,
+	task_id, app_id, COALESCE(biz_msg_id,''), target_type, target_expr, source,
 	COALESCE(template_code,''), payload, qos, COALESCE(collapse_key,''), ttl_sec,
 	schedule_at, respect_timezone, rate_limit_qps, status,
 	COALESCE(claimed_by,''), lease_until, COALESCE(cursor_last_id,''), COALESCE(actor_id,0),
@@ -743,7 +743,7 @@ const taskSelectCols = `
 func scanTask(row pgx.Row) (PushTask, error) {
 	var t PushTask
 	err := row.Scan(
-		&t.TaskID, &t.AppID, &t.BizMsgID, &t.TargetType, &t.TargetExpr,
+		&t.TaskID, &t.AppID, &t.BizMsgID, &t.TargetType, &t.TargetExpr, &t.Source,
 		&t.TemplateCode, &t.Payload, &t.QoS, &t.CollapseKey, &t.TTLSec,
 		&t.ScheduleAt, &t.RespectTimezone, &t.RateLimitQPS, &t.Status,
 		&t.ClaimedBy, &t.LeaseUntil, &t.CursorLastID, &t.ActorID,
@@ -757,18 +757,21 @@ func (p *PostgresStore) CreatePushTask(ctx context.Context, task PushTask) (Push
 	if task.TTLSec <= 0 {
 		task.TTLSec = 86400
 	}
+	if task.Source == "" {
+		task.Source = "api"
+	}
 	var actorID any
 	if task.ActorID > 0 {
 		actorID = task.ActorID
 	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO push_tasks (
-			task_id, app_id, biz_msg_id, target_type, target_expr,
+			task_id, app_id, biz_msg_id, target_type, target_expr, source,
 			template_code, payload, qos, collapse_key, ttl_sec,
 			schedule_at, respect_timezone, rate_limit_qps, status, actor_id
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		RETURNING `+taskSelectCols,
-		task.TaskID, task.AppID, nullString(task.BizMsgID), task.TargetType, task.TargetExpr,
+		task.TaskID, task.AppID, nullString(task.BizMsgID), task.TargetType, task.TargetExpr, task.Source,
 		nullString(task.TemplateCode), task.Payload, task.QoS, nullString(task.CollapseKey), task.TTLSec,
 		task.ScheduleAt, task.RespectTimezone, task.RateLimitQPS, int16(task.Status), actorID,
 	)

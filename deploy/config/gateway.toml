@@ -1,0 +1,52 @@
+# NeoPush WebSocket Gateway component configuration.
+# Inject secrets and environment-specific overrides via NEOPUSH_* env vars.
+env = "staging"
+log_format = "json"
+mode = "gateway"
+node_id = "auto"
+gateway_id = "gw-1"
+
+[server]
+http_addr = ":8080"
+admin_addr = ":9090"
+admin_token = ""
+drain_timeout = "30s"
+# Behind Nginx / LB / Ingress, set trusted_proxies to the proxy IP/CIDR and leave TLS unset.
+trusted_proxies = []
+
+# TLS is optional and not required when running behind Nginx / LB / Ingress.
+# Only enable [server.tls] if exposing the gateway directly to public traffic.
+# [server.tls]
+# cert_file = ""
+# key_file = ""
+
+# [server.admin_tls]
+# cert_file = ""
+# key_file = ""
+
+[ws]
+allowed_origins = []
+auth_timeout = "5s"
+max_connections = 100000
+max_conns_per_user = 16
+max_conns_per_ip = 256
+max_pending_auth = 2048
+upgrade_rps_per_ip = 20.0
+max_auth_failures_per_ip = 20
+auth_block_duration = "5m"
+max_frames_per_sec = 60.0
+heartbeat_interval = "30s"
+heartbeat_timeout = "90s"
+inflight_timeout = "5s"
+
+[bus]
+driver = "auto"
+max_pending_lag = 200000
+
+[dispatcher]
+dry_run_vendors = false
+allow_custom_vendor_endpoints = false
+
+[bootstrap]
+app_key = ""
+app_secret = ""

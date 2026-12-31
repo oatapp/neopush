@@ -54,7 +54,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	due := time.Now().UTC().Add(-time.Second)
 	if _, err := st.CreatePushTask(ctx, PushTask{
-		TaskID: appID + 1, AppID: appID, TargetType: "user",
+		TaskID: appID + 1, AppID: appID, TargetType: "user", Source: "web",
 		TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"it"}`),
 		ScheduleAt: &due, Status: TaskPending,
 	}); err != nil {
@@ -63,6 +63,9 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	claimed, err := st.ClaimDueScheduledTasks(ctx, time.Now().UTC(), 10)
 	if err != nil || len(claimed) == 0 {
 		t.Fatalf("ClaimDueScheduledTasks = (%d, %v)", len(claimed), err)
+	}
+	if gotWeb, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{Source: "web"}, "", 10); err != nil || len(gotWeb.Items) != 1 || gotWeb.Items[0].Source != "web" {
+		t.Fatalf("ListPushTasksPage source=web = (%+v, %v)", gotWeb, err)
 	}
 
 	// Verify UpsertConnectedDevice inserts new WS devices and preserves vendor/tags/DND on conflict.

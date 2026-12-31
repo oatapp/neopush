@@ -1,0 +1,29 @@
+# NeoPush Offline Vendor Dispatcher component configuration.
+# Inject secrets and environment-specific overrides via NEOPUSH_* env vars.
+env = "staging"
+log_format = "json"
+mode = "dispatcher"
+node_id = "auto"
+gateway_id = "disp-1"
+
+[server]
+admin_addr = ":9090"
+admin_token = ""
+drain_timeout = "30s"
+
+[server.admin_tls]
+cert_file = ""
+key_file = ""
+
+[bus]
+driver = "auto"
+max_pending_lag = 200000
+
+[dispatcher]
+concurrency = 32
+dry_run_vendors = false
+allow_custom_vendor_endpoints = false
+
+[bootstrap]
+app_key = ""
+app_secret = ""
