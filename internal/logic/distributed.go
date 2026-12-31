@@ -11,6 +11,7 @@ import (
 
 	"github.com/oatapp/neopush/internal/analytics"
 	"github.com/oatapp/neopush/internal/bus"
+	"github.com/oatapp/neopush/internal/dispatcher"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/protocol"
 )
@@ -74,23 +75,172 @@ func (e *Engine) CancelTask(ctx context.Context, appID, taskID int64) (bool, err
 	return e.store.CancelPushTask(ctx, appID, taskID)
 }
 
+// SetAppCacheTTL enables short-TTL in-process caching of app metadata, decrypted HMAC secrets,
+// vendor credentials, and webhook targets (0 disables caching).
+func (e *Engine) SetAppCacheTTL(ttl time.Duration) {
+	e.appCacheMu.Lock()
+	e.appCacheTTL = ttl
+	if ttl > 0 {
+		if e.appByID == nil {
+			e.appByID = make(map[int64]cachedAppEntry)
+		}
+		if e.appIDByKey == nil {
+			e.appIDByKey = make(map[string]cachedAppKeyEntry)
+		}
+	} else {
+		e.appByID = nil
+		e.appIDByKey = nil
+	}
+	e.appCacheMu.Unlock()
+}
+
+// InvalidateAppCache evicts appID (and any app_key mapping pointing to it) from the engine cache.
+func (e *Engine) InvalidateAppCache(appID int64) {
+	e.appCacheMu.Lock()
+	defer e.appCacheMu.Unlock()
+	if e.appByID != nil {
+		if prev, ok := e.appByID[appID]; ok && prev.app.AppKey != "" {
+			delete(e.appIDByKey, prev.app.AppKey)
+		}
+		delete(e.appByID, appID)
+	}
+	for k, v := range e.appIDByKey {
+		if v.appID == appID {
+			delete(e.appIDByKey, k)
+		}
+	}
+}
+
+func (e *Engine) sweepAppCachesLocked(now time.Time) {
+	if len(e.appByID) > 10000 {
+		for k, v := range e.appByID {
+			if !v.exp.After(now) {
+				delete(e.appByID, k)
+			}
+		}
+	}
+	if len(e.appIDByKey) > 10000 {
+		for k, v := range e.appIDByKey {
+			if !v.exp.After(now) {
+				delete(e.appIDByKey, k)
+			}
+		}
+	}
+}
+
+func (e *Engine) getEnabledAppCached(ctx context.Context, appID int64) (storage.App, [][]byte, dispatcher.VendorCredentials, error) {
+	if e.appCacheTTL > 0 {
+		now := e.nowFunc()
+		e.appCacheMu.RLock()
+		entry, ok := e.appByID[appID]
+		e.appCacheMu.RUnlock()
+		if ok && entry.exp.After(now) {
+			if entry.notFound {
+				return storage.App{}, nil, dispatcher.VendorCredentials{}, storage.ErrNotFound
+			}
+			if entry.app.Status != 1 {
+				return storage.App{}, nil, dispatcher.VendorCredentials{}, ErrAppDisabled
+			}
+			if !entry.credsReady {
+				creds := e.decryptVendorCreds(entry.app)
+				e.appCacheMu.Lock()
+				if cur, still := e.appByID[appID]; still {
+					cur.creds = creds
+					cur.credsReady = true
+					e.appByID[appID] = cur
+				}
+				e.appCacheMu.Unlock()
+				entry.creds = creds
+			}
+			return entry.app, entry.secrets, entry.creds, nil
+		}
+	}
+
+	app, err := e.store.GetAppByID(ctx, appID)
+	if err != nil {
+		if e.appCacheTTL > 0 {
+			now := e.nowFunc()
+			negTTL := min(e.appCacheTTL, 15*time.Second)
+			e.appCacheMu.Lock()
+			e.sweepAppCachesLocked(now)
+			e.appByID[appID] = cachedAppEntry{notFound: true, exp: now.Add(negTTL)}
+			e.appCacheMu.Unlock()
+		}
+		return storage.App{}, nil, dispatcher.VendorCredentials{}, err
+	}
+	if app.Status != 1 {
+		return storage.App{}, nil, dispatcher.VendorCredentials{}, ErrAppDisabled
+	}
+	secrets, err := e.decryptAppSecrets(app)
+	if err != nil {
+		return storage.App{}, nil, dispatcher.VendorCredentials{}, err
+	}
+	creds := e.decryptVendorCreds(app)
+	if e.appCacheTTL > 0 {
+		now := e.nowFunc()
+		exp := now.Add(e.appCacheTTL)
+		e.appCacheMu.Lock()
+		e.sweepAppCachesLocked(now)
+		e.appByID[appID] = cachedAppEntry{
+			app:        app,
+			secrets:    secrets,
+			creds:      creds,
+			credsReady: true,
+			exp:        exp,
+		}
+		if app.AppKey != "" {
+			e.appIDByKey[app.AppKey] = cachedAppKeyEntry{appID: app.AppID, exp: exp}
+		}
+		e.appCacheMu.Unlock()
+	}
+	return app, secrets, creds, nil
+}
+
 // GetAppSecrets returns all currently valid signing secrets for an enabled app
 // (active secret first, followed by unexpired previous secret during a rotation grace window).
 func (e *Engine) GetAppSecrets(ctx context.Context, appID int64) ([][]byte, error) {
-	app, err := e.store.GetAppByID(ctx, appID)
+	_, secrets, _, err := e.getEnabledAppCached(ctx, appID)
 	if err != nil {
 		return nil, err
 	}
-	if app.Status != 1 {
-		return nil, ErrAppDisabled
-	}
-	return e.decryptAppSecrets(app)
+	return secrets, nil
 }
 
 // GetAppByKeyWithSecrets resolves an enabled app by appKey and returns all valid signing secrets.
 func (e *Engine) GetAppByKeyWithSecrets(ctx context.Context, appKey string) (storage.App, [][]byte, error) {
+	if e.appCacheTTL > 0 {
+		now := e.nowFunc()
+		e.appCacheMu.RLock()
+		kEntry, ok := e.appIDByKey[appKey]
+		var aEntry cachedAppEntry
+		var aOK bool
+		if ok && !kEntry.notFound && kEntry.exp.After(now) {
+			aEntry, aOK = e.appByID[kEntry.appID]
+		}
+		e.appCacheMu.RUnlock()
+		if ok && kEntry.exp.After(now) {
+			if kEntry.notFound {
+				return storage.App{}, nil, storage.ErrNotFound
+			}
+			if aOK && aEntry.exp.After(now) && !aEntry.notFound {
+				if aEntry.app.Status != 1 {
+					return storage.App{}, nil, ErrAppDisabled
+				}
+				return aEntry.app, aEntry.secrets, nil
+			}
+		}
+	}
+
 	app, err := e.store.GetAppByKey(ctx, appKey)
 	if err != nil {
+		if e.appCacheTTL > 0 {
+			now := e.nowFunc()
+			negTTL := min(e.appCacheTTL, 15*time.Second)
+			e.appCacheMu.Lock()
+			e.sweepAppCachesLocked(now)
+			e.appIDByKey[appKey] = cachedAppKeyEntry{notFound: true, exp: now.Add(negTTL)}
+			e.appCacheMu.Unlock()
+		}
 		return storage.App{}, nil, err
 	}
 	if app.Status != 1 {
@@ -99,6 +249,19 @@ func (e *Engine) GetAppByKeyWithSecrets(ctx context.Context, appKey string) (sto
 	secrets, err := e.decryptAppSecrets(app)
 	if err != nil {
 		return storage.App{}, nil, err
+	}
+	if e.appCacheTTL > 0 {
+		now := e.nowFunc()
+		exp := now.Add(e.appCacheTTL)
+		e.appCacheMu.Lock()
+		e.sweepAppCachesLocked(now)
+		e.appIDByKey[appKey] = cachedAppKeyEntry{appID: app.AppID, exp: exp}
+		e.appByID[app.AppID] = cachedAppEntry{
+			app:     app,
+			secrets: secrets,
+			exp:     exp,
+		}
+		e.appCacheMu.Unlock()
 	}
 	return app, secrets, nil
 }
@@ -275,11 +438,10 @@ func (e *Engine) RunDispatcherWorkers(ctx context.Context, concurrency int) {
 		}
 		defer func() { <-sem }()
 
-		app, err := e.store.GetAppByID(c, job.AppID)
+		app, _, creds, err := e.getEnabledAppCached(c, job.AppID)
 		if err != nil || app.Status != 1 {
 			return nil
 		}
-		creds := e.decryptVendorCreds(app)
 		dev := storage.Device{
 			AppID:      job.AppID,
 			DeviceID:   job.DeviceID,

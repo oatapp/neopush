@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/oatapp/neopush/internal/analytics"
@@ -222,17 +223,17 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleOverview(w http.ResponseWriter, r *http.Request) {
-	tenants, err := s.store.ListTenants(r.Context())
+	tenantCount, err := s.store.CountTenants(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	apps, err := s.store.ListApps(r.Context())
+	appCount, err := s.store.CountApps(r.Context())
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	dlq, _ := s.store.ListWebhookDeadLetters(r.Context(), 0, 20)
+	dlqCount, _ := s.store.CountWebhookDeadLetters(r.Context(), 0)
 	health, _ := s.store.CheckDefaultPartitionsNonEmpty(r.Context())
 
 	var conns int64
@@ -254,22 +255,27 @@ func (s *Service) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"active_connections": conns,
-		"tenant_count":       len(tenants),
-		"app_count":          len(apps),
+		"tenant_count":       tenantCount,
+		"app_count":          appCount,
 		"funnel_totals":      funnel,
 		"partition_health":   health,
-		"recent_dlq_count":   len(dlq),
+		"recent_dlq_count":   dlqCount,
 	})
 }
 
 func (s *Service) handleListTenants(w http.ResponseWriter, r *http.Request) {
-	tenants, err := s.store.ListTenants(r.Context())
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListTenantsPage(r.Context(), storage.TenantListFilter{Search: q}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(tenants))
-	for _, t := range tenants {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, t := range page.Items {
 		out = append(out, map[string]any{
 			"tenant_id":      strconv.FormatInt(t.TenantID, 10),
 			"slug":           t.Slug,
@@ -279,7 +285,12 @@ func (s *Service) handleListTenants(w http.ResponseWriter, r *http.Request) {
 			"created_at":     t.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tenants": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tenants":     out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
@@ -401,13 +412,30 @@ func (s *Service) handleAssignTenantMember(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
-	apps, err := s.store.ListApps(r.Context())
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var tenantID int64
+	if raw := r.URL.Query().Get("tenant_id"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
+		tenantID = v
+	}
+	page, err := s.store.ListAppsPage(r.Context(), storage.AppListFilter{
+		TenantID: tenantID,
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(apps))
-	for _, a := range apps {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, a := range page.Items {
 		out = append(out, map[string]any{
 			"app_id":         strconv.FormatInt(a.AppID, 10),
 			"tenant_id":      strconv.FormatInt(a.TenantID, 10),
@@ -419,7 +447,12 @@ func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
 			"created_at":     a.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"apps": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apps":        out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleCreateApp(w http.ResponseWriter, r *http.Request) {
@@ -559,19 +592,27 @@ func (s *Service) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
+		if s.opts.OnInvalidateSecret != nil {
+			s.opts.OnInvalidateSecret(appID)
+		}
 	}
 	s.recordAudit(r, p.AdminID, "app.update", app.TenantID, appID, app.AppKey, req)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Service) handleListAdmins(w http.ResponseWriter, r *http.Request) {
-	admins, err := s.store.ListAdminUsers(r.Context())
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListAdminUsersPage(r.Context(), q, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(admins))
-	for _, a := range admins {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, a := range page.Items {
 		out = append(out, map[string]any{
 			"admin_id":      strconv.FormatInt(a.AdminID, 10),
 			"username":      a.Username,
@@ -581,7 +622,12 @@ func (s *Service) handleListAdmins(w http.ResponseWriter, r *http.Request) {
 			"created_at":    a.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"admins": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"admins":      out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleCreateAdmin(w http.ResponseWriter, r *http.Request) {
@@ -621,62 +667,76 @@ func (s *Service) handleCreateAdmin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleRotateMasterKeys(w http.ResponseWriter, r *http.Request) {
 	p, _ := authz.AdminFromContext(r.Context())
-	apps, err := s.store.ListApps(r.Context())
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
 	rotatedApps := 0
-	for _, a := range apps {
-		changed := false
-		if need, err := s.keyring.NeedsRotation(a.AppSecretEnc); err == nil && need {
-			reEnc, err := s.keyring.ReEncrypt(a.AppSecretEnc)
-			if err != nil {
-				s.writeError(w, r, err)
-				return
-			}
-			if err := s.store.UpdateAppSecret(r.Context(), a.AppID, reEnc); err != nil {
-				s.writeError(w, r, err)
-				return
-			}
-			changed = true
+	cursor := ""
+	for {
+		page, err := s.store.ListAppsPage(r.Context(), storage.AppListFilter{}, cursor, 200)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
 		}
-		if len(a.VendorConfigsEnc) > 0 {
-			if need, err := s.keyring.NeedsRotation(a.VendorConfigsEnc); err == nil && need {
-				reEnc, err := s.keyring.ReEncrypt(a.VendorConfigsEnc)
+		for _, a := range page.Items {
+			changed := false
+			if need, err := s.keyring.NeedsRotation(a.AppSecretEnc); err == nil && need {
+				reEnc, err := s.keyring.ReEncrypt(a.AppSecretEnc)
 				if err != nil {
 					s.writeError(w, r, err)
 					return
 				}
-				if err := s.store.UpdateAppVendorConfigs(r.Context(), a.AppID, reEnc); err != nil {
+				if err := s.store.UpdateAppSecret(r.Context(), a.AppID, reEnc); err != nil {
 					s.writeError(w, r, err)
 					return
 				}
 				changed = true
 			}
-		}
-		if len(a.WebhookSecretEnc) > 0 {
-			if need, err := s.keyring.NeedsRotation(a.WebhookSecretEnc); err == nil && need {
-				reEnc, err := s.keyring.ReEncrypt(a.WebhookSecretEnc)
-				if err != nil {
-					s.writeError(w, r, err)
-					return
+			if len(a.VendorConfigsEnc) > 0 {
+				if need, err := s.keyring.NeedsRotation(a.VendorConfigsEnc); err == nil && need {
+					reEnc, err := s.keyring.ReEncrypt(a.VendorConfigsEnc)
+					if err != nil {
+						s.writeError(w, r, err)
+						return
+					}
+					if err := s.store.UpdateAppVendorConfigs(r.Context(), a.AppID, reEnc); err != nil {
+						s.writeError(w, r, err)
+						return
+					}
+					changed = true
 				}
-				if err := s.store.UpdateAppWebhook(r.Context(), a.AppID, a.WebhookURL, reEnc); err != nil {
-					s.writeError(w, r, err)
-					return
+			}
+			if len(a.WebhookSecretEnc) > 0 {
+				if need, err := s.keyring.NeedsRotation(a.WebhookSecretEnc); err == nil && need {
+					reEnc, err := s.keyring.ReEncrypt(a.WebhookSecretEnc)
+					if err != nil {
+						s.writeError(w, r, err)
+						return
+					}
+					if err := s.store.UpdateAppWebhook(r.Context(), a.AppID, a.WebhookURL, reEnc); err != nil {
+						s.writeError(w, r, err)
+						return
+					}
+					changed = true
 				}
-				changed = true
+			}
+			if changed {
+				rotatedApps++
+				if s.opts.OnInvalidateSecret != nil {
+					s.opts.OnInvalidateSecret(a.AppID)
+				}
 			}
 		}
-		if changed {
-			rotatedApps++
+		if !page.HasMore {
+			break
 		}
+		cursor = page.NextCursor
 	}
 
-	tenants, err := s.store.ListTenants(r.Context())
-	if err == nil {
-		for _, t := range tenants {
+	tCursor := ""
+	for {
+		tPage, err := s.store.ListTenantsPage(r.Context(), storage.TenantListFilter{}, tCursor, 200)
+		if err != nil {
+			break
+		}
+		for _, t := range tPage.Items {
 			if len(t.SSOConfigEnc) > 0 {
 				if need, err := s.keyring.NeedsRotation(t.SSOConfigEnc); err == nil && need {
 					if reEnc, err := s.keyring.ReEncrypt(t.SSOConfigEnc); err == nil {
@@ -687,6 +747,10 @@ func (s *Service) handleRotateMasterKeys(w http.ResponseWriter, r *http.Request)
 				}
 			}
 		}
+		if !tPage.HasMore {
+			break
+		}
+		tCursor = tPage.NextCursor
 	}
 
 	s.recordAudit(r, p.AdminID, "crypto.rotate", 0, 0, s.keyring.ActiveVersion(), map[string]any{"rotated_apps": rotatedApps})
@@ -697,13 +761,30 @@ func (s *Service) handleRotateMasterKeys(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	logs, err := s.store.ListAuditLogs(r.Context(), 0, 100)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var tenantID int64
+	if raw := r.URL.Query().Get("tenant_id"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
+		tenantID = v
+	}
+	page, err := s.store.ListAuditLogsPage(r.Context(), storage.AuditLogFilter{
+		TenantID: tenantID,
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(logs))
-	for _, l := range logs {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, l := range page.Items {
 		out = append(out, map[string]any{
 			"id":         strconv.FormatInt(l.ID, 10),
 			"actor_type": l.ActorType,
@@ -717,7 +798,12 @@ func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			"created_at": l.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"audit_logs":  out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleListWebhookDLQ(w http.ResponseWriter, r *http.Request) {
@@ -730,19 +816,18 @@ func (s *Service) handleListWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 		}
 		appID = v
 	}
-	limit := 50
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 200 {
-			limit = v
-		}
+	cursor, limit, _, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	entries, err := s.store.ListWebhookDeadLetters(r.Context(), appID, limit)
+	page, err := s.store.ListWebhookDeadLettersPage(r.Context(), appID, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(entries))
-	for _, e := range entries {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, e := range page.Items {
 		out = append(out, map[string]any{
 			"id":         strconv.FormatInt(e.ID, 10),
 			"app_id":     strconv.FormatInt(e.AppID, 10),
@@ -754,7 +839,12 @@ func (s *Service) handleListWebhookDLQ(w http.ResponseWriter, r *http.Request) {
 			"failed_at":  e.FailedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dead_letters": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dead_letters": out,
+		"next_cursor":  page.NextCursor,
+		"has_more":     page.HasMore,
+		"limit":        limit,
+	})
 }
 
 func (s *Service) handleReplayWebhookDLQ(w http.ResponseWriter, r *http.Request) {
@@ -799,8 +889,25 @@ func (s *Service) recordAudit(r *http.Request, adminID int64, action string, ten
 	})
 }
 
+func parsePagination(r *http.Request, defaultLimit, maxLimit int) (cursor string, limit int, q string, err error) {
+	cursor = r.URL.Query().Get("cursor")
+	q = strings.TrimSpace(r.URL.Query().Get("q"))
+	limit = defaultLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, pErr := strconv.Atoi(raw)
+		if pErr != nil || v <= 0 {
+			return "", 0, "", errors.New("invalid limit parameter")
+		}
+		limit = v
+	}
+	limit = storage.ClampPageLimit(limit, defaultLimit, maxLimit)
+	return cursor, limit, q, nil
+}
+
 func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, storage.ErrInvalidCursor):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, storage.ErrNotFound):
 		writeJSONError(w, http.StatusNotFound, "resource not found")
 	case errors.Is(err, storage.ErrConflict):

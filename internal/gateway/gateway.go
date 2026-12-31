@@ -184,8 +184,9 @@ type ClientConn struct {
 	topicsMu sync.RWMutex
 	topics   map[string]struct{}
 
-	inflightMu sync.Mutex
-	inflight   map[int64]*inflightEntry
+	inflightMu    sync.Mutex
+	inflight      map[int64]*inflightEntry
+	inflightCount atomic.Int32
 
 	syncedMu sync.Mutex
 	synced   map[int64]int64 // msgID -> taskID for SYNC_RESP delivery ACK accounting
@@ -493,12 +494,17 @@ func (g *Gateway) scanConnections(ctx context.Context) {
 	now := time.Now()
 	idleCutoffMS := now.Add(-g.opts.HeartbeatTimeout).UnixMilli()
 
-	for _, conn := range g.manager.All() {
+	g.manager.ForEach(func(conn *ClientConn) {
 		// Evict zombie connections exceeding heartbeat timeout.
 		if conn.lastActiveMS.Load() < idleCutoffMS {
 			slog.InfoContext(ctx, "evicting idle gateway connection", "conn_id", conn.ConnID, "user_id", conn.UserID)
 			conn.close(websocket.StatusGoingAway, "heartbeat timeout")
-			continue
+			return
+		}
+
+		// Fast path: skip inflight mutex completely when no QoS 1 frames are awaiting ACK.
+		if conn.inflightCount.Load() == 0 {
+			return
 		}
 
 		// Scan QoS 1 inflight window: retry once with IsDup=true, then fall back to offline vendor push.
@@ -521,6 +527,7 @@ func (g *Gateway) scanConnections(ctx context.Context) {
 				delete(conn.inflight, msgID)
 			}
 		}
+		conn.inflightCount.Store(int32(len(conn.inflight)))
 		conn.inflightMu.Unlock()
 
 		for _, e := range toRetry {
@@ -529,7 +536,7 @@ func (g *Gateway) scanConnections(ctx context.Context) {
 		for _, e := range toFallback {
 			g.enqueueFallback(ctx, conn.AppID, conn.UserID, conn.DeviceID, e.msg)
 		}
-	}
+	})
 }
 
 // ServeHTTP upgrades an HTTP request to a NeoPush WebSocket Binary long connection.
@@ -871,6 +878,7 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 				delete(cc.inflight, id)
 			}
 		}
+		cc.inflightCount.Store(int32(len(cc.inflight)))
 		cc.inflightMu.Unlock()
 		for _, e := range ackedEntries {
 			g.backend.RecordDelivered(ctx, cc.AppID, e.msg.TaskID, e.msg.MsgID, cc.UserID, cc.DeviceID)
@@ -1112,12 +1120,14 @@ func (g *Gateway) deliverToConn(cc *ClientConn, qos protocol.QoS, msg protocol.P
 			sentAt: time.Now(),
 			seqID:  seqID,
 		}
+		cc.inflightCount.Store(int32(len(cc.inflight)))
 		cc.inflightMu.Unlock()
 	}
 	if err := cc.sendFrame(protocol.CmdPush, qos, false, seqID, msg); err != nil {
 		if qos == protocol.QoS1 {
 			cc.inflightMu.Lock()
 			delete(cc.inflight, msg.MsgID)
+			cc.inflightCount.Store(int32(len(cc.inflight)))
 			cc.inflightMu.Unlock()
 		}
 		return false
@@ -1132,6 +1142,7 @@ func (g *Gateway) flushInflightFallback(ctx context.Context, cc *ClientConn) {
 		remaining = append(remaining, e)
 		delete(cc.inflight, id)
 	}
+	cc.inflightCount.Store(0)
 	cc.inflightMu.Unlock()
 
 	for _, e := range remaining {
@@ -1197,15 +1208,13 @@ drainLoop:
 }
 
 func (g *Gateway) hasInflight() bool {
-	for _, cc := range g.manager.All() {
-		cc.inflightMu.Lock()
-		n := len(cc.inflight)
-		cc.inflightMu.Unlock()
-		if n > 0 {
-			return true
+	found := false
+	g.manager.ForEach(func(cc *ClientConn) {
+		if !found && cc.inflightCount.Load() > 0 {
+			found = true
 		}
-	}
-	return false
+	})
+	return found
 }
 
 func writeImmediateFrame(ctx context.Context, ws *websocket.Conn, codec protocol.Codec, cmd protocol.Command, seqID uint64, payload any) error {

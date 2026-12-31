@@ -524,3 +524,32 @@ func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
 		t.Fatalf("unexpected device update payload: %+v", upd)
 	}
 }
+
+func TestConnManagerForEachAndInflightCount(t *testing.T) {
+	t.Parallel()
+	mgr := NewConnManager()
+	c1 := &ClientConn{ConnID: "c1", AppID: 1, UserID: "u1", DeviceID: "d1", sendCh: make(chan []byte, 4), closed: make(chan struct{}), inflight: make(map[int64]*inflightEntry)}
+	c2 := &ClientConn{ConnID: "c2", AppID: 1, UserID: "u2", DeviceID: "d2", sendCh: make(chan []byte, 4), closed: make(chan struct{}), inflight: make(map[int64]*inflightEntry)}
+	mgr.Add(c1, nil)
+	mgr.Add(c2, nil)
+
+	seen := map[string]bool{}
+	mgr.ForEach(func(cc *ClientConn) {
+		seen[cc.ConnID] = true
+	})
+	if len(seen) != 2 || !seen["c1"] || !seen["c2"] {
+		t.Fatalf("ForEach visited %v, want c1 and c2", seen)
+	}
+
+	gw := New(Options{GatewayID: "gw-cnt"}, router.NewMemoryRouter(), newStubBackend())
+	if !gw.deliverToConn(c1, protocol.QoS1, protocol.PushMessage{MsgID: 101, Title: "t"}) {
+		t.Fatalf("expected deliverToConn to enqueue frame")
+	}
+	if got := c1.inflightCount.Load(); got != 1 {
+		t.Fatalf("inflightCount = %d, want 1", got)
+	}
+	gw.flushInflightFallback(t.Context(), c1)
+	if got := c1.inflightCount.Load(); got != 0 {
+		t.Fatalf("inflightCount after flush = %d, want 0", got)
+	}
+}

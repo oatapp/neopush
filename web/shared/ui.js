@@ -520,6 +520,74 @@
     );
   }
 
+  function debounce(fn, delayMs) {
+    let timer = null;
+    return function (...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => fn.apply(this, args), delayMs || 250);
+    };
+  }
+
+  function createPageState(defaultLimit) {
+    return {
+      items: [],
+      limit: defaultLimit || 20,
+      page: 1,
+      cursors: [""],
+      nextCursor: "",
+      hasMore: false,
+      loading: false,
+      error: "",
+      reqSeq: 0,
+    };
+  }
+
+  function resetPageState(ps) {
+    ps.page = 1;
+    ps.cursors = [""];
+    ps.nextCursor = "";
+    ps.hasMore = false;
+  }
+
+  function renderPagination(opts) {
+    const id = escapeHtml(opts.id || "pg");
+    const page = Number(opts.page || 1);
+    const limit = Number(opts.limit || 20);
+    const count = Number(opts.count || 0);
+    const hasMore = Boolean(opts.hasMore);
+    const loading = Boolean(opts.loading);
+    const from = count > 0 ? (page - 1) * limit + 1 : 0;
+    const to = count > 0 ? from + count - 1 : 0;
+    const summary = count > 0
+      ? t("pagination.showing", { from: formatNumber(from), to: formatNumber(to) })
+      : t("pagination.showingEmpty");
+    const sizes = [20, 50, 100];
+    return (
+      `<div class="table-pagination" data-pg-id="${id}">` +
+      `<span class="pagination-summary">${escapeHtml(summary)}</span>` +
+      '<div class="pagination-controls">' +
+      `<select class="shadcn-select pagination-size" data-pg-size="${id}" aria-label="${escapeHtml(t("pagination.pageSizeLabel"))}" ${loading ? "disabled" : ""}>` +
+      sizes.map((n) => `<option value="${n}" ${n === limit ? "selected" : ""}>${escapeHtml(t("pagination.perPage", { n }))}</option>`).join("") +
+      "</select>" +
+      `<button type="button" class="shadcn-btn-outline btn-xs" data-pg-prev="${id}" ${page <= 1 || loading ? "disabled" : ""}>${escapeHtml(t("pagination.prev"))}</button>` +
+      `<span class="pagination-page">${escapeHtml(t("pagination.page", { page: formatNumber(page) }))}</span>` +
+      `<button type="button" class="shadcn-btn-outline btn-xs" data-pg-next="${id}" ${!hasMore || loading ? "disabled" : ""}>${escapeHtml(t("pagination.next"))}</button>` +
+      "</div></div>"
+    );
+  }
+
+  function bindPagination(root, id, handlers) {
+    const scope = root || document;
+    const prev = scope.querySelector(`[data-pg-prev="${id}"]`);
+    if (prev && handlers.onPrev) prev.addEventListener("click", handlers.onPrev);
+    const next = scope.querySelector(`[data-pg-next="${id}"]`);
+    if (next && handlers.onNext) next.addEventListener("click", handlers.onNext);
+    const size = scope.querySelector(`[data-pg-size="${id}"]`);
+    if (size && handlers.onLimitChange) {
+      size.addEventListener("change", (e) => handlers.onLimitChange(Number(e.target.value) || 20));
+    }
+  }
+
   function renderSkeleton(heightClass) {
     return `<div class="skeleton-block ${escapeHtml(heightClass || "skeleton-h-table")}" aria-hidden="true"></div>`;
   }
@@ -1069,6 +1137,11 @@
     renderEmptyState,
     renderErrorBanner,
     renderSkeleton,
+    debounce,
+    createPageState,
+    resetPageState,
+    renderPagination,
+    bindPagination,
     taskStatusLabel,
     statusBadge,
     drawLineAreaChart,

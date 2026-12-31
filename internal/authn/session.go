@@ -61,10 +61,11 @@ func NewRandomToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// MemorySessionStore is a thread-safe in-memory SessionStore for development and tests.
+// MemorySessionStore is a thread-safe in-memory SessionStore for development and tests with expired-session sweeping.
 type MemorySessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string]Session
+	mu        sync.RWMutex
+	sessions  map[string]Session
+	lastSweep time.Time
 }
 
 // NewMemorySessionStore initializes an empty MemorySessionStore.
@@ -98,6 +99,14 @@ func (m *MemorySessionStore) Create(_ context.Context, sess Session, idleTTL, ab
 	sess.AbsoluteAt = now.Add(absTTL)
 
 	m.mu.Lock()
+	if len(m.sessions) > 1024 || m.lastSweep.IsZero() || now.Sub(m.lastSweep) >= 5*time.Minute {
+		for k, s := range m.sessions {
+			if !s.IdleUntil.After(now) || !s.AbsoluteAt.After(now) {
+				delete(m.sessions, k)
+			}
+		}
+		m.lastSweep = now
+	}
 	m.sessions[memSessionKey(sess.Namespace, sess.ID)] = sess
 	m.mu.Unlock()
 	return sess, nil

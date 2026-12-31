@@ -211,12 +211,12 @@ WHERE app_id = $1 AND status = 1
 ORDER BY timezone ASC;
 
 -- name: GetDeviceAnalytics :many
-WITH active AS (
+WITH base AS (
     SELECT
         platform,
         vendor,
         os_name,
-        btrim(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END) AS os_full,
+        CASE WHEN os_name <> '' THEN btrim(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END) ELSE '' END AS os_full,
         browser_name,
         COALESCE(app_version, '') AS app_version,
         sdk_version,
@@ -225,20 +225,57 @@ WITH active AS (
     FROM devices
     WHERE app_id = $1 AND status = 1
 ),
-counts AS (
-    SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM active
-    UNION ALL SELECT 'platform', platform, COUNT(*) FROM active WHERE platform <> '' GROUP BY platform
-    UNION ALL SELECT 'os_name', os_name, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_name
-    UNION ALL SELECT 'os', os_full, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_full
-    UNION ALL SELECT 'browser', browser_name, COUNT(*) FROM active WHERE browser_name <> '' GROUP BY browser_name
-    UNION ALL SELECT 'vendor', vendor, COUNT(*) FROM active WHERE vendor <> '' GROUP BY vendor
-    UNION ALL SELECT 'app_version', app_version, COUNT(*) FROM active WHERE app_version <> '' GROUP BY app_version
-    UNION ALL SELECT 'sdk_version', sdk_version, COUNT(*) FROM active WHERE sdk_version <> '' GROUP BY sdk_version
-    UNION ALL SELECT 'locale', locale, COUNT(*) FROM active WHERE locale <> '' GROUP BY locale
-    UNION ALL SELECT 'timezone', timezone, COUNT(*) FROM active WHERE timezone <> '' GROUP BY timezone
+grouped AS (
+    SELECT
+        CASE
+            WHEN GROUPING(platform, os_name, os_full, browser_name, vendor, app_version, sdk_version, locale, timezone) = 511 THEN 'total'
+            WHEN GROUPING(platform) = 0 THEN 'platform'
+            WHEN GROUPING(os_name) = 0 THEN 'os_name'
+            WHEN GROUPING(os_full) = 0 THEN 'os'
+            WHEN GROUPING(browser_name) = 0 THEN 'browser'
+            WHEN GROUPING(vendor) = 0 THEN 'vendor'
+            WHEN GROUPING(app_version) = 0 THEN 'app_version'
+            WHEN GROUPING(sdk_version) = 0 THEN 'sdk_version'
+            WHEN GROUPING(locale) = 0 THEN 'locale'
+            WHEN GROUPING(timezone) = 0 THEN 'timezone'
+        END AS dim,
+        CASE
+            WHEN GROUPING(platform) = 0 THEN platform
+            WHEN GROUPING(os_name) = 0 THEN os_name
+            WHEN GROUPING(os_full) = 0 THEN os_full
+            WHEN GROUPING(browser_name) = 0 THEN browser_name
+            WHEN GROUPING(vendor) = 0 THEN vendor
+            WHEN GROUPING(app_version) = 0 THEN app_version
+            WHEN GROUPING(sdk_version) = 0 THEN sdk_version
+            WHEN GROUPING(locale) = 0 THEN locale
+            WHEN GROUPING(timezone) = 0 THEN timezone
+            ELSE ''
+        END AS val,
+        COUNT(*)::BIGINT AS cnt
+    FROM base
+    GROUP BY GROUPING SETS (
+        (),
+        (platform),
+        (os_name),
+        (os_full),
+        (browser_name),
+        (vendor),
+        (app_version),
+        (sdk_version),
+        (locale),
+        (timezone)
+    )
+),
+filtered AS (
+    SELECT dim, val, cnt
+    FROM grouped
+    WHERE dim = 'total' OR val <> ''
 ),
 ranked AS (
     SELECT dim, val, cnt, ROW_NUMBER() OVER (PARTITION BY dim ORDER BY cnt DESC, val ASC) AS rn
-    FROM counts
+    FROM filtered
 )
 SELECT dim, val, cnt FROM ranked WHERE rn <= 20 ORDER BY dim, rn;
+
+-- name: CountActiveDevicesByApp :one
+SELECT COUNT(*)::BIGINT FROM devices WHERE app_id = $1 AND status = 1;

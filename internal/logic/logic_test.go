@@ -398,3 +398,81 @@ func TestWebSocketConnectAutoRegistersDeviceInStore(t *testing.T) {
 		t.Fatalf("expected UA-enriched device, got (%+v, %v)", enriched, err)
 	}
 }
+
+func TestAppCacheTimezoneCacheFreqEvictionAndMultiUserBatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. Timezone cache returns consistent *time.Location pointers (falls back to UTC if tzdata absent).
+	loc1 := loadTimezoneOrUTC("Asia/Shanghai")
+	loc2 := loadTimezoneOrUTC("Asia/Shanghai")
+	if loc1 != loc2 {
+		t.Fatalf("expected cached location pointer, got %p vs %p", loc1, loc2)
+	}
+	if _, tzErr := time.LoadLocation("Asia/Shanghai"); tzErr == nil && loc1 == time.UTC {
+		t.Fatalf("expected non-UTC location when tzdata is available")
+	}
+
+	// 2. MemoryFrequencyLimiter sweeps stale days.
+	lim := NewMemoryFrequencyLimiter()
+	oldTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	_, _ = lim.Allow(ctx, 1, "u-old", "UTC", 5, oldTime)
+	newTime := oldTime.Add(72 * time.Hour)
+	_, _ = lim.Allow(ctx, 1, "u-new", "UTC", 5, newTime)
+	lim.mu.Lock()
+	countLen := len(lim.counts)
+	lim.mu.Unlock()
+	if countLen != 1 {
+		t.Fatalf("expected stale day entry evicted, got %d entries", countLen)
+	}
+
+	// 3. Engine app cache caches secrets and invalidates cleanly.
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("ff", 32)})
+	idGen, _ := snowflake.New(7)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(32)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+	eng.SetAppCacheTTL(time.Minute)
+
+	sec1 := []byte("secret-v1-0123456789abcdef012345")
+	sec1Enc, _ := ring.Encrypt(sec1)
+	_, _ = st.CreateApp(ctx, storage.App{AppID: 1, AppKey: "k-cache", AppSecretEnc: sec1Enc, Name: "Cache", Status: 1})
+
+	_, got1, err := eng.GetAppByKeyWithSecret(ctx, "k-cache")
+	if err != nil || string(got1) != string(sec1) {
+		t.Fatalf("GetAppByKeyWithSecret = (%s, %v)", got1, err)
+	}
+
+	// Rotate secret in store -> cached value stays until invalidated.
+	sec2 := []byte("secret-v2-0123456789abcdef012345")
+	sec2Enc, _ := ring.Encrypt(sec2)
+	_ = st.UpdateAppSecret(ctx, 1, sec2Enc)
+	_, stillV1, _ := eng.GetAppByKeyWithSecret(ctx, "k-cache")
+	if string(stillV1) != string(sec1) {
+		t.Fatalf("expected cached secret before invalidation")
+	}
+	eng.InvalidateAppCache(1)
+	_, nowV2, _ := eng.GetAppByKeyWithSecret(ctx, "k-cache")
+	if string(nowV2) != string(sec2) {
+		t.Fatalf("expected refreshed secret after invalidation, got %s", nowV2)
+	}
+
+	// 4. Multi-user push batches device fetch and caches templates.
+	_, _ = st.UpsertTemplate(ctx, storage.Template{
+		AppID: 1, TemplateCode: "welcome", Locale: "en-US",
+		TitleTpl: "Hi {{name}}", BodyTpl: "Welcome!",
+	})
+	_, _ = st.RegisterDevice(ctx, storage.Device{AppID: 1, DeviceID: "d-u1", UserID: "u1", Platform: "ios", Vendor: "apns", PushToken: "t1", Locale: "en-US"})
+	_, _ = st.RegisterDevice(ctx, storage.Device{AppID: 1, DeviceID: "d-u2", UserID: "u2", Platform: "ios", Vendor: "apns", PushToken: "t2", Locale: "en-US"})
+	res, err := eng.SubmitPush(ctx, PushRequest{
+		AppID: 1, TargetType: "user", UserIDs: []string{"u1", "u2"},
+		TemplateCode: "welcome", Payload: PushPayload{Vars: map[string]string{"name": "Team"}},
+	})
+	if err != nil || res.OfflineSent != 2 {
+		t.Fatalf("multi-user SubmitPush = (%+v, %v), want OfflineSent=2", res, err)
+	}
+}

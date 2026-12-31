@@ -191,6 +191,28 @@ func (m *ConnManager) GetByApp(appID int64) []*ClientConn {
 	return out
 }
 
+// ForEach iterates every active connection shard-by-shard so callers avoid allocating
+// a single snapshot slice across all 64 shards during periodic scans.
+func (m *ConnManager) ForEach(fn func(*ClientConn)) {
+	var buf []*ClientConn
+	for i := range defaultShardCount {
+		cs := &m.connShards[i]
+		cs.mu.RLock()
+		if len(cs.conns) == 0 {
+			cs.mu.RUnlock()
+			continue
+		}
+		buf = buf[:0]
+		for _, c := range cs.conns {
+			buf = append(buf, c)
+		}
+		cs.mu.RUnlock()
+		for _, c := range buf {
+			fn(c)
+		}
+	}
+}
+
 // All returns a snapshot of every active connection across all shards.
 func (m *ConnManager) All() []*ClientConn {
 	out := make([]*ClientConn, 0, max(0, m.totalConns.Load()))

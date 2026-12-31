@@ -150,7 +150,7 @@ Response:
 | Method & Path | Purpose | Key request fields |
 | :--- | :--- | :--- |
 | `POST /v1/devices` | Register or update a device | `device_id`, `platform` (`web`\|`ios`\|`android`), optional `user_id`, `vendor`, `push_token`, `web_push_sub`, `tags`, `locale`, `timezone`, `app_version`, `dnd_start_min` (0–1439), `dnd_end_min` (0–1439) |
-| `GET /v1/devices` | List active devices | `?user_id=...` or keyset pagination `?after=<device_id>` (limit 100) |
+| `GET /v1/devices` | List active devices | Keyset pagination `?cursor=<device_id>` (alias `?after=`), `?limit=50` (max 200), optional `?user_id=`, `?platform=`, `?vendor=`, `?q=` (returns `next_cursor`, `has_more`, `limit`) |
 | `POST /v1/devices/{device_id}/bind` | Bind device to user on login | `{"user_id": "user-123"}` |
 | `POST /v1/devices/{device_id}/unbind` | Detach user on logout | _(empty body)_ |
 | `PUT /v1/devices/{device_id}/tags` | Replace device tags | `{"tags": ["vip", "beta"]}` |
@@ -166,11 +166,12 @@ Response:
 | `POST /v1/templates` | Create/update localized template | `template_code`, `locale`, `title_tpl`, `body_tpl`, optional `extra_tpl` |
 | `POST /v1/push` | Submit immediate/scheduled push | Same payload as [Tenant Owner & Operator Guide](tenant-operator.md#sending--managing-push-campaigns); returns `202 Accepted` with `task_id`, `scheduled`, `effective_qos`, `status` (`completed`\|`queued`\|`scheduled`) |
 | `POST /v1/push/revoke` | Revoke a sent message (marks inbox revoked + pushes `REVOKE` online) | `msg_id` (string or int), optional `user_id`, `reason` |
-| `GET /v1/tasks` | List latest 50 tasks | — |
+| `GET /v1/overview` | App overview summary | Returns `device_count`, `task_count`, batched `funnel_totals` (last 20 tasks), and `recent_tasks` |
+| `GET /v1/tasks` | List push tasks | Keyset pagination `?cursor=<unix_micro:task_id>`, `?limit=50` (max 200), optional `?status=` (`0..4` or name), `?q=` (returns `next_cursor`, `has_more`, `limit`) |
 | `POST /v1/tasks/{task_id}/cancel` | Cancel pending/running task | — |
 | `POST /v1/receipts` | Report system-notification receipts (e.g., from Service Worker or app extension) | `msg_id`, `task_id`, `device_id`, `event_type` (`displayed`\|`clicked`), optional `user_id` |
 | `GET /v1/tasks/{task_id}/stats` | Query 5-stage funnel + `failed`/`revoked` | — |
-| `GET /v1/messages/{msg_id}/trace` | Chronological delivery events (last 30d) | — |
+| `GET /v1/messages/{msg_id}/trace` | Chronological delivery events (last 30d) | Keyset pagination `?cursor=<unix_micro:id>`, `?limit=100` (max 500); returns `next_cursor`, `has_more`, `limit` |
 
 ---
 

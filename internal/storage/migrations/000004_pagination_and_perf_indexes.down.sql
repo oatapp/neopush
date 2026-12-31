@@ -1,0 +1,10 @@
+DROP INDEX IF EXISTS idx_audit_logs_tenant_created_id;
+DROP INDEX IF EXISTS idx_audit_logs_created_id;
+DROP INDEX IF EXISTS idx_webhook_dlq_app_failed_id;
+DROP INDEX IF EXISTS idx_webhook_dlq_failed_id;
+DROP INDEX IF EXISTS idx_apps_tenant_app_id;
+DROP INDEX IF EXISTS idx_push_tasks_app_status_created_id;
+DROP INDEX IF EXISTS idx_push_tasks_app_created_id;
+DROP INDEX IF EXISTS idx_devices_app_vendor_active_id;
+DROP INDEX IF EXISTS idx_devices_app_platform_active_id;
+DROP INDEX IF EXISTS idx_devices_app_active_id;

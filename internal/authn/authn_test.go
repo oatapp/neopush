@@ -149,3 +149,29 @@ func TestOIDCDiscoveryPKCEAndRS256Verification(t *testing.T) {
 		t.Fatalf("unexpected OIDC claims: %+v", claims)
 	}
 }
+
+func TestMemorySessionStoreSweepsExpired(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	store := NewMemorySessionStore()
+	expired, err := store.Create(ctx, Session{Namespace: NamespaceAdmin, SubjectID: 1}, time.Millisecond, time.Millisecond)
+	if err != nil {
+		t.Fatalf("Create expired session: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	// Force next Create to trigger sweep.
+	store.mu.Lock()
+	store.lastSweep = time.Now().Add(-10 * time.Minute)
+	store.mu.Unlock()
+
+	if _, err := store.Create(ctx, Session{Namespace: NamespaceAdmin, SubjectID: 2}, time.Hour, time.Hour); err != nil {
+		t.Fatalf("Create fresh session: %v", err)
+	}
+	store.mu.RLock()
+	_, stillPresent := store.sessions[memSessionKey(NamespaceAdmin, expired.ID)]
+	store.mu.RUnlock()
+	if stillPresent {
+		t.Fatalf("expected expired session to be swept")
+	}
+}

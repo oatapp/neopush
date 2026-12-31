@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/oatapp/neopush/internal/analytics"
@@ -167,6 +168,33 @@ type Engine struct {
 	asyncVendorDispatch bool
 	maxTTL              time.Duration
 	nowFunc             func() time.Time
+
+	appCacheTTL time.Duration
+	appCacheMu  sync.RWMutex
+	appByID     map[int64]cachedAppEntry
+	appIDByKey  map[string]cachedAppKeyEntry
+}
+
+type cachedAppEntry struct {
+	app          storage.App
+	secrets      [][]byte
+	creds        dispatcher.VendorCredentials
+	credsReady   bool
+	webhook      analytics.WebhookTarget
+	webhookOK    bool
+	webhookReady bool
+	notFound     bool
+	exp          time.Time
+}
+
+type cachedAppKeyEntry struct {
+	appID    int64
+	notFound bool
+	exp      time.Time
+}
+
+type taskTemplateCache struct {
+	entries map[string]*storage.Template
 }
 
 // NewEngine constructs a push Engine with its dependencies.
@@ -204,36 +232,50 @@ func (e *Engine) SetOnlinePusher(p OnlinePusher) {
 
 // GetAppSecret decrypts and returns the plaintext AppSecret for an enabled appID.
 func (e *Engine) GetAppSecret(ctx context.Context, appID int64) ([]byte, error) {
-	app, err := e.store.GetAppByID(ctx, appID)
+	secrets, err := e.GetAppSecrets(ctx, appID)
 	if err != nil {
 		return nil, err
 	}
-	if app.Status != 1 {
-		return nil, ErrAppDisabled
-	}
-	return e.keyring.Decrypt(app.AppSecretEnc)
+	return secrets[0], nil
 }
 
 // GetAppByKeyWithSecret resolves an enabled app by appKey and decrypts its AppSecret.
 func (e *Engine) GetAppByKeyWithSecret(ctx context.Context, appKey string) (storage.App, []byte, error) {
-	app, err := e.store.GetAppByKey(ctx, appKey)
+	app, secrets, err := e.GetAppByKeyWithSecrets(ctx, appKey)
 	if err != nil {
 		return storage.App{}, nil, err
 	}
-	if app.Status != 1 {
-		return storage.App{}, nil, ErrAppDisabled
-	}
-	sec, err := e.keyring.Decrypt(app.AppSecretEnc)
-	if err != nil {
-		return storage.App{}, nil, fmt.Errorf("logic: decrypt app_secret: %w", err)
-	}
-	return app, sec, nil
+	return app, secrets[0], nil
 }
 
 // ResolveWebhookTarget decrypts an app's webhook configuration for analytics callbacks.
 func (e *Engine) ResolveWebhookTarget(ctx context.Context, appID int64) (analytics.WebhookTarget, bool) {
+	if e.appCacheTTL > 0 {
+		now := e.nowFunc()
+		e.appCacheMu.RLock()
+		entry, ok := e.appByID[appID]
+		e.appCacheMu.RUnlock()
+		if ok && entry.exp.After(now) {
+			if entry.notFound {
+				return analytics.WebhookTarget{}, false
+			}
+			if entry.webhookReady {
+				return entry.webhook, entry.webhookOK
+			}
+		}
+	}
 	app, err := e.store.GetAppByID(ctx, appID)
 	if err != nil || app.WebhookURL == "" {
+		if e.appCacheTTL > 0 && err == nil {
+			e.appCacheMu.Lock()
+			if entry, ok := e.appByID[appID]; ok {
+				entry.webhook = analytics.WebhookTarget{}
+				entry.webhookOK = false
+				entry.webhookReady = true
+				e.appByID[appID] = entry
+			}
+			e.appCacheMu.Unlock()
+		}
 		return analytics.WebhookTarget{}, false
 	}
 	var secret []byte
@@ -243,7 +285,18 @@ func (e *Engine) ResolveWebhookTarget(ctx context.Context, appID int64) (analyti
 			secret = dec
 		}
 	}
-	return analytics.WebhookTarget{URL: app.WebhookURL, Secret: secret}, true
+	target := analytics.WebhookTarget{URL: app.WebhookURL, Secret: secret}
+	if e.appCacheTTL > 0 {
+		e.appCacheMu.Lock()
+		if entry, ok := e.appByID[appID]; ok {
+			entry.webhook = target
+			entry.webhookOK = true
+			entry.webhookReady = true
+			e.appByID[appID] = entry
+		}
+		e.appCacheMu.Unlock()
+	}
+	return target, true
 }
 
 // RegisterConnectedDevice auto-registers or updates a device discovered via an authenticated
@@ -294,11 +347,10 @@ func (e *Engine) RegisterConnectedDevice(ctx context.Context, info gateway.Conne
 // GetAppVAPIDPublicKey returns the app's configured Web Push VAPID public key (if any).
 // Private keys are never returned.
 func (e *Engine) GetAppVAPIDPublicKey(ctx context.Context, appID int64) (string, error) {
-	app, err := e.store.GetAppByID(ctx, appID)
+	app, _, creds, err := e.getEnabledAppCached(ctx, appID)
 	if err != nil || app.Status != 1 {
 		return "", nil
 	}
-	creds := e.decryptVendorCreds(app)
 	if creds.WebPush == nil {
 		return "", nil
 	}
@@ -659,6 +711,11 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 	creds := e.decryptVendorCreds(app)
 	pacer := NewPacer(task.RateLimitQPS)
 
+	var tplCache *taskTemplateCache
+	if task.TemplateCode != "" {
+		tplCache = &taskTemplateCache{entries: make(map[string]*storage.Template)}
+	}
+
 	res := PushResult{TaskID: task.TaskID, EffectiveQoS: task.QoS}
 
 	checkpoint := func(cursor string) {
@@ -676,17 +733,43 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 		if err := json.Unmarshal(task.TargetExpr, &userIDs); err != nil {
 			return res, fmt.Errorf("logic: unmarshal user_ids: %w", err)
 		}
-		for _, uid := range userIDs {
+		if len(userIDs) == 1 {
 			if err := pacer.Wait(ctx); err != nil {
 				return res, err
 			}
-			on, off, sup, err := e.deliverToUser(ctx, app, creds, task, payload, uid, "", filterTimezone)
+			on, off, sup, err := e.deliverToUserWithDevices(ctx, app, creds, task, payload, userIDs[0], "", filterTimezone, nil, false, tplCache)
 			if err != nil {
 				return res, err
 			}
 			res.OnlineSent += on
 			res.OfflineSent += off
 			res.Suppressed += sup
+		} else {
+			const userChunkSize = 500
+			for start := 0; start < len(userIDs); start += userChunkSize {
+				end := min(start+userChunkSize, len(userIDs))
+				chunk := userIDs[start:end]
+				allDevs, err := e.store.ListActiveDevicesByUsers(ctx, app.AppID, chunk)
+				if err != nil {
+					return res, fmt.Errorf("logic: batch list active devices: %w", err)
+				}
+				byUser := make(map[string][]storage.Device, len(chunk))
+				for _, d := range allDevs {
+					byUser[d.UserID] = append(byUser[d.UserID], d)
+				}
+				for _, uid := range chunk {
+					if err := pacer.Wait(ctx); err != nil {
+						return res, err
+					}
+					on, off, sup, err := e.deliverToUserWithDevices(ctx, app, creds, task, payload, uid, "", filterTimezone, byUser[uid], true, tplCache)
+					if err != nil {
+						return res, err
+					}
+					res.OnlineSent += on
+					res.OfflineSent += off
+					res.Suppressed += sup
+				}
+			}
 		}
 
 	case "device":
@@ -709,7 +792,7 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				continue
 			}
 			if dev.UserID != "" && task.QoS == 1 {
-				on, off, sup, err := e.deliverToUser(ctx, app, creds, task, payload, dev.UserID, dev.DeviceID, filterTimezone)
+				on, off, sup, err := e.deliverToUserWithDevices(ctx, app, creds, task, payload, dev.UserID, dev.DeviceID, filterTimezone, nil, false, tplCache)
 				if err != nil {
 					return res, err
 				}
@@ -718,7 +801,7 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				res.Suppressed += sup
 			} else {
 				// Anonymous device (user_id == "") or QoS 0 device push bypasses user_inbox.
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneRealtime)
+				on, off, sup := e.deliverQoS0DeviceWithCache(ctx, app, creds, task, payload, dev, bus.LaneRealtime, tplCache)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
@@ -756,7 +839,7 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
+				on, off, sup := e.deliverQoS0DeviceWithCache(ctx, app, creds, task, payload, dev, bus.LaneBatch, tplCache)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
@@ -792,7 +875,7 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
+				on, off, sup := e.deliverQoS0DeviceWithCache(ctx, app, creds, task, payload, dev, bus.LaneBatch, tplCache)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
@@ -829,7 +912,7 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 				if err := pacer.Wait(ctx); err != nil {
 					return res, err
 				}
-				on, off, sup := e.deliverQoS0Device(ctx, app, creds, task, payload, dev, bus.LaneBatch)
+				on, off, sup := e.deliverQoS0DeviceWithCache(ctx, app, creds, task, payload, dev, bus.LaneBatch, tplCache)
 				res.OnlineSent += on
 				res.OfflineSent += off
 				res.Suppressed += sup
@@ -847,18 +930,26 @@ func (e *Engine) executeTask(ctx context.Context, app storage.App, task storage.
 	return res, nil
 }
 
-func (e *Engine) deliverToUser(
+func (e *Engine) deliverToUserWithDevices(
 	ctx context.Context,
 	app storage.App,
 	creds dispatcher.VendorCredentials,
 	task storage.PushTask,
 	payload PushPayload,
 	userID, targetDeviceID, filterTimezone string,
+	prefetched []storage.Device,
+	hasPrefetched bool,
+	tplCache *taskTemplateCache,
 ) (onlineSent, offlineSent, suppressed int, err error) {
 	now := e.nowFunc().UTC()
-	devices, err := e.store.ListActiveDevicesByUser(ctx, app.AppID, userID)
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("logic: list active devices for user %s: %w", userID, err)
+	var devices []storage.Device
+	if hasPrefetched {
+		devices = prefetched
+	} else {
+		devices, err = e.store.ListActiveDevicesByUser(ctx, app.AppID, userID)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("logic: list active devices for user %s: %w", userID, err)
+		}
 	}
 
 	// Filter eligible devices (targetDeviceID, timezone slice, DND) BEFORE consuming frequency quota
@@ -904,7 +995,7 @@ func (e *Engine) deliverToUser(
 
 	msgID := e.idGen.NextID()
 	var inboxSeq int64
-	pm := e.buildPushMessage(ctx, app.AppID, task, payload, primaryLocale, msgID, 0)
+	pm := e.buildPushMessageWithCache(ctx, app.AppID, task, payload, primaryLocale, msgID, 0, tplCache)
 
 	// Persist QoS 1 message with authoritative user_seq allocation before pushing online.
 	if task.QoS == 1 {
@@ -955,7 +1046,7 @@ func (e *Engine) deliverToUser(
 		if dev.Vendor == "" || dev.Vendor == "none" {
 			continue
 		}
-		devPM := e.buildPushMessage(ctx, app.AppID, task, payload, dev.Locale, msgID, inboxSeq)
+		devPM := e.buildPushMessageWithCache(ctx, app.AppID, task, payload, dev.Locale, msgID, inboxSeq, tplCache)
 		if e.asyncVendorDispatch && e.bus != nil {
 			if e.enqueueVendorJob(ctx, bus.LaneRealtime, VendorPushEnvelopePayload{
 				AppID: app.AppID, TaskID: task.TaskID, MsgID: msgID, UserID: userID, DeviceID: dev.DeviceID,
@@ -979,7 +1070,7 @@ func (e *Engine) deliverToUser(
 	return onlineSent, offlineSent, suppressed, nil
 }
 
-func (e *Engine) deliverQoS0Device(
+func (e *Engine) deliverQoS0DeviceWithCache(
 	ctx context.Context,
 	app storage.App,
 	creds dispatcher.VendorCredentials,
@@ -987,6 +1078,7 @@ func (e *Engine) deliverQoS0Device(
 	payload PushPayload,
 	dev storage.Device,
 	vendorLane bus.Lane,
+	tplCache *taskTemplateCache,
 ) (onlineSent, offlineSent, suppressed int) {
 	now := e.nowFunc().UTC()
 	if IsInDND(dev, now) {
@@ -1000,7 +1092,7 @@ func (e *Engine) deliverQoS0Device(
 	}
 
 	msgID := e.idGen.NextID()
-	pm := e.buildPushMessage(ctx, app.AppID, task, payload, dev.Locale, msgID, 0)
+	pm := e.buildPushMessageWithCache(ctx, app.AppID, task, payload, dev.Locale, msgID, 0, tplCache)
 
 	if e.analytics != nil {
 		_ = e.analytics.Record(ctx, analytics.Event{
@@ -1034,14 +1126,36 @@ func (e *Engine) deliverQoS0Device(
 	return 0, 0, 0
 }
 
-func (e *Engine) buildPushMessage(ctx context.Context, appID int64, task storage.PushTask, payload PushPayload, locale string, msgID, inboxSeq int64) protocol.PushMessage {
+func (e *Engine) buildPushMessageWithCache(ctx context.Context, appID int64, task storage.PushTask, payload PushPayload, locale string, msgID, inboxSeq int64, tplCache *taskTemplateCache) protocol.PushMessage {
 	now := e.nowFunc().UTC()
 	title := payload.Title
 	body := payload.Body
 	extra := maps.Clone(payload.Extra)
 
 	if task.TemplateCode != "" {
-		if tpl, err := ResolveTemplate(ctx, e.store, appID, task.TemplateCode, locale); err == nil {
+		var (
+			tpl storage.Template
+			ok  bool
+		)
+		if tplCache != nil {
+			if cached, hit := tplCache.entries[locale]; hit {
+				if cached != nil {
+					tpl = *cached
+					ok = true
+				}
+			} else if resolved, err := ResolveTemplate(ctx, e.store, appID, task.TemplateCode, locale); err == nil {
+				cp := resolved
+				tplCache.entries[locale] = &cp
+				tpl = resolved
+				ok = true
+			} else {
+				tplCache.entries[locale] = nil
+			}
+		} else if resolved, err := ResolveTemplate(ctx, e.store, appID, task.TemplateCode, locale); err == nil {
+			tpl = resolved
+			ok = true
+		}
+		if ok {
 			var tplExtra map[string]string
 			title, body, tplExtra = RenderTemplate(tpl.TitleTpl, tpl.BodyTpl, tpl.ExtraTpl, payload.Vars)
 			if extra == nil && len(tplExtra) > 0 {

@@ -19,12 +19,14 @@
     showSkeleton: false,
     loadError: "",
     overview: { tenant_count: 0, app_count: 0, active_connections: 0, recent_dlq_count: 0, funnel_totals: {}, partition_health: {} },
-    tenants: [],
-    apps: [],
-    admins: [],
-    auditLogs: [],
+    recentAuditLogs: [],
+    tenantsPage: UI.createPageState(20),
+    appsPage: UI.createPageState(20),
+    adminsPage: UI.createPageState(20),
+    auditPage: UI.createPageState(20),
     tenantSearch: "",
     appSearch: "",
+    adminSearch: "",
     auditSearch: "",
     lastRotateResult: null,
   };
@@ -35,6 +37,7 @@
     state.activeView = VALID_VIEWS.includes(view) ? view : "overview";
     UI.syncViewToUrl(state.activeView, replace);
     renderAll();
+    if (state.authenticated) loadActiveView();
   }
 
   window.addEventListener("popstate", () => {
@@ -42,6 +45,7 @@
     if (next !== state.activeView) {
       state.activeView = next;
       renderAll();
+      if (state.authenticated) loadActiveView();
     }
   });
 
@@ -65,48 +69,134 @@
     return data;
   }
 
-  async function loadAll() {
-    state.loadError = "";
-    let shownAt = 0;
-    if (skeletonTimer) clearTimeout(skeletonTimer);
-    if (state.authenticated) {
-      state.loading = true;
-      skeletonTimer = setTimeout(() => {
-        if (state.loading) {
-          state.showSkeleton = true;
-          shownAt = Date.now();
-          renderViewContent();
-        }
-      }, 180);
+  function buildPageQuery(ps, extra) {
+    const params = new URLSearchParams();
+    params.set("limit", String(ps.limit));
+    const cur = ps.cursors[ps.page - 1] || "";
+    if (cur) params.set("cursor", cur);
+    if (extra) {
+      Object.entries(extra).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && String(v).trim() !== "") params.set(k, String(v).trim());
+      });
     }
+    return params.toString();
+  }
 
+  async function initSession() {
     try {
       const me = await api("GET", "/admin/v1/me");
       state.authenticated = true;
       state.csrfToken = me.csrf_token || "";
       state.adminUser = me;
+      renderAll();
+      await loadActiveView();
     } catch (_) {
-      if (skeletonTimer) clearTimeout(skeletonTimer);
-      state.loading = false;
-      state.showSkeleton = false;
       state.authenticated = false;
       renderAll();
-      return;
     }
+  }
+
+  async function loadOverview() {
+    const [ov, auRes] = await Promise.all([
+      api("GET", "/admin/v1/overview"),
+      api("GET", "/admin/v1/audit-logs?limit=5"),
+    ]);
+    state.overview = ov || state.overview;
+    state.recentAuditLogs = auRes.audit_logs || [];
+  }
+
+  async function loadListPage(ps, url, key, onDone) {
+    const seq = ++ps.reqSeq;
+    ps.loading = true;
+    ps.error = "";
+    try {
+      const res = await api("GET", url);
+      if (seq !== ps.reqSeq) return;
+      ps.items = res[key] || [];
+      ps.nextCursor = res.next_cursor || "";
+      ps.hasMore = Boolean(res.has_more);
+      if (onDone) onDone();
+    } catch (err) {
+      if (seq !== ps.reqSeq) return;
+      ps.error = err.message || t("common.loadFailedDesc");
+      state.loadError = ps.error;
+    } finally {
+      if (seq === ps.reqSeq) {
+        ps.loading = false;
+        if (onDone) onDone();
+      }
+    }
+  }
+
+  async function loadTenantsPage(partial) {
+    const q = buildPageQuery(state.tenantsPage, { q: state.tenantSearch });
+    await loadListPage(state.tenantsPage, `/admin/v1/tenants?${q}`, "tenants", () => {
+      if (state.activeView === "tenants") {
+        if (partial && document.getElementById("tenants-tbody")) updateTenantsTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadAppsPage(partial) {
+    const q = buildPageQuery(state.appsPage, { q: state.appSearch });
+    await loadListPage(state.appsPage, `/admin/v1/apps?${q}`, "apps", () => {
+      if (state.activeView === "apps") {
+        if (partial && document.getElementById("apps-tbody")) updateAppsTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadAdminsPage(partial) {
+    const q = buildPageQuery(state.adminsPage, { q: state.adminSearch });
+    await loadListPage(state.adminsPage, `/admin/v1/admins?${q}`, "admins", () => {
+      if (state.activeView === "admins") {
+        if (partial && document.getElementById("admins-tbody")) updateAdminsTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadAuditPage(partial) {
+    const q = buildPageQuery(state.auditPage, { q: state.auditSearch });
+    await loadListPage(state.auditPage, `/admin/v1/audit-logs?${q}`, "audit_logs", () => {
+      if (state.activeView === "audit") {
+        if (partial && document.getElementById("audit-tbody")) updateAuditTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadActiveView() {
+    if (!state.authenticated) return;
+    state.loadError = "";
+    let shownAt = 0;
+    if (skeletonTimer) clearTimeout(skeletonTimer);
+    state.loading = true;
+    skeletonTimer = setTimeout(() => {
+      if (state.loading) {
+        state.showSkeleton = true;
+        shownAt = Date.now();
+        renderViewContent();
+      }
+    }, 180);
 
     try {
-      const [ov, tRes, aRes, adRes, auRes] = await Promise.all([
-        api("GET", "/admin/v1/overview"),
-        api("GET", "/admin/v1/tenants"),
-        api("GET", "/admin/v1/apps"),
-        api("GET", "/admin/v1/admins"),
-        api("GET", "/admin/v1/audit-logs"),
-      ]);
-      state.overview = ov || state.overview;
-      state.tenants = tRes.tenants || [];
-      state.apps = aRes.apps || [];
-      state.admins = adRes.admins || [];
-      state.auditLogs = auRes.audit_logs || [];
+      if (state.activeView === "overview") {
+        await loadOverview();
+      } else if (state.activeView === "tenants") {
+        await loadTenantsPage(false);
+      } else if (state.activeView === "apps") {
+        await loadAppsPage(false);
+      } else if (state.activeView === "admins") {
+        await loadAdminsPage(false);
+      } else if (state.activeView === "security") {
+        const ov = await api("GET", "/admin/v1/overview");
+        state.overview = ov || state.overview;
+      } else if (state.activeView === "audit") {
+        await loadAuditPage(false);
+      }
     } catch (err) {
       state.loadError = err.message || t("common.loadFailedDesc");
     } finally {
@@ -124,6 +214,30 @@
       }
     }
   }
+
+  function loadAll() {
+    return state.authenticated ? loadActiveView() : initSession();
+  }
+
+  const debouncedTenantSearch = UI.debounce(() => {
+    UI.resetPageState(state.tenantsPage);
+    loadTenantsPage(true);
+  }, 250);
+
+  const debouncedAppSearch = UI.debounce(() => {
+    UI.resetPageState(state.appsPage);
+    loadAppsPage(true);
+  }, 250);
+
+  const debouncedAdminSearch = UI.debounce(() => {
+    UI.resetPageState(state.adminsPage);
+    loadAdminsPage(true);
+  }, 250);
+
+  const debouncedAuditSearch = UI.debounce(() => {
+    UI.resetPageState(state.auditPage);
+    loadAuditPage(true);
+  }, 250);
 
   function renderAuthView() {
     document.title = t("admin.docTitle");
@@ -214,7 +328,7 @@
     const ov = state.overview;
     const ph = ov.partition_health || {};
     const phOk = !ph.inbox_default_non_empty && !ph.logs_default_non_empty;
-    const recentAud = state.auditLogs.slice(0, 5);
+    const recentAud = state.recentAuditLogs.slice(0, 5);
     const dlqCount = Number(ov.recent_dlq_count || 0);
 
     return (
@@ -260,12 +374,10 @@
   }
 
   function renderTenantsRows() {
-    const q = state.tenantSearch.toLowerCase();
-    const filtered = state.tenants.filter((tItem) =>
-      !q || tItem.slug.toLowerCase().includes(q) || tItem.name.toLowerCase().includes(q) || String(tItem.tenant_id).includes(q)
-    );
+    const filtered = state.tenantsPage.items;
+    const q = state.tenantSearch.trim();
     if (!filtered.length) {
-      if (state.tenants.length > 0 && q) {
+      if (q) {
         return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
@@ -294,6 +406,11 @@
     )).join("");
   }
 
+  function renderTenantsPagination() {
+    const ps = state.tenantsPage;
+    return UI.renderPagination({ id: "tenants", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderTenants() {
     return (
       pageHeaderHtml(
@@ -306,17 +423,16 @@
         ? UI.renderSkeleton("skeleton-h-table")
         : '<div class="shadcn-card">' +
           `<div class="table-toolbar"><input id="inp-t-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("admin.tenants.searchPlaceholder"))}" value="${esc(state.tenantSearch)}" placeholder="${esc(t("admin.tenants.searchPlaceholder"))}" /></div>` +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.tenantId"))}</th><th>${esc(t("common.slug"))}</th><th>${esc(t("common.name"))}</th><th>${esc(t("admin.tenants.colSso"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="tenants-tbody">${renderTenantsRows()}</tbody></table></div></div>`)
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.tenantId"))}</th><th>${esc(t("common.slug"))}</th><th>${esc(t("common.name"))}</th><th>${esc(t("admin.tenants.colSso"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="tenants-tbody">${renderTenantsRows()}</tbody></table></div>` +
+          `<div id="tenants-pg">${renderTenantsPagination()}</div></div>`)
     );
   }
 
   function renderAppsRows() {
-    const q = state.appSearch.toLowerCase();
-    const filtered = state.apps.filter((a) =>
-      !q || a.app_key.toLowerCase().includes(q) || a.name.toLowerCase().includes(q) || String(a.app_id).includes(q)
-    );
+    const filtered = state.appsPage.items;
+    const q = state.appSearch.trim();
     if (!filtered.length) {
-      if (state.apps.length > 0 && q) {
+      if (q) {
         return `<tr><td colspan="8" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
@@ -344,6 +460,11 @@
     )).join("");
   }
 
+  function renderAppsPagination() {
+    const ps = state.appsPage;
+    return UI.renderPagination({ id: "apps", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderApps() {
     return (
       pageHeaderHtml(
@@ -356,8 +477,43 @@
         ? UI.renderSkeleton("skeleton-h-table")
         : '<div class="shadcn-card">' +
           `<div class="table-toolbar"><input id="inp-a-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("admin.apps.searchPlaceholder"))}" value="${esc(state.appSearch)}" placeholder="${esc(t("admin.apps.searchPlaceholder"))}" /></div>` +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.appId"))}</th><th>${esc(t("admin.apps.colTenant"))}</th><th>${esc(t("common.appKey"))}</th><th>${esc(t("common.name"))}</th><th class="text-right">${esc(t("admin.apps.colQps"))}</th><th class="text-right">${esc(t("admin.apps.colDailyCap"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="apps-tbody">${renderAppsRows()}</tbody></table></div></div>`)
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("common.appId"))}</th><th>${esc(t("admin.apps.colTenant"))}</th><th>${esc(t("common.appKey"))}</th><th>${esc(t("common.name"))}</th><th class="text-right">${esc(t("admin.apps.colQps"))}</th><th class="text-right">${esc(t("admin.apps.colDailyCap"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="apps-tbody">${renderAppsRows()}</tbody></table></div>` +
+          `<div id="apps-pg">${renderAppsPagination()}</div></div>`)
     );
+  }
+
+  function renderAdminsRows() {
+    const items = state.adminsPage.items;
+    if (!items.length) {
+      if (state.adminSearch.trim()) {
+        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-admin-search",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        title: t("admin.admins.empty"),
+        description: t("admin.admins.emptyDesc"),
+        actionLabel: t("admin.admins.newBtn"),
+        actionAttr: 'data-open-new-admin="1"',
+      })}</td></tr>`;
+    }
+    return items.map((a) => (
+      "<tr>" +
+      `<td class="mono text-11 tabular-nums">${esc(a.admin_id)}</td>` +
+      `<td class="font-medium">${esc(a.username)}</td>` +
+      `<td class="text-muted">${esc(a.email || "—")}</td>` +
+      `<td>${UI.statusBadge(a.status === 1 ? "Active" : "Disabled")}</td>` +
+      `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(a.last_login_at))}</td>` +
+      `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(a.created_at))}</td></tr>`
+    )).join("");
+  }
+
+  function renderAdminsPagination() {
+    const ps = state.adminsPage;
+    return UI.renderPagination({ id: "admins", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
   }
 
   function renderAdmins() {
@@ -370,24 +526,10 @@
       renderErrorIfAny() +
       (state.showSkeleton
         ? UI.renderSkeleton("skeleton-h-table")
-        : `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("admin.admins.colAdminId"))}</th><th>${esc(t("admin.admins.colUsername"))}</th><th>${esc(t("admin.admins.colEmail"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("admin.admins.colLastLogin"))}</th><th>${esc(t("common.created"))}</th></tr></thead><tbody>` +
-          (state.admins.length
-            ? state.admins.map((a) => (
-                "<tr>" +
-                `<td class="mono text-11 tabular-nums">${esc(a.admin_id)}</td>` +
-                `<td class="font-medium">${esc(a.username)}</td>` +
-                `<td class="text-muted">${esc(a.email || "—")}</td>` +
-                `<td>${UI.statusBadge(a.status === 1 ? "Active" : "Disabled")}</td>` +
-                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(a.last_login_at))}</td>` +
-                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(a.created_at))}</td></tr>`
-              )).join("")
-            : `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
-                title: t("admin.admins.empty"),
-                description: t("admin.admins.emptyDesc"),
-                actionLabel: t("admin.admins.newBtn"),
-                actionAttr: 'data-open-new-admin="1"',
-              })}</td></tr>`) +
-          "</tbody></table></div></div>")
+        : '<div class="shadcn-card">' +
+          `<div class="table-toolbar"><input id="inp-ad-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("common.search"))}" value="${esc(state.adminSearch)}" placeholder="${esc(t("common.search"))}" /></div>` +
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("admin.admins.colAdminId"))}</th><th>${esc(t("admin.admins.colUsername"))}</th><th>${esc(t("admin.admins.colEmail"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("admin.admins.colLastLogin"))}</th><th>${esc(t("common.created"))}</th></tr></thead><tbody id="admins-tbody">${renderAdminsRows()}</tbody></table></div>` +
+          `<div id="admins-pg">${renderAdminsPagination()}</div></div>`)
     );
   }
 
@@ -423,12 +565,10 @@
   }
 
   function renderAuditRows() {
-    const q = state.auditSearch.toLowerCase();
-    const filtered = state.auditLogs.filter((l) =>
-      !q || (l.action || "").toLowerCase().includes(q) || (l.target || "").toLowerCase().includes(q) || String(l.actor_id).includes(q)
-    );
+    const filtered = state.auditPage.items;
+    const q = state.auditSearch.trim();
     if (!filtered.length) {
-      if (state.auditLogs.length > 0 && q) {
+      if (q) {
         return `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
@@ -453,6 +593,11 @@
     )).join("");
   }
 
+  function renderAuditPagination() {
+    const ps = state.auditPage;
+    return UI.renderPagination({ id: "audit", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderAudit() {
     return (
       pageHeaderHtml(
@@ -465,12 +610,14 @@
         ? UI.renderSkeleton("skeleton-h-table")
         : '<div class="shadcn-card">' +
           `<div class="table-toolbar"><input id="inp-aud-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("admin.audit.searchPlaceholder"))}" value="${esc(state.auditSearch)}" placeholder="${esc(t("admin.audit.searchPlaceholder"))}" /></div>` +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("admin.audit.colAction"))}</th><th>${esc(t("admin.audit.colActor"))}</th><th>${esc(t("admin.audit.colIp"))}</th><th>${esc(t("admin.audit.colTenant"))}</th><th>${esc(t("admin.audit.colTarget"))}</th><th>${esc(t("common.timestamp"))}</th><th class="text-right">${esc(t("admin.audit.colDiff"))}</th></tr></thead><tbody id="audit-tbody">${renderAuditRows()}</tbody></table></div></div>`)
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("admin.audit.colAction"))}</th><th>${esc(t("admin.audit.colActor"))}</th><th>${esc(t("admin.audit.colIp"))}</th><th>${esc(t("admin.audit.colTenant"))}</th><th>${esc(t("admin.audit.colTarget"))}</th><th>${esc(t("common.timestamp"))}</th><th class="text-right">${esc(t("admin.audit.colDiff"))}</th></tr></thead><tbody id="audit-tbody">${renderAuditRows()}</tbody></table></div>` +
+          `<div id="audit-pg">${renderAuditPagination()}</div></div>`)
     );
   }
 
   function openAuditModal(id) {
-    const item = state.auditLogs.find((x) => String(x.id) === String(id));
+    const item = state.auditPage.items.find((x) => String(x.id) === String(id)) ||
+      state.recentAuditLogs.find((x) => String(x.id) === String(id));
     const j = JSON.stringify(item || {}, null, 2);
     UI.openModal({
       title: t("admin.audit.modalTitle", { action: item?.action || "" }),
@@ -531,7 +678,7 @@
       title: t("admin.apps.createTitle"),
       bodyHtml:
         '<form id="na-form" class="stack-md" novalidate>' +
-        `<div><label class="field-label" for="na-tid">${esc(t("common.tenantId"))}</label><input id="na-tid" class="shadcn-input mono" value="${esc(state.tenants[0]?.tenant_id || "1")}" required /></div>` +
+        `<div><label class="field-label" for="na-tid">${esc(t("common.tenantId"))}</label><input id="na-tid" class="shadcn-input mono" value="${esc(state.tenantsPage.items[0]?.tenant_id || "1")}" required /></div>` +
         `<div><label class="field-label" for="na-key">${esc(t("common.appKey"))}</label><input id="na-key" class="shadcn-input mono" placeholder="acme_prod" required /></div>` +
         `<div><label class="field-label" for="na-name">${esc(t("common.name"))}</label><input id="na-name" class="shadcn-input" placeholder="Acme Prod" required /></div>` +
         `<div class="form-grid-2"><div><label class="field-label" for="na-qps">${esc(t("admin.apps.qpsLimitLabel"))}</label><input id="na-qps" type="number" min="0" class="shadcn-input mono tabular-nums" value="1000" /></div>` +
@@ -582,7 +729,7 @@
   }
 
   function openEditAppModal(appId) {
-    const a = state.apps.find((x) => String(x.app_id) === String(appId));
+    const a = state.appsPage.items.find((x) => String(x.app_id) === String(appId));
     if (!a) return;
     UI.openModal({
       title: t("admin.apps.editTitle", { appKey: a.app_key }),
@@ -666,7 +813,8 @@
       state.tenantSearch = "";
       const inp = document.getElementById("inp-t-search");
       if (inp) { inp.value = ""; inp.focus(); }
-      updateTenantsTable();
+      UI.resetPageState(state.tenantsPage);
+      loadTenantsPage(true);
     });
     document.querySelectorAll("[data-toggle-tenant]").forEach((b) =>
       b.addEventListener("click", async () => {
@@ -733,11 +881,36 @@
     );
   }
 
+  function bindPageControls(containerId, ps, loader) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    UI.bindPagination(el, containerId.replace(/-pg$/, ""), {
+      onPrev: () => {
+        if (ps.page <= 1) return;
+        ps.page--;
+        loader(true);
+      },
+      onNext: () => {
+        if (!ps.hasMore || !ps.nextCursor) return;
+        ps.cursors[ps.page] = ps.nextCursor;
+        ps.page++;
+        loader(true);
+      },
+      onLimitChange: (lim) => {
+        ps.limit = lim;
+        UI.resetPageState(ps);
+        loader(true);
+      },
+    });
+  }
+
   function updateTenantsTable() {
     const tbody = document.getElementById("tenants-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = renderTenantsRows();
+    if (tbody) tbody.innerHTML = renderTenantsRows();
+    const pg = document.getElementById("tenants-pg");
+    if (pg) pg.innerHTML = renderTenantsPagination();
     bindTenantRowActions();
+    bindPageControls("tenants-pg", state.tenantsPage, loadTenantsPage);
   }
 
   function bindAppsRowActions() {
@@ -749,7 +922,8 @@
       state.appSearch = "";
       const inp = document.getElementById("inp-a-search");
       if (inp) { inp.value = ""; inp.focus(); }
-      updateAppsTable();
+      UI.resetPageState(state.appsPage);
+      loadAppsPage(true);
     });
     UI.bindClickableRows(document, "tr[data-edit-app]", (row) => openEditAppModal(row.getAttribute("data-edit-app")));
     document.querySelectorAll("button[data-edit-app]").forEach((b) =>
@@ -762,9 +936,34 @@
 
   function updateAppsTable() {
     const tbody = document.getElementById("apps-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = renderAppsRows();
+    if (tbody) tbody.innerHTML = renderAppsRows();
+    const pg = document.getElementById("apps-pg");
+    if (pg) pg.innerHTML = renderAppsPagination();
     bindAppsRowActions();
+    bindPageControls("apps-pg", state.appsPage, loadAppsPage);
+  }
+
+  function bindAdminsRowActions() {
+    document.querySelectorAll("[data-open-new-admin]").forEach((b) =>
+      b.addEventListener("click", openNewAdminModal)
+    );
+    const clr = document.getElementById("btn-clear-admin-search");
+    if (clr) clr.addEventListener("click", () => {
+      state.adminSearch = "";
+      const inp = document.getElementById("inp-ad-search");
+      if (inp) { inp.value = ""; inp.focus(); }
+      UI.resetPageState(state.adminsPage);
+      loadAdminsPage(true);
+    });
+  }
+
+  function updateAdminsTable() {
+    const tbody = document.getElementById("admins-tbody");
+    if (tbody) tbody.innerHTML = renderAdminsRows();
+    const pg = document.getElementById("admins-pg");
+    if (pg) pg.innerHTML = renderAdminsPagination();
+    bindAdminsRowActions();
+    bindPageControls("admins-pg", state.adminsPage, loadAdminsPage);
   }
 
   function bindAuditRowActions() {
@@ -773,7 +972,8 @@
       state.auditSearch = "";
       const inp = document.getElementById("inp-aud-search");
       if (inp) { inp.value = ""; inp.focus(); }
-      updateAuditTable();
+      UI.resetPageState(state.auditPage);
+      loadAuditPage(true);
     });
     UI.bindClickableRows(document, "tr[data-diff-id]", (row) => openAuditModal(row.getAttribute("data-diff-id")));
     document.querySelectorAll("button[data-diff-id]").forEach((b) =>
@@ -786,9 +986,11 @@
 
   function updateAuditTable() {
     const tbody = document.getElementById("audit-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = renderAuditRows();
+    if (tbody) tbody.innerHTML = renderAuditRows();
+    const pg = document.getElementById("audit-pg");
+    if (pg) pg.innerHTML = renderAuditPagination();
     bindAuditRowActions();
+    bindPageControls("audit-pg", state.auditPage, loadAuditPage);
   }
 
   function bindView() {
@@ -838,30 +1040,36 @@
       const ts = document.getElementById("inp-t-search");
       if (ts) ts.addEventListener("input", (e) => {
         state.tenantSearch = e.target.value;
-        updateTenantsTable();
+        debouncedTenantSearch();
       });
       const nt = document.getElementById("btn-new-tenant");
       if (nt) nt.addEventListener("click", openNewTenantModal);
       bindTenantRowActions();
+      bindPageControls("tenants-pg", state.tenantsPage, loadTenantsPage);
     }
 
     if (state.activeView === "apps") {
       const as = document.getElementById("inp-a-search");
       if (as) as.addEventListener("input", (e) => {
         state.appSearch = e.target.value;
-        updateAppsTable();
+        debouncedAppSearch();
       });
       const na = document.getElementById("btn-new-app");
       if (na) na.addEventListener("click", openNewAppModal);
       bindAppsRowActions();
+      bindPageControls("apps-pg", state.appsPage, loadAppsPage);
     }
 
     if (state.activeView === "admins") {
+      const ads = document.getElementById("inp-ad-search");
+      if (ads) ads.addEventListener("input", (e) => {
+        state.adminSearch = e.target.value;
+        debouncedAdminSearch();
+      });
       const na = document.getElementById("btn-new-admin");
       if (na) na.addEventListener("click", openNewAdminModal);
-      document.querySelectorAll("[data-open-new-admin]").forEach((b) =>
-        b.addEventListener("click", openNewAdminModal)
-      );
+      bindAdminsRowActions();
+      bindPageControls("admins-pg", state.adminsPage, loadAdminsPage);
     }
 
     if (state.activeView === "security") {
@@ -895,11 +1103,12 @@
       const as = document.getElementById("inp-aud-search");
       if (as) as.addEventListener("input", (e) => {
         state.auditSearch = e.target.value;
-        updateAuditTable();
+        debouncedAuditSearch();
       });
       const rf = document.getElementById("btn-rf-audit");
       if (rf) rf.addEventListener("click", loadAll);
       bindAuditRowActions();
+      bindPageControls("audit-pg", state.auditPage, loadAuditPage);
     }
   }
 
@@ -950,5 +1159,5 @@
   UI.initLang(() => renderAll());
   UI.initTheme(() => { if (state.authenticated && state.activeView === "overview") renderViewContent(); });
   UI.syncViewToUrl(state.activeView, true);
-  loadAll();
+  initSession();
 })();

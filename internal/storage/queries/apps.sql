@@ -31,3 +31,6 @@ UPDATE apps
 SET app_secret_enc = $2,
     updated_at = NOW()
 WHERE app_id = $1;
+
+-- name: CountApps :one
+SELECT COUNT(*)::BIGINT FROM apps;

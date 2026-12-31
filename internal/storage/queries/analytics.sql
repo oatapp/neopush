@@ -32,6 +32,13 @@ SELECT event_type, total
 FROM task_funnel_stats
 WHERE app_id = $1 AND task_id = $2;
 
+-- name: GetTasksFunnelStats :many
+-- 批量汇总多个任务的五级漏斗与异常终态统计，避免概览页 N+1 查询
+SELECT event_type, COALESCE(SUM(total), 0)::BIGINT AS total
+FROM task_funnel_stats
+WHERE app_id = $1 AND task_id = ANY($2::BIGINT[])
+GROUP BY event_type;
+
 -- name: ReconcileTaskFunnelStats :many
 -- 兜底对账查询（带 created_at 分区裁剪，仅限离线校准使用）
 SELECT event_type, COUNT(*)::BIGINT AS total
@@ -45,4 +52,5 @@ GROUP BY event_type;
 -- 分区维护健康检查：任一 DEFAULT 分区非空即触发告警
 SELECT
     EXISTS (SELECT 1 FROM user_inbox_default LIMIT 1)    AS inbox_default_non_empty,
-    EXISTS (SELECT 1 FROM delivery_logs_default LIMIT 1) AS logs_default_non_empty;
+    EXISTS (SELECT 1 FROM delivery_logs_default LIMIT 1) AS logs_default_non_empty,
+    EXISTS (SELECT 1 FROM audit_logs_default LIMIT 1)    AS audit_logs_default_non_empty;

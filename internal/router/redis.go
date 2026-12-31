@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -39,14 +40,51 @@ end
 return cur
 `)
 
-// RedisRouter implements Router backed by Redis Hashes and Lua CAS scripts.
+const defaultGWAliveCacheTTL = 2 * time.Second
+
+// RedisRouter implements Router backed by Redis Hashes and Lua CAS scripts,
+// with a short positive gateway-liveness cache to avoid redundant EXISTS RTTs on every push.
 type RedisRouter struct {
-	client redis.UniversalClient
+	client       redis.UniversalClient
+	gwAliveMu    sync.RWMutex
+	gwAliveCache map[string]time.Time
+	gwCacheTTL   time.Duration
 }
 
 // NewRedisRouter wraps a configured go-redis universal client (standalone, Sentinel, or Cluster).
 func NewRedisRouter(client redis.UniversalClient) *RedisRouter {
-	return &RedisRouter{client: client}
+	return &RedisRouter{
+		client:       client,
+		gwAliveCache: make(map[string]time.Time),
+		gwCacheTTL:   defaultGWAliveCacheTTL,
+	}
+}
+
+func (r *RedisRouter) isGatewayAliveCached(ctx context.Context, gatewayID string) (bool, error) {
+	now := time.Now()
+	r.gwAliveMu.RLock()
+	exp, ok := r.gwAliveCache[gatewayID]
+	r.gwAliveMu.RUnlock()
+	if ok && exp.After(now) {
+		return true, nil
+	}
+	alive, err := r.IsGatewayAlive(ctx, gatewayID)
+	if err != nil {
+		return false, err
+	}
+	if alive {
+		r.gwAliveMu.Lock()
+		if len(r.gwAliveCache) > 4096 {
+			for k, e := range r.gwAliveCache {
+				if !e.After(now) {
+					delete(r.gwAliveCache, k)
+				}
+			}
+		}
+		r.gwAliveCache[gatewayID] = now.Add(r.gwCacheTTL)
+		r.gwAliveMu.Unlock()
+	}
+	return alive, nil
 }
 
 func routeKey(appID int64, userID string) string {
@@ -101,7 +139,7 @@ func (r *RedisRouter) GetUserRoutes(ctx context.Context, appID int64, userID str
 		}
 		alive, checked := gwCache[rt.GatewayID]
 		if !checked {
-			alive, err = r.IsGatewayAlive(ctx, rt.GatewayID)
+			alive, err = r.isGatewayAliveCached(ctx, rt.GatewayID)
 			if err != nil {
 				return nil, err
 			}

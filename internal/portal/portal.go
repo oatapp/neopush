@@ -408,13 +408,21 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
-	apps, err := s.store.ListAppsByTenant(r.Context(), tenantID)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListAppsPage(r.Context(), storage.AppListFilter{
+		TenantID: tenantID,
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(apps))
-	for _, a := range apps {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, a := range page.Items {
 		out = append(out, map[string]any{
 			"app_id":         strconv.FormatInt(a.AppID, 10),
 			"tenant_id":      strconv.FormatInt(a.TenantID, 10),
@@ -428,7 +436,12 @@ func (s *Service) handleListApps(w http.ResponseWriter, r *http.Request) {
 			"created_at":     a.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"apps": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apps":        out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleCreateApp(w http.ResponseWriter, r *http.Request) {
@@ -494,6 +507,9 @@ func (s *Service) handleUpdateVendorConfigs(w http.ResponseWriter, r *http.Reque
 	if err := s.store.UpdateAppVendorConfigs(r.Context(), app.AppID, enc); err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if s.opts.OnInvalidateSecret != nil {
+		s.opts.OnInvalidateSecret(app.AppID)
 	}
 	s.recordAudit(r, p.UserID, "portal.vendor_configs.update", tenantID, app.AppID, app.AppKey, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -575,6 +591,9 @@ func (s *Service) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if s.opts.OnInvalidateSecret != nil {
+		s.opts.OnInvalidateSecret(app.AppID)
+	}
 	s.recordAudit(r, p.UserID, "portal.webhook.update", tenantID, app.AppID, app.AppKey, map[string]any{"webhook_url": req.WebhookURL})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -646,33 +665,55 @@ func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, code, msg)
 		return
 	}
-	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 50)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	statusPtr, err := parseTaskStatusParam(r.URL.Query().Get("status"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
+		Status: statusPtr,
+		Search: q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(tasks))
-	for _, t := range tasks {
-		out = append(out, map[string]any{
-			"task_id":          strconv.FormatInt(t.TaskID, 10),
-			"app_id":           strconv.FormatInt(t.AppID, 10),
-			"biz_msg_id":       t.BizMsgID,
-			"target_type":      t.TargetType,
-			"target_expr":      t.TargetExpr,
-			"template_code":    t.TemplateCode,
-			"payload":          t.Payload,
-			"qos":              t.QoS,
-			"collapse_key":     t.CollapseKey,
-			"ttl_sec":          t.TTLSec,
-			"rate_limit_qps":   t.RateLimitQPS,
-			"status":           t.Status,
-			"schedule_at":      t.ScheduleAt,
-			"respect_timezone": t.RespectTimezone,
-			"created_at":       t.CreatedAt,
-			"updated_at":       t.UpdatedAt,
-		})
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, t := range page.Items {
+		out = append(out, toPortalTaskMap(t))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":       out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
+}
+
+func toPortalTaskMap(t storage.PushTask) map[string]any {
+	return map[string]any{
+		"task_id":          strconv.FormatInt(t.TaskID, 10),
+		"app_id":           strconv.FormatInt(t.AppID, 10),
+		"biz_msg_id":       t.BizMsgID,
+		"target_type":      t.TargetType,
+		"target_expr":      t.TargetExpr,
+		"template_code":    t.TemplateCode,
+		"payload":          t.Payload,
+		"qos":              t.QoS,
+		"collapse_key":     t.CollapseKey,
+		"ttl_sec":          t.TTLSec,
+		"rate_limit_qps":   t.RateLimitQPS,
+		"status":           t.Status,
+		"schedule_at":      t.ScheduleAt,
+		"respect_timezone": t.RespectTimezone,
+		"created_at":       t.CreatedAt,
+		"updated_at":       t.UpdatedAt,
+	}
 }
 
 func toPortalDeviceMap(d storage.Device) map[string]any {
@@ -711,12 +752,17 @@ func (s *Service) handleAppOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, code, msg)
 		return
 	}
-	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 20)
+	devCount, err := s.store.CountActiveDevicesByApp(r.Context(), app.AppID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	devs, err := s.store.ListActiveDevicesByApp(r.Context(), app.AppID, "", 100)
+	taskCount, err := s.store.CountPushTasksByApp(r.Context(), app.AppID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	tasksPage, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{}, "", 20)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -730,37 +776,22 @@ func (s *Service) handleAppOverview(w http.ResponseWriter, r *http.Request) {
 		"failed":     0,
 		"revoked":    0,
 	}
-	recentTasks := make([]map[string]any, 0, len(tasks))
-	for _, t := range tasks {
-		if s.analytics != nil {
-			if st, err := s.analytics.TaskFunnel(r.Context(), app.AppID, t.TaskID); err == nil {
-				for _, k := range []string{"accepted", "dispatched", "delivered", "displayed", "clicked", "failed", "revoked"} {
-					funnelTotals[k] += st[k]
-				}
+	taskIDs := make([]int64, 0, len(tasksPage.Items))
+	recentTasks := make([]map[string]any, 0, len(tasksPage.Items))
+	for _, t := range tasksPage.Items {
+		taskIDs = append(taskIDs, t.TaskID)
+		recentTasks = append(recentTasks, toPortalTaskMap(t))
+	}
+	if s.analytics != nil && len(taskIDs) > 0 {
+		if agg, err := s.analytics.TasksFunnel(r.Context(), app.AppID, taskIDs); err == nil {
+			for k := range funnelTotals {
+				funnelTotals[k] = agg[k]
 			}
 		}
-		recentTasks = append(recentTasks, map[string]any{
-			"task_id":          strconv.FormatInt(t.TaskID, 10),
-			"app_id":           strconv.FormatInt(t.AppID, 10),
-			"biz_msg_id":       t.BizMsgID,
-			"target_type":      t.TargetType,
-			"target_expr":      t.TargetExpr,
-			"template_code":    t.TemplateCode,
-			"payload":          t.Payload,
-			"qos":              t.QoS,
-			"collapse_key":     t.CollapseKey,
-			"ttl_sec":          t.TTLSec,
-			"rate_limit_qps":   t.RateLimitQPS,
-			"status":           t.Status,
-			"schedule_at":      t.ScheduleAt,
-			"respect_timezone": t.RespectTimezone,
-			"created_at":       t.CreatedAt,
-			"updated_at":       t.UpdatedAt,
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_count":  len(devs),
-		"task_count":    len(tasks),
+		"device_count":  devCount,
+		"task_count":    taskCount,
 		"funnel_totals": funnelTotals,
 		"recent_tasks":  recentTasks,
 	})
@@ -772,26 +803,34 @@ func (s *Service) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, code, msg)
 		return
 	}
-	userID := r.URL.Query().Get("user_id")
-	var (
-		devs []storage.Device
-		err  error
-	)
-	if userID != "" {
-		devs, err = s.store.ListActiveDevicesByUser(r.Context(), app.AppID, userID)
-	} else {
-		lastID := r.URL.Query().Get("after")
-		devs, err = s.store.ListActiveDevicesByApp(r.Context(), app.AppID, lastID, 100)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	if cursor == "" {
+		cursor = r.URL.Query().Get("after")
+	}
+	page, err := s.store.ListDevicesPage(r.Context(), app.AppID, storage.DeviceListFilter{
+		UserID:   r.URL.Query().Get("user_id"),
+		Platform: r.URL.Query().Get("platform"),
+		Vendor:   r.URL.Query().Get("vendor"),
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(devs))
-	for _, d := range devs {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, d := range page.Items {
 		out = append(out, toPortalDeviceMap(d))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":     out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleDeviceAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -1015,14 +1054,19 @@ func (s *Service) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid msg_id")
 		return
 	}
+	cursor, limit, _, err := parsePagination(r, 100, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	since := time.Now().UTC().Add(-30 * 24 * time.Hour)
-	logs, err := s.analytics.MessageTrace(r.Context(), app.AppID, msgID, since)
+	page, err := s.store.ListMessageTracePage(r.Context(), app.AppID, msgID, since, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(logs))
-	for _, l := range logs {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, l := range page.Items {
 		out = append(out, map[string]any{
 			"id":         strconv.FormatInt(l.ID, 10),
 			"task_id":    strconv.FormatInt(l.TaskID, 10),
@@ -1035,18 +1079,29 @@ func (s *Service) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
 			"created_at": l.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"msg_id": strconv.FormatInt(msgID, 10), "events": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"msg_id":      strconv.FormatInt(msgID, 10),
+		"events":      out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
-	mems, err := s.store.ListTenantMembers(r.Context(), tenantID)
+	cursor, limit, _, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListTenantMembersPage(r.Context(), tenantID, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(mems))
-	for _, m := range mems {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, m := range page.Items {
 		out = append(out, map[string]any{
 			"tenant_id":  strconv.FormatInt(m.TenantID, 10),
 			"user_id":    strconv.FormatInt(m.UserID, 10),
@@ -1054,7 +1109,12 @@ func (s *Service) handleListMembers(w http.ResponseWriter, r *http.Request) {
 			"created_at": m.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"members": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"members":     out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Service) handleUpsertMember(w http.ResponseWriter, r *http.Request) {
@@ -1101,13 +1161,21 @@ func (s *Service) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	tenantID, _ := strconv.ParseInt(r.PathValue("tenant_id"), 10, 64)
-	logs, err := s.store.ListAuditLogs(r.Context(), tenantID, 100)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListAuditLogsPage(r.Context(), storage.AuditLogFilter{
+		TenantID: tenantID,
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]map[string]any, 0, len(logs))
-	for _, l := range logs {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, l := range page.Items {
 		out = append(out, map[string]any{
 			"id":         strconv.FormatInt(l.ID, 10),
 			"actor_type": l.ActorType,
@@ -1118,7 +1186,50 @@ func (s *Service) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			"created_at": l.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"audit_logs": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"audit_logs":  out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
+}
+
+func parsePagination(r *http.Request, defaultLimit, maxLimit int) (cursor string, limit int, q string, err error) {
+	cursor = r.URL.Query().Get("cursor")
+	q = strings.TrimSpace(r.URL.Query().Get("q"))
+	limit = defaultLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, pErr := strconv.Atoi(raw)
+		if pErr != nil || v <= 0 {
+			return "", 0, "", errors.New("invalid limit parameter")
+		}
+		limit = v
+	}
+	limit = storage.ClampPageLimit(limit, defaultLimit, maxLimit)
+	return cursor, limit, q, nil
+}
+
+func parseTaskStatusParam(raw string) (*storage.TaskStatus, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "all" {
+		return nil, nil
+	}
+	var st storage.TaskStatus
+	switch s {
+	case "0", "pending":
+		st = storage.TaskPending
+	case "1", "running":
+		st = storage.TaskRunning
+	case "2", "completed":
+		st = storage.TaskCompleted
+	case "3", "cancelled", "canceled":
+		st = storage.TaskCancelled
+	case "4", "failed":
+		st = storage.TaskFailed
+	default:
+		return nil, errors.New("invalid status filter")
+	}
+	return &st, nil
 }
 
 func (s *Service) recordAudit(r *http.Request, userID int64, action string, tenantID, appID int64, target string, diff any) {
@@ -1140,7 +1251,7 @@ func (s *Service) recordAudit(r *http.Request, userID int64, action string, tena
 
 func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, logic.ErrValidation):
+	case errors.Is(err, logic.ErrValidation), errors.Is(err, storage.ErrInvalidCursor):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, logic.ErrAppDisabled):
 		writeJSONError(w, http.StatusForbidden, "application is disabled")

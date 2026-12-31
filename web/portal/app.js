@@ -26,12 +26,12 @@
     loadError: "",
 
     overview: { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] },
-    tasks: [],
-    devices: [],
+    tasksPage: UI.createPageState(20),
+    devicesPage: UI.createPageState(20),
     deviceAnalytics: null,
     deviceAnalyticsDim: "os",
-    members: [],
-    auditLogs: [],
+    membersPage: UI.createPageState(20),
+    auditPage: UI.createPageState(20),
     segments: [
       { id: "seg_vip", name: t("portal.audiences.defaultSegVip"), all: ["vip"], any: [], not: ["muted"] },
       { id: "seg_beta", name: t("portal.audiences.defaultSegBeta"), all: [], any: ["beta"], not: [] },
@@ -47,6 +47,7 @@
     audienceTab: "segments",
     deviceSearch: "",
     devicePlatformFilter: "All",
+    auditSearch: "",
     teamTab: "members",
 
     composerTab: "form",
@@ -86,6 +87,7 @@
     state.activeView = VALID_VIEWS.includes(view) ? view : "overview";
     UI.syncViewToUrl(state.activeView, replace);
     renderAll();
+    if (state.authenticated) loadActiveView();
   }
 
   window.addEventListener("popstate", () => {
@@ -93,6 +95,7 @@
     if (next !== state.activeView) {
       state.activeView = next;
       renderAll();
+      if (state.authenticated) loadActiveView();
     }
   });
 
@@ -200,6 +203,112 @@
     }
   }
 
+  function buildPageQuery(ps, extra) {
+    const params = new URLSearchParams();
+    params.set("limit", String(ps.limit));
+    const cur = ps.cursors[ps.page - 1] || "";
+    if (cur) params.set("cursor", cur);
+    if (extra) {
+      Object.entries(extra).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && String(v).trim() !== "") params.set(k, String(v).trim());
+      });
+    }
+    return params.toString();
+  }
+
+  async function loadListPage(ps, url, key, onDone) {
+    const seq = ++ps.reqSeq;
+    ps.loading = true;
+    ps.error = "";
+    try {
+      const res = await api("GET", url);
+      if (seq !== ps.reqSeq) return;
+      ps.items = res[key] || [];
+      ps.nextCursor = res.next_cursor || "";
+      ps.hasMore = Boolean(res.has_more);
+      if (onDone) onDone();
+    } catch (err) {
+      if (seq !== ps.reqSeq) return;
+      ps.error = err.message || t("common.loadFailedDesc");
+      state.loadError = ps.error;
+    } finally {
+      if (seq === ps.reqSeq) {
+        ps.loading = false;
+        if (onDone) onDone();
+      }
+    }
+  }
+
+  async function loadOverview() {
+    if (!state.appId) return;
+    const ov = await api("GET", `${appBase()}/overview`);
+    state.overview = ov || { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] };
+  }
+
+  async function loadTasksPage(partial) {
+    if (!state.appId) return;
+    const extra = { q: state.campaignSearch };
+    if (state.campaignStatusFilter && state.campaignStatusFilter !== "All") {
+      extra.status = state.campaignStatusFilter.toLowerCase();
+    }
+    const q = buildPageQuery(state.tasksPage, extra);
+    await loadListPage(state.tasksPage, `${appBase()}/tasks?${q}`, "tasks", () => {
+      if (state.activeView === "campaigns") {
+        if (partial && document.getElementById("campaigns-tbody")) updateCampaignsTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadDevicesPage(partial) {
+    if (!state.appId) return;
+    const extra = { q: state.deviceSearch };
+    if (state.devicePlatformFilter && state.devicePlatformFilter !== "All") {
+      extra.platform = state.devicePlatformFilter;
+    }
+    const q = buildPageQuery(state.devicesPage, extra);
+    await loadListPage(state.devicesPage, `${appBase()}/devices?${q}`, "devices", () => {
+      if (state.activeView === "devices") {
+        if (partial && document.getElementById("devices-tbody")) updateDevicesTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadDeviceAnalytics() {
+    if (!state.appId) return;
+    state.deviceAnalytics = await api("GET", `${appBase()}/devices/analytics`).catch(() => null);
+  }
+
+  async function loadMembersPage(partial) {
+    if (!state.tenantId) return;
+    const q = buildPageQuery(state.membersPage);
+    await loadListPage(state.membersPage, `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members?${q}`, "members", () => {
+      if (state.activeView === "team" && state.teamTab === "members") {
+        if (partial && document.getElementById("members-tbody")) updateMembersTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  async function loadAuditPage(partial) {
+    if (!state.tenantId) return;
+    const q = buildPageQuery(state.auditPage, { q: state.auditSearch });
+    await loadListPage(state.auditPage, `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/audit-logs?${q}`, "audit_logs", () => {
+      if (state.activeView === "team" && state.teamTab === "audit") {
+        if (partial && document.getElementById("audit-tbody")) updateAuditTable();
+        else renderViewContent();
+      }
+    });
+  }
+
+  function resetAllPages() {
+    UI.resetPageState(state.tasksPage);
+    UI.resetPageState(state.devicesPage);
+    UI.resetPageState(state.membersPage);
+    UI.resetPageState(state.auditPage);
+  }
+
   async function loadApps() {
     if (!state.tenantId) {
       state.apps = [];
@@ -209,29 +318,28 @@
     }
     state.loadError = "";
     try {
-      const [appRes, memRes, audRes] = await Promise.all([
-        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/apps`),
-        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members`),
-        api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/audit-logs`),
-      ]);
+      const appRes = await api("GET", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/apps?limit=200`);
       state.apps = appRes.apps || [];
-      state.members = memRes.members || [];
-      state.auditLogs = audRes.audit_logs || [];
       if (!state.apps.some((a) => String(a.app_id) === String(state.appId))) {
         state.appId = String(state.apps[0]?.app_id || "");
       }
-      await loadAppData();
+      resetAllPages();
+      await loadActiveView();
     } catch (err) {
       state.loadError = err.message || t("common.loadFailedDesc");
       renderAll();
     }
   }
 
-  async function loadAppData() {
-    if (!state.tenantId || !state.appId) {
+  async function loadActiveView() {
+    if (!state.tenantId) {
+      renderAll();
+      return;
+    }
+    if (!state.appId && state.activeView !== "team") {
       state.overview = { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] };
-      state.tasks = [];
-      state.devices = [];
+      state.tasksPage.items = [];
+      state.devicesPage.items = [];
       renderAll();
       return;
     }
@@ -248,16 +356,18 @@
     }, 180);
 
     try {
-      const [ov, tRes, dRes, daRes] = await Promise.all([
-        api("GET", `${appBase()}/overview`),
-        api("GET", `${appBase()}/tasks`),
-        api("GET", `${appBase()}/devices`),
-        api("GET", `${appBase()}/devices/analytics`).catch(() => null),
-      ]);
-      state.overview = ov || { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] };
-      state.tasks = tRes.tasks || [];
-      state.devices = dRes.devices || [];
-      state.deviceAnalytics = daRes;
+      if (state.activeView === "overview") {
+        await loadOverview();
+      } else if (state.activeView === "campaigns") {
+        await loadTasksPage(false);
+      } else if (state.activeView === "devices") {
+        await Promise.all([loadDevicesPage(false), loadDeviceAnalytics()]);
+      } else if (state.activeView === "team") {
+        if (state.teamTab === "members") await loadMembersPage(false);
+        else await loadAuditPage(false);
+      } else if (state.activeView === "audiences") {
+        if (state.devicesPage.items.length === 0) await loadDevicesPage(false);
+      }
     } catch (err) {
       state.loadError = err.message || t("common.loadFailedDesc");
     } finally {
@@ -275,6 +385,23 @@
       }
     }
   }
+
+  const loadAppData = loadActiveView;
+
+  const debouncedCampaignSearch = UI.debounce(() => {
+    UI.resetPageState(state.tasksPage);
+    loadTasksPage(true);
+  }, 250);
+
+  const debouncedDeviceSearch = UI.debounce(() => {
+    UI.resetPageState(state.devicesPage);
+    loadDevicesPage(true);
+  }, 250);
+
+  const debouncedAuditSearch = UI.debounce(() => {
+    UI.resetPageState(state.auditPage);
+    loadAuditPage(true);
+  }, 250);
 
   function pageHeaderHtml(title, subtitle, actionHtml) {
     return (
@@ -359,7 +486,7 @@
     const revoked = Number(f.revoked || 0);
     const rate = accepted > 0 ? ((delivered / accepted) * 100).toFixed(1) : "0.0";
     const ctr = displayed > 0 ? ((clicked / displayed) * 100).toFixed(1) : "0.0";
-    const recent = (state.overview.recent_tasks || state.tasks).slice(0, 5);
+    const recent = (state.overview.recent_tasks || []).slice(0, 5);
 
     return (
       pageHeaderHtml(
@@ -378,7 +505,7 @@
           `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDelivered"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(delivered)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDeliveredFoot", { accepted: fmt(accepted), rate }))}</p></div>` +
           `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDisplayed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(displayed)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDisplayedFoot", { clicked: fmt(clicked), ctr }))}</p></div>` +
           `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiFailed"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(failed)}</span>${failed > 0 ? `<span class="kpi-chip kpi-chip-red">${esc(t("status.failed"))}</span>` : ""}</div><p class="kpi-foot">${esc(t("portal.overview.kpiFailedFoot", { revoked: fmt(revoked) }))}</p></div>` +
-          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.overview.device_count || state.devices.length)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDevicesFoot", { tasks: fmt(state.overview.task_count || state.tasks.length) }))}</p></div>` +
+          `<div class="shadcn-card card-pad"><div class="kpi-label">${esc(t("portal.overview.kpiDevices"))}</div><div class="kpi-value-row"><span class="kpi-value">${fmt(state.overview.device_count || 0)}</span></div><p class="kpi-foot">${esc(t("portal.overview.kpiDevicesFoot", { tasks: fmt(state.overview.task_count || 0) }))}</p></div>` +
           "</div>" +
           '<div class="overview-grid">' +
           '<div class="shadcn-card card-pad">' +
@@ -405,16 +532,11 @@
   }
 
   function renderCampaignRows() {
-    const q = state.campaignSearch.toLowerCase();
+    const q = state.campaignSearch.trim();
     const hasFilter = Boolean(q) || state.campaignStatusFilter !== "All";
-    const filtered = state.tasks.filter((task) => {
-      const label = UI.taskStatusLabel(task.status);
-      const p = UI.parseJSONSafe(task.payload, {});
-      return (state.campaignStatusFilter === "All" || label === state.campaignStatusFilter) &&
-        (!q || String(task.task_id).includes(q) || String(task.target_type).toLowerCase().includes(q) || String(p.title || "").toLowerCase().includes(q));
-    });
+    const filtered = state.tasksPage.items;
     if (!filtered.length) {
-      if (state.tasks.length > 0 && hasFilter) {
+      if (hasFilter) {
         return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
@@ -448,6 +570,11 @@
     }).join("");
   }
 
+  function renderCampaignsPagination() {
+    const ps = state.tasksPage;
+    return UI.renderPagination({ id: "campaigns", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderCampaigns() {
     if (!state.appId) return renderNoAppNotice();
     return (
@@ -470,7 +597,8 @@
           "</div></div>" +
           '<div class="table-wrap"><table><thead><tr>' +
           `<th>${esc(t("portal.campaigns.colTask"))}</th><th>${esc(t("portal.campaigns.colTarget"))}</th><th>${esc(t("common.qos"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("common.created"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
-          `</tr></thead><tbody id="campaigns-tbody">${renderCampaignRows()}</tbody></table></div></div>`)
+          `</tr></thead><tbody id="campaigns-tbody">${renderCampaignRows()}</tbody></table></div>` +
+          `<div id="campaigns-pg">${renderCampaignsPagination()}</div></div>`)
     );
   }
 
@@ -490,7 +618,7 @@
       (state.audienceTab === "segments"
         ? '<div class="card-grid-3">' +
           state.segments.map((seg) => {
-            const count = state.devices.filter((d) => matchTagFilter(d, seg)).length;
+            const count = state.devicesPage.items.filter((d) => matchTagFilter(d, seg)).length;
             return (
               '<div class="shadcn-card card-pad flex-col-between"><div class="stack-sm">' +
               `<div class="card-title">${esc(seg.name)}</div>` +
@@ -534,7 +662,7 @@
 
   function renderDeviceAnalyticsCard() {
     const stats = state.deviceAnalytics;
-    const total = Number(stats?.total_active || state.devices.length || 0);
+    const total = Number(stats?.total_active || state.devicesPage.items.length || 0);
     const dims = [
       { id: "os", label: t("devices.dimOs"), key: "by_os" },
       { id: "browser", label: t("devices.dimBrowser"), key: "by_browser" },
@@ -575,7 +703,7 @@
   }
 
   function openDeviceDetailsModal(deviceId) {
-    const d = state.devices.find((x) => x.device_id === deviceId);
+    const d = state.devicesPage.items.find((x) => x.device_id === deviceId);
     if (!d) return;
     const os = [d.os_name, d.os_version].filter(Boolean).join(" ") || "—";
     const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ") || "—";
@@ -612,26 +740,11 @@
   }
 
   function renderDeviceRows() {
-    const q = state.deviceSearch.toLowerCase();
+    const q = state.deviceSearch.trim();
     const hasFilter = Boolean(q) || state.devicePlatformFilter !== "All";
-    const filtered = state.devices.filter((d) => {
-      const mQ =
-        !q ||
-        d.device_id.toLowerCase().includes(q) ||
-        (d.user_id || "").toLowerCase().includes(q) ||
-        (d.push_token || "").toLowerCase().includes(q) ||
-        (d.os_name || "").toLowerCase().includes(q) ||
-        (d.os_version || "").toLowerCase().includes(q) ||
-        (d.browser_name || "").toLowerCase().includes(q) ||
-        (d.device_model || "").toLowerCase().includes(q) ||
-        (d.app_version || "").toLowerCase().includes(q) ||
-        (d.sdk_version || "").toLowerCase().includes(q) ||
-        (d.user_agent || "").toLowerCase().includes(q);
-      const mP = state.devicePlatformFilter === "All" || d.platform === state.devicePlatformFilter;
-      return mQ && mP;
-    });
+    const filtered = state.devicesPage.items;
     if (!filtered.length) {
-      if (state.devices.length > 0 && hasFilter) {
+      if (hasFilter) {
         return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
@@ -661,6 +774,11 @@
     )).join("");
   }
 
+  function renderDevicesPagination() {
+    const ps = state.devicesPage;
+    return UI.renderPagination({ id: "devices", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderDevices() {
     if (!state.appId) return renderNoAppNotice();
     return (
@@ -680,7 +798,8 @@
           `<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.platform"))}">` +
           ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
           "</select></div>" +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("devices.colEnv"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`)
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("devices.colEnv"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div>` +
+          `<div id="devices-pg">${renderDevicesPagination()}</div></div>`)
     );
   }
 
@@ -738,45 +857,73 @@
     );
   }
 
+  function renderMemberRows() {
+    const items = state.membersPage.items;
+    if (!items.length) {
+      return `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({
+        title: t("portal.team.emptyMembers"),
+        description: t("portal.team.emptyMembersDesc"),
+      })}</td></tr>`;
+    }
+    return items.map((m) => (
+      "<tr>" +
+      `<td class="mono">${esc(m.user_id)}</td>` +
+      `<td>${UI.statusBadge(m.role)}</td>` +
+      `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(m.created_at))}</td>` +
+      `<td class="text-right">${isOwner() ? `<button type="button" class="shadcn-btn-danger btn-xs" data-del-member="${esc(m.user_id)}">${esc(t("common.remove"))}</button>` : '<span class="text-muted">—</span>'}</td></tr>`
+    )).join("");
+  }
+
+  function renderMembersPagination() {
+    const ps = state.membersPage;
+    return UI.renderPagination({ id: "members", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
+  function renderAuditRows() {
+    const items = state.auditPage.items;
+    if (!items.length) {
+      if (state.auditSearch.trim()) {
+        return `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({
+          title: t("common.noResults"),
+          description: t("common.noResultsDesc"),
+          actionLabel: t("common.clearFilters"),
+          actionId: "btn-clear-aud-search",
+        })}</td></tr>`;
+      }
+      return `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({ title: t("portal.team.emptyAudit") })}</td></tr>`;
+    }
+    return items.map((l) => (
+      "<tr>" +
+      `<td class="mono font-medium">${esc(l.action)}</td>` +
+      `<td class="mono text-11 text-muted">${esc(l.actor_type)}:${esc(l.actor_id)}</td>` +
+      `<td class="mono text-11">${esc(l.target || "—")}</td>` +
+      `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(l.created_at))}</td></tr>`
+    )).join("");
+  }
+
+  function renderAuditPagination() {
+    const ps = state.auditPage;
+    return UI.renderPagination({ id: "audit", page: ps.page, limit: ps.limit, count: ps.items.length, hasMore: ps.hasMore, loading: ps.loading });
+  }
+
   function renderTeamAndAudit() {
     return (
       pageHeaderHtml(
         t("portal.team.title"),
         esc(t("portal.team.subtitle")),
         '<div class="shadcn-tabs-list" role="tablist">' +
-          `<button type="button" role="tab" aria-selected="${state.teamTab === "members"}" class="shadcn-tab" data-team-tab="members" data-active="${state.teamTab === "members"}">${esc(t("portal.team.tabMembers", { count: state.members.length }))}</button>` +
-          `<button type="button" role="tab" aria-selected="${state.teamTab === "audit"}" class="shadcn-tab" data-team-tab="audit" data-active="${state.teamTab === "audit"}">${esc(t("portal.team.tabAudit", { count: state.auditLogs.length }))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.teamTab === "members"}" class="shadcn-tab" data-team-tab="members" data-active="${state.teamTab === "members"}">${esc(t("portal.team.tabMembers", { count: state.membersPage.items.length }))}</button>` +
+          `<button type="button" role="tab" aria-selected="${state.teamTab === "audit"}" class="shadcn-tab" data-team-tab="audit" data-active="${state.teamTab === "audit"}">${esc(t("portal.team.tabAudit", { count: state.auditPage.items.length }))}</button>` +
           "</div>" +
           (state.teamTab === "members" && isOwner()
             ? `<button type="button" id="btn-add-member" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("portal.team.addMemberBtn"))}</button>`
             : "")
       ) +
       (state.teamTab === "members"
-        ? `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colUserId"))}</th><th>${esc(t("common.role"))}</th><th>${esc(t("portal.team.colAdded"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody>` +
-          (state.members.length
-            ? state.members.map((m) => (
-                "<tr>" +
-                `<td class="mono">${esc(m.user_id)}</td>` +
-                `<td>${UI.statusBadge(m.role)}</td>` +
-                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(m.created_at))}</td>` +
-                `<td class="text-right">${isOwner() ? `<button type="button" class="shadcn-btn-danger btn-xs" data-del-member="${esc(m.user_id)}">${esc(t("common.remove"))}</button>` : '<span class="text-muted">—</span>'}</td></tr>`
-              )).join("")
-            : `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({
-                title: t("portal.team.emptyMembers"),
-                description: t("portal.team.emptyMembersDesc"),
-              })}</td></tr>`) +
-          "</tbody></table></div></div>"
-        : `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colAction"))}</th><th>${esc(t("portal.team.colActor"))}</th><th>${esc(t("portal.team.colTarget"))}</th><th>${esc(t("common.time"))}</th></tr></thead><tbody>` +
-          (state.auditLogs.length
-            ? state.auditLogs.map((l) => (
-                "<tr>" +
-                `<td class="mono font-medium">${esc(l.action)}</td>` +
-                `<td class="mono text-11 text-muted">${esc(l.actor_type)}:${esc(l.actor_id)}</td>` +
-                `<td class="mono text-11">${esc(l.target || "—")}</td>` +
-                `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(l.created_at))}</td></tr>`
-              )).join("")
-            : `<tr><td colspan="4" class="td-empty">${UI.renderEmptyState({ title: t("portal.team.emptyAudit") })}</td></tr>`) +
-          "</tbody></table></div></div>")
+        ? `<div class="shadcn-card"><div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colUserId"))}</th><th>${esc(t("common.role"))}</th><th>${esc(t("portal.team.colAdded"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="members-tbody">${renderMemberRows()}</tbody></table></div><div id="members-pg">${renderMembersPagination()}</div></div>`
+        : '<div class="shadcn-card">' +
+          `<div class="table-toolbar"><input id="inp-aud-search" type="search" class="shadcn-input input-max-xs" aria-label="${esc(t("common.search"))}" value="${esc(state.auditSearch)}" placeholder="${esc(t("common.search"))}" /></div>` +
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.team.colAction"))}</th><th>${esc(t("portal.team.colActor"))}</th><th>${esc(t("portal.team.colTarget"))}</th><th>${esc(t("common.time"))}</th></tr></thead><tbody id="audit-tbody">${renderAuditRows()}</tbody></table></div><div id="audit-pg">${renderAuditPagination()}</div></div>`)
     );
   }
 
@@ -945,7 +1092,7 @@
   }
 
   async function openInspectTaskModal(taskId) {
-    const task = state.tasks.find((x) => String(x.task_id) === String(taskId))
+    const task = state.tasksPage.items.find((x) => String(x.task_id) === String(taskId))
       || (state.overview.recent_tasks || []).find((x) => String(x.task_id) === String(taskId));
     let funnel = {};
     try { funnel = (await api("GET", `${appBase()}/tasks/${encodeURIComponent(taskId)}/stats`)).funnel || {}; } catch (_) {}
@@ -1207,7 +1354,7 @@
     document.querySelectorAll("[data-dup-task]").forEach((b) =>
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        const task = state.tasks.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
+        const task = state.tasksPage.items.find((x) => String(x.task_id) === b.getAttribute("data-dup-task"));
         if (!task) return;
         const p = UI.parseJSONSafe(task.payload, {});
         state.composer.title = p.title || "";
@@ -1241,11 +1388,36 @@
     );
   }
 
+  function bindPageControls(containerId, ps, loader) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    UI.bindPagination(el, containerId.replace(/-pg$/, ""), {
+      onPrev: () => {
+        if (ps.page <= 1) return;
+        ps.page--;
+        loader(true);
+      },
+      onNext: () => {
+        if (!ps.hasMore || !ps.nextCursor) return;
+        ps.cursors[ps.page] = ps.nextCursor;
+        ps.page++;
+        loader(true);
+      },
+      onLimitChange: (lim) => {
+        ps.limit = lim;
+        UI.resetPageState(ps);
+        loader(true);
+      },
+    });
+  }
+
   function updateCampaignsTable() {
     const tbody = document.getElementById("campaigns-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = renderCampaignRows();
+    if (tbody) tbody.innerHTML = renderCampaignRows();
+    const pg = document.getElementById("campaigns-pg");
+    if (pg) pg.innerHTML = renderCampaignsPagination();
     bindCampaignRowActions();
+    bindPageControls("campaigns-pg", state.tasksPage, loadTasksPage);
   }
 
   function bindDeviceRowActions() {
@@ -1256,7 +1428,8 @@
     if (clr) clr.addEventListener("click", () => {
       state.deviceSearch = "";
       state.devicePlatformFilter = "All";
-      renderViewContent();
+      UI.resetPageState(state.devicesPage);
+      loadDevicesPage(false);
     });
     UI.bindClickableRows(document, "tr[data-inspect-dev]", (row) => openDeviceDetailsModal(row.getAttribute("data-inspect-dev")));
     document.querySelectorAll("[data-test-dev]").forEach((b) =>
@@ -1291,9 +1464,64 @@
 
   function updateDevicesTable() {
     const tbody = document.getElementById("devices-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = renderDeviceRows();
+    if (tbody) tbody.innerHTML = renderDeviceRows();
+    const pg = document.getElementById("devices-pg");
+    if (pg) pg.innerHTML = renderDevicesPagination();
     bindDeviceRowActions();
+    bindPageControls("devices-pg", state.devicesPage, loadDevicesPage);
+  }
+
+  function bindMemberRowActions() {
+    document.querySelectorAll("[data-del-member]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const uid = b.getAttribute("data-del-member");
+        UI.confirm({
+          title: t("confirm.removeMemberTitle", { id: uid }),
+          description: t("confirm.removeMemberDesc"),
+          confirmLabel: t("common.remove"),
+          danger: true,
+          onConfirm: async () => {
+            try {
+              await api("DELETE", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members/${encodeURIComponent(uid)}`);
+              UI.toast(t("portal.team.removedToast"), uid);
+              await loadMembersPage(false);
+            } catch (err) {
+              UI.toast(t("portal.team.removeFailed"), err.message, "error");
+              throw err;
+            }
+          },
+        });
+      })
+    );
+  }
+
+  function updateMembersTable() {
+    const tbody = document.getElementById("members-tbody");
+    if (tbody) tbody.innerHTML = renderMemberRows();
+    const pg = document.getElementById("members-pg");
+    if (pg) pg.innerHTML = renderMembersPagination();
+    bindMemberRowActions();
+    bindPageControls("members-pg", state.membersPage, loadMembersPage);
+  }
+
+  function bindAuditRowActions() {
+    const clr = document.getElementById("btn-clear-aud-search");
+    if (clr) clr.addEventListener("click", () => {
+      state.auditSearch = "";
+      const inp = document.getElementById("inp-aud-search");
+      if (inp) { inp.value = ""; inp.focus(); }
+      UI.resetPageState(state.auditPage);
+      loadAuditPage(true);
+    });
+  }
+
+  function updateAuditTable() {
+    const tbody = document.getElementById("audit-tbody");
+    if (tbody) tbody.innerHTML = renderAuditRows();
+    const pg = document.getElementById("audit-pg");
+    if (pg) pg.innerHTML = renderAuditPagination();
+    bindAuditRowActions();
+    bindPageControls("audit-pg", state.auditPage, loadAuditPage);
   }
 
   function bindView() {
@@ -1319,7 +1547,8 @@
     document.querySelectorAll('[data-sel="app"]').forEach((sel) =>
       sel.addEventListener("change", async (e) => {
         state.appId = e.target.value;
-        await loadAppData();
+        resetAllPages();
+        await loadActiveView();
       })
     );
     document.querySelectorAll('[data-action="new-app"]').forEach((b) => b.addEventListener("click", openNewAppModal));
@@ -1362,7 +1591,7 @@
           });
         } else {
           const map = new Map();
-          state.tasks.slice().reverse().forEach((task) => {
+          (state.overview.recent_tasks || []).slice().reverse().forEach((task) => {
             const d = String(task.created_at || "").slice(5, 10) || t("common.today");
             const cur = map.get(d) || { q1: 0, q0: 0 };
             if (Number(task.qos) === 1) cur.q1++; else cur.q0++;
@@ -1385,17 +1614,19 @@
       const s = document.getElementById("inp-cmp-search");
       if (s) s.addEventListener("input", (e) => {
         state.campaignSearch = e.target.value;
-        updateCampaignsTable();
+        debouncedCampaignSearch();
       });
       document.querySelectorAll("[data-cmp-filter]").forEach((b) =>
         b.addEventListener("click", () => {
           state.campaignStatusFilter = b.getAttribute("data-cmp-filter");
-          renderViewContent();
+          UI.resetPageState(state.tasksPage);
+          loadTasksPage(false);
         })
       );
       const rf = document.getElementById("btn-rf-tasks");
-      if (rf) rf.addEventListener("click", loadAppData);
+      if (rf) rf.addEventListener("click", () => loadTasksPage(false));
       bindCampaignRowActions();
+      bindPageControls("campaigns-pg", state.tasksPage, loadTasksPage);
     }
 
     if (state.activeView === "audiences") {
@@ -1524,18 +1755,20 @@
       const ds = document.getElementById("inp-dev-search");
       if (ds) ds.addEventListener("input", (e) => {
         state.deviceSearch = e.target.value;
-        updateDevicesTable();
+        debouncedDeviceSearch();
       });
       const sp = document.getElementById("sel-dev-plat");
       if (sp) sp.addEventListener("change", (e) => {
         state.devicePlatformFilter = e.target.value;
-        updateDevicesTable();
+        UI.resetPageState(state.devicesPage);
+        loadDevicesPage(true);
       });
       const rf = document.getElementById("btn-rf-devs");
-      if (rf) rf.addEventListener("click", loadAppData);
+      if (rf) rf.addEventListener("click", () => Promise.all([loadDevicesPage(false), loadDeviceAnalytics()]));
       const reg = document.getElementById("btn-reg-dev");
       if (reg) reg.addEventListener("click", openRegisterDeviceModal);
       bindDeviceRowActions();
+      bindPageControls("devices-pg", state.devicesPage, loadDevicesPage);
     }
 
     if (state.activeView === "templates") {
@@ -1599,7 +1832,11 @@
 
     if (state.activeView === "team") {
       document.querySelectorAll("[data-team-tab]").forEach((b) =>
-        b.addEventListener("click", () => { state.teamTab = b.getAttribute("data-team-tab"); renderViewContent(); })
+        b.addEventListener("click", () => {
+          state.teamTab = b.getAttribute("data-team-tab");
+          renderViewContent();
+          loadActiveView();
+        })
       );
       const am = document.getElementById("btn-add-member");
       if (am) am.addEventListener("click", () => {
@@ -1627,7 +1864,7 @@
                 });
                 UI.closeModal();
                 UI.toast(t("portal.team.updatedToast"), t("portal.team.updatedDesc"));
-                await loadApps();
+                await loadMembersPage(false);
               } catch (err) {
                 UI.setButtonLoading(btn, false);
                 UI.toast(t("portal.team.updateFailed"), err.message, "error");
@@ -1636,27 +1873,18 @@
           },
         });
       });
-      document.querySelectorAll("[data-del-member]").forEach((b) =>
-        b.addEventListener("click", () => {
-          const uid = b.getAttribute("data-del-member");
-          UI.confirm({
-            title: t("confirm.removeMemberTitle", { id: uid }),
-            description: t("confirm.removeMemberDesc"),
-            confirmLabel: t("common.remove"),
-            danger: true,
-            onConfirm: async () => {
-              try {
-                await api("DELETE", `/portal/v1/tenants/${encodeURIComponent(state.tenantId)}/members/${encodeURIComponent(uid)}`);
-                UI.toast(t("portal.team.removedToast"), uid);
-                await loadApps();
-              } catch (err) {
-                UI.toast(t("portal.team.removeFailed"), err.message, "error");
-                throw err;
-              }
-            },
-          });
-        })
-      );
+      if (state.teamTab === "members") {
+        bindMemberRowActions();
+        bindPageControls("members-pg", state.membersPage, loadMembersPage);
+      } else {
+        const as = document.getElementById("inp-aud-search");
+        if (as) as.addEventListener("input", (e) => {
+          state.auditSearch = e.target.value;
+          debouncedAuditSearch();
+        });
+        bindAuditRowActions();
+        bindPageControls("audit-pg", state.auditPage, loadAuditPage);
+      }
     }
 
     if (state.activeView === "settings") {

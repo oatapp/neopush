@@ -161,12 +161,12 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEmbeddedMigrations failed: %v", err)
 	}
-	if len(migs) < 3 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 {
+	if len(migs) < 4 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 || migs[3].Version != 4 {
 		t.Fatalf("unexpected embedded migrations: %+v", migs)
 	}
 	want, err := ExpectedSchemaVersion()
-	if err != nil || want != 3 {
-		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (3, nil)", want, err)
+	if err != nil || want != 4 {
+		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (4, nil)", want, err)
 	}
 }
 
@@ -349,5 +349,148 @@ func TestMemoryStoreUpdateConnectedDeviceAndAnalytics(t *testing.T) {
 	})
 	if err != nil || cleared.Vendor != "none" || cleared.PushToken != "" || cleared.DNDStartMin != nil || cleared.DNDEndMin != nil {
 		t.Fatalf("expected cleared token and DND, got (%+v, %v)", cleared, err)
+	}
+}
+
+func TestMemoryStorePaginationCountsAndBatchFunnel(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := NewMemoryStore()
+
+	// Seed 5 devices across platforms/vendors.
+	for _, d := range []Device{
+		{AppID: 1, DeviceID: "dev-1", UserID: "u1", Platform: "ios", Vendor: "apns", OSName: "iOS"},
+		{AppID: 1, DeviceID: "dev-2", UserID: "u2", Platform: "android", Vendor: "fcm", OSName: "Android"},
+		{AppID: 1, DeviceID: "dev-3", UserID: "u3", Platform: "web", Vendor: "webpush", OSName: "macOS", BrowserName: "Chrome"},
+		{AppID: 1, DeviceID: "dev-4", UserID: "u4", Platform: "ios", Vendor: "apns", OSName: "iOS"},
+		{AppID: 1, DeviceID: "dev-5", UserID: "u5", Platform: "web", Vendor: "none", OSName: "Linux"},
+	} {
+		if _, err := st.RegisterDevice(ctx, d); err != nil {
+			t.Fatalf("RegisterDevice %s: %v", d.DeviceID, err)
+		}
+	}
+
+	if n, err := st.CountActiveDevicesByApp(ctx, 1); err != nil || n != 5 {
+		t.Fatalf("CountActiveDevicesByApp = (%d, %v), want (5, nil)", n, err)
+	}
+
+	// Traverse devices with limit=2.
+	var seenDevs []string
+	cur := ""
+	for {
+		page, err := st.ListDevicesPage(ctx, 1, DeviceListFilter{}, cur, 2)
+		if err != nil {
+			t.Fatalf("ListDevicesPage: %v", err)
+		}
+		for _, d := range page.Items {
+			seenDevs = append(seenDevs, d.DeviceID)
+		}
+		if !page.HasMore {
+			break
+		}
+		if page.NextCursor == "" {
+			t.Fatalf("expected non-empty NextCursor when HasMore=true")
+		}
+		cur = page.NextCursor
+	}
+	if len(seenDevs) != 5 || seenDevs[0] != "dev-1" || seenDevs[4] != "dev-5" {
+		t.Fatalf("paginated devices = %v, want 5 ordered devs", seenDevs)
+	}
+
+	// Filter devices by platform + search.
+	iosPage, err := st.ListDevicesPage(ctx, 1, DeviceListFilter{Platform: "ios", Search: "dev-4"}, "", 10)
+	if err != nil || len(iosPage.Items) != 1 || iosPage.Items[0].DeviceID != "dev-4" {
+		t.Fatalf("filtered devices = (%+v, %v)", iosPage, err)
+	}
+
+	// Push tasks with identical timestamps verify ID tie-breaking in TimeIDCursor.
+	for i := int64(1); i <= 5; i++ {
+		st.tasks[100+i] = PushTask{
+			TaskID: 100 + i, AppID: 1, TargetType: "user",
+			Payload:   json.RawMessage(`{"title":"Task"}`),
+			Status:    TaskStatus(i % 2),
+			CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		}
+	}
+	if n, err := st.CountPushTasksByApp(ctx, 1); err != nil || n != 5 {
+		t.Fatalf("CountPushTasksByApp = (%d, %v), want (5, nil)", n, err)
+	}
+	var seenTasks []int64
+	cur = ""
+	for {
+		tp, err := st.ListPushTasksPage(ctx, 1, TaskListFilter{}, cur, 2)
+		if err != nil {
+			t.Fatalf("ListPushTasksPage: %v", err)
+		}
+		for _, tk := range tp.Items {
+			seenTasks = append(seenTasks, tk.TaskID)
+		}
+		if !tp.HasMore {
+			break
+		}
+		cur = tp.NextCursor
+	}
+	if len(seenTasks) != 5 || seenTasks[0] != 105 || seenTasks[4] != 101 {
+		t.Fatalf("paginated tasks = %v, want [105 104 103 102 101]", seenTasks)
+	}
+	if _, err := st.ListPushTasksPage(ctx, 1, TaskListFilter{}, "bad-cursor", 10); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor, got %v", err)
+	}
+
+	// Status filter on tasks.
+	pend := TaskPending
+	pendPage, err := st.ListPushTasksPage(ctx, 1, TaskListFilter{Status: &pend}, "", 10)
+	if err != nil || len(pendPage.Items) != 2 {
+		t.Fatalf("pending tasks page = (%d, %v), want 2", len(pendPage.Items), err)
+	}
+
+	// Batch funnel stats.
+	_ = st.AddTaskFunnelCount(ctx, 1, 101, "delivered", 3)
+	_ = st.AddTaskFunnelCount(ctx, 1, 102, "delivered", 5)
+	_ = st.AddTaskFunnelCount(ctx, 1, 103, "failed", 1)
+	agg, err := st.GetTasksFunnelStats(ctx, 1, []int64{101, 102})
+	if err != nil || agg["delivered"] != 8 || agg["failed"] != 0 {
+		t.Fatalf("GetTasksFunnelStats = (%+v, %v), want delivered=8 failed=0", agg, err)
+	}
+
+	// Tenants, Apps, Admins, Members, Audit Logs, DLQ, MessageTrace pagination.
+	for i := int64(2); i <= 4; i++ {
+		_, _ = st.CreateTenant(ctx, Tenant{TenantID: i, Slug: "t" + string(rune('0'+i)), Name: "Tenant", Status: 1})
+		_, _ = st.CreateApp(ctx, App{AppID: i, TenantID: 1, AppKey: "app" + string(rune('0'+i)), AppSecretEnc: []byte("s"), Name: "App"})
+		_, _ = st.CreateAdminUser(ctx, AdminUser{AdminID: i, Username: "adm" + string(rune('0'+i)), PasswordHash: "h", Status: 1})
+		_ = st.UpsertTenantMembership(ctx, TenantMembership{TenantID: 1, UserID: i, Role: "viewer"})
+		_ = st.InsertAuditLog(ctx, AuditLog{ActorType: "admin", ActorID: 1, Action: "act", TenantID: 1, Target: "tgt"})
+		_ = st.InsertWebhookDeadLetter(ctx, WebhookDeadLetter{AppID: 1, TaskID: i, URL: "https://example.com"})
+		_ = st.InsertDeliveryLog(ctx, DeliveryLog{AppID: 1, TaskID: 101, MsgID: 999, DeviceID: "d", Channel: "ws", EventType: "delivered"})
+	}
+	if n, _ := st.CountTenants(ctx); n != 4 {
+		t.Fatalf("CountTenants = %d, want 4", n)
+	}
+	if n, _ := st.CountApps(ctx); n != 3 {
+		t.Fatalf("CountApps = %d, want 3", n)
+	}
+	if n, _ := st.CountWebhookDeadLetters(ctx, 1); n != 3 {
+		t.Fatalf("CountWebhookDeadLetters = %d, want 3", n)
+	}
+	if tp, err := st.ListTenantsPage(ctx, TenantListFilter{}, "", 2); err != nil || !tp.HasMore || len(tp.Items) != 2 {
+		t.Fatalf("ListTenantsPage = (%+v, %v)", tp, err)
+	}
+	if ap, err := st.ListAppsPage(ctx, AppListFilter{TenantID: 1}, "", 2); err != nil || !ap.HasMore || len(ap.Items) != 2 {
+		t.Fatalf("ListAppsPage = (%+v, %v)", ap, err)
+	}
+	if adp, err := st.ListAdminUsersPage(ctx, "", "", 2); err != nil || !adp.HasMore || len(adp.Items) != 2 {
+		t.Fatalf("ListAdminUsersPage = (%+v, %v)", adp, err)
+	}
+	if mp, err := st.ListTenantMembersPage(ctx, 1, "", 2); err != nil || !mp.HasMore || len(mp.Items) != 2 {
+		t.Fatalf("ListTenantMembersPage = (%+v, %v)", mp, err)
+	}
+	if aup, err := st.ListAuditLogsPage(ctx, AuditLogFilter{TenantID: 1}, "", 2); err != nil || !aup.HasMore || len(aup.Items) != 2 {
+		t.Fatalf("ListAuditLogsPage = (%+v, %v)", aup, err)
+	}
+	if dp, err := st.ListWebhookDeadLettersPage(ctx, 1, "", 2); err != nil || !dp.HasMore || len(dp.Items) != 2 {
+		t.Fatalf("ListWebhookDeadLettersPage = (%+v, %v)", dp, err)
+	}
+	if trp, err := st.ListMessageTracePage(ctx, 1, 999, time.Now().UTC().Add(-time.Hour), "", 2); err != nil || !trp.HasMore || len(trp.Items) != 2 {
+		t.Fatalf("ListMessageTracePage = (%+v, %v)", trp, err)
 	}
 }

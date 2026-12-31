@@ -317,6 +317,7 @@ func main() {
 	})
 
 	eng = logic.NewEngine(store, rt, q, disp, sink, keyring, idGen, freq)
+	eng.SetAppCacheTTL(30 * time.Second)
 
 	// Enable asynchronous bulk tasks and distributed vendor bus dispatch in split or all modes.
 	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeLogic {
@@ -346,16 +347,20 @@ func main() {
 		eng.SetLocalGatewayID(cfg.GatewayID)
 		gw.Start(bgCtx)
 		gw.StartBusConsumer(bgCtx, q)
-		if rdb != nil {
-			wg.Go(func() {
-				subscribeSecretInvalidations(bgCtx, rdb, gw)
-			})
-		}
+	}
+
+	if rdb != nil && (gw != nil || eng != nil) {
+		wg.Go(func() {
+			subscribeSecretInvalidations(bgCtx, rdb, gw, eng)
+		})
 	}
 
 	broadcastSecretInvalidation := func(appID int64) {
 		if gw != nil {
 			gw.InvalidateAppSecret(appID)
+		}
+		if eng != nil {
+			eng.InvalidateAppCache(appID)
 		}
 		if rdb != nil {
 			_ = rdb.Publish(context.Background(), secretInvalidateChannel, strconv.FormatInt(appID, 10)).Err()
@@ -555,7 +560,7 @@ func configureLogger(format string) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, opts)))
 }
 
-func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient, gw *gateway.Gateway) {
+func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient, gw *gateway.Gateway, eng *logic.Engine) {
 	pubsub := rdb.Subscribe(ctx, secretInvalidateChannel)
 	defer pubsub.Close()
 	ch := pubsub.Channel()
@@ -568,7 +573,12 @@ func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient
 				return
 			}
 			if appID, err := strconv.ParseInt(msg.Payload, 10, 64); err == nil && appID > 0 {
-				gw.InvalidateAppSecret(appID)
+				if gw != nil {
+					gw.InvalidateAppSecret(appID)
+				}
+				if eng != nil {
+					eng.InvalidateAppCache(appID)
+				}
 				slog.InfoContext(ctx, "invalidated cached app secret", "app_id", appID)
 			}
 		}

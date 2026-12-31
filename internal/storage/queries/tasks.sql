@@ -93,3 +93,6 @@ RETURNING *;
 SELECT * FROM templates
 WHERE app_id = $1 AND template_code = $2 AND locale = $3
 LIMIT 1;
+
+-- name: CountPushTasksByApp :one
+SELECT COUNT(*)::BIGINT FROM push_tasks WHERE app_id = $1;

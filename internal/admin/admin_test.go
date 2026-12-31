@@ -116,4 +116,28 @@ func TestAdminLoginCSRFCreateTenantAppAndAudit(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dead_letters"`) || !strings.Contains(rec.Body.String(), `"e1"`) {
 		t.Fatalf("list webhook dlq = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// Verify pagination metadata on tenants, apps, admins, audit logs & count-based overview.
+	for _, tc := range []string{
+		"/admin/v1/tenants?limit=1",
+		"/admin/v1/apps?limit=1",
+		"/admin/v1/admins?limit=1",
+		"/admin/v1/audit-logs?limit=1",
+		"/admin/v1/webhooks/dlq?limit=1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc, nil)
+		req.AddCookie(cookie)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"has_more":`) {
+			t.Fatalf("GET %s = %d %s", tc, rec.Code, rec.Body.String())
+		}
+	}
+	ovReq := httptest.NewRequest(http.MethodGet, "/admin/v1/overview", nil)
+	ovReq.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, ovReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tenant_count":2`) || !strings.Contains(rec.Body.String(), `"app_count":2`) || !strings.Contains(rec.Body.String(), `"recent_dlq_count":1`) {
+		t.Fatalf("admin overview = %d %s", rec.Code, rec.Body.String())
+	}
 }

@@ -443,3 +443,117 @@ func TestEndToEndSelfContainedDeviceRegistrationAndAnalytics(t *testing.T) {
 		t.Fatalf("unexpected device analytics: %+v", devStats)
 	}
 }
+
+func TestServerPaginationAndOverview(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("aa", 32)})
+	idGen, _ := snowflake.New(6)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(32)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := logic.NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+
+	const appSecret = "page-app-secret-0123456789abcdef"
+	secEnc, _ := ring.Encrypt([]byte(appSecret))
+	app, _ := st.CreateApp(ctx, storage.App{AppID: 50, TenantID: 1, AppKey: "k_pg", AppSecretEnc: secEnc, Name: "PG", Status: 1})
+
+	for i := 1; i <= 5; i++ {
+		_, _ = st.RegisterDevice(ctx, storage.Device{
+			AppID: app.AppID, DeviceID: "dev-" + strconv.Itoa(i), Platform: "ios", Vendor: "apns", PushToken: "tok-" + strconv.Itoa(i),
+		})
+		_, _ = st.CreatePushTask(ctx, storage.PushTask{
+			TaskID: int64(200 + i), AppID: app.AppID, TargetType: "user",
+			TargetExpr: json.RawMessage(`["u1"]`), Payload: json.RawMessage(`{"title":"hello"}`), Status: storage.TaskCompleted,
+		})
+		_ = st.AddTaskFunnelCount(ctx, app.AppID, int64(200+i), analytics.EventDelivered, 2)
+		_ = st.InsertDeliveryLog(ctx, storage.DeliveryLog{
+			AppID: app.AppID, TaskID: 201, MsgID: 777, DeviceID: "dev-" + strconv.Itoa(i), Channel: "ws", EventType: "delivered",
+		})
+	}
+
+	srv := NewWithOptions(st, eng, nil, sink, ring, idGen, nil, Options{AdminToken: "adm-tok"})
+	h := srv.Handler()
+
+	// Paginate devices with limit=2 and cursor traversal.
+	var devIDs []string
+	cur := ""
+	for step := range 5 {
+		path := "/v1/devices?limit=2"
+		if cur != "" {
+			path += "&cursor=" + cur
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(http.MethodGet, path, "k_pg", []byte(appSecret), "pg-d-"+strconv.Itoa(step), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Devices    []deviceView `json:"devices"`
+			NextCursor string       `json:"next_cursor"`
+			HasMore    bool         `json:"has_more"`
+			Limit      int          `json:"limit"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		for _, d := range resp.Devices {
+			devIDs = append(devIDs, d.DeviceID)
+		}
+		if !resp.HasMore {
+			break
+		}
+		cur = resp.NextCursor
+	}
+	if len(devIDs) != 5 {
+		t.Fatalf("expected 5 paginated devices, got %v", devIDs)
+	}
+
+	// Verify /v1/devices after= alias and platform filter.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/devices?after=dev-3&limit=2&platform=ios", "k_pg", []byte(appSecret), "pg-after", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dev-4"`) {
+		t.Fatalf("GET /v1/devices?after=dev-3 = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify invalid task cursor returns 400.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/tasks?cursor=invalid", "k_pg", []byte(appSecret), "pg-bad", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid task cursor status = %d, want 400", rec.Code)
+	}
+
+	// Verify /v1/overview counts and batched funnel_totals.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/overview", "k_pg", []byte(appSecret), "pg-ov", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/overview = %d %s", rec.Code, rec.Body.String())
+	}
+	var ov struct {
+		DeviceCount int64            `json:"device_count"`
+		TaskCount   int64            `json:"task_count"`
+		Funnel      map[string]int64 `json:"funnel_totals"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ov)
+	if ov.DeviceCount != 5 || ov.TaskCount != 5 || ov.Funnel["delivered"] != 10 {
+		t.Fatalf("unexpected overview = %+v", ov)
+	}
+
+	// Verify paginated message trace.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(http.MethodGet, "/v1/messages/777/trace?limit=2", "k_pg", []byte(appSecret), "pg-tr", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"has_more":true`) {
+		t.Fatalf("GET paginated trace = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify admin /v1/apps pagination.
+	admReq := httptest.NewRequest(http.MethodGet, "/v1/apps?limit=1", nil)
+	admReq.Header.Set("Authorization", "Bearer adm-tok")
+	rec = httptest.NewRecorder()
+	srv.AdminHandler().ServeHTTP(rec, admReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"has_more":false`) {
+		t.Fatalf("GET admin /v1/apps = %d %s", rec.Code, rec.Body.String())
+	}
+}

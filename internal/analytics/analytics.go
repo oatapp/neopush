@@ -684,6 +684,33 @@ func (s *Service) TaskFunnel(ctx context.Context, appID, taskID int64) (map[stri
 	return stats, nil
 }
 
+// TasksFunnel sums rollup funnel counts across taskIDs in a single store query,
+// merged with any unflushed in-memory deltas.
+func (s *Service) TasksFunnel(ctx context.Context, appID int64, taskIDs []int64) (map[string]int64, error) {
+	if len(taskIDs) == 0 {
+		return map[string]int64{}, nil
+	}
+	stats, err := s.store.GetTasksFunnelStats(ctx, appID, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[int64]struct{}, len(taskIDs))
+	for _, id := range taskIDs {
+		wanted[id] = struct{}{}
+	}
+	s.pendingMu.RLock()
+	for k, delta := range s.pendingFunnel {
+		if k.appID != appID || delta <= 0 {
+			continue
+		}
+		if _, ok := wanted[k.taskID]; ok {
+			stats[k.eventType] += delta
+		}
+	}
+	s.pendingMu.RUnlock()
+	return stats, nil
+}
+
 // MessageTrace returns chronological delivery events for msgID with partition pruning.
 func (s *Service) MessageTrace(ctx context.Context, appID, msgID int64, since time.Time) ([]storage.DeliveryLog, error) {
 	return s.store.ListMessageTrace(ctx, appID, msgID, since)

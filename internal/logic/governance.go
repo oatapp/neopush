@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oatapp/neopush/internal/storage"
@@ -79,13 +80,28 @@ func IsInDND(dev storage.Device, now time.Time) bool {
 	return curMin >= start || curMin < end
 }
 
+const maxTimezoneCacheEntries = 1024
+
+var (
+	tzLocCache  sync.Map
+	tzCacheSize atomic.Int32
+)
+
 func loadTimezoneOrUTC(tz string) *time.Location {
-	if tz == "" {
+	if tz == "" || tz == "UTC" {
 		return time.UTC
+	}
+	if cached, ok := tzLocCache.Load(tz); ok {
+		return cached.(*time.Location)
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return time.UTC
+	}
+	if tzCacheSize.Load() < maxTimezoneCacheEntries {
+		if _, loaded := tzLocCache.LoadOrStore(tz, loc); !loaded {
+			tzCacheSize.Add(1)
+		}
 	}
 	return loc
 }
@@ -95,15 +111,22 @@ type FrequencyLimiter interface {
 	Allow(ctx context.Context, appID int64, userID, timezone string, capPerDay int, now time.Time) (bool, error)
 }
 
-// MemoryFrequencyLimiter enforces daily per-user caps in memory.
+type freqKey struct {
+	appID  int64
+	userID string
+	day    string
+}
+
+// MemoryFrequencyLimiter enforces daily per-user caps in memory with periodic old-day eviction.
 type MemoryFrequencyLimiter struct {
-	mu     sync.Mutex
-	counts map[string]int
+	mu        sync.Mutex
+	counts    map[freqKey]int
+	lastSweep time.Time
 }
 
 // NewMemoryFrequencyLimiter creates an empty MemoryFrequencyLimiter.
 func NewMemoryFrequencyLimiter() *MemoryFrequencyLimiter {
-	return &MemoryFrequencyLimiter{counts: make(map[string]int)}
+	return &MemoryFrequencyLimiter{counts: make(map[freqKey]int)}
 }
 
 // Allow increments and checks the daily count for (appID, userID) in timezone.
@@ -112,10 +135,20 @@ func (m *MemoryFrequencyLimiter) Allow(_ context.Context, appID int64, userID, t
 		return true, nil
 	}
 	day := now.In(loadTimezoneOrUTC(timezone)).Format("20060102")
-	key := fmt.Sprintf("np:freq:%d:%s:%s", appID, userID, day)
+	key := freqKey{appID: appID, userID: userID, day: day}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.counts) > 10000 || m.lastSweep.IsZero() || now.Sub(m.lastSweep) >= time.Hour {
+		// 48h window safely preserves active local dates across UTC-12..UTC+14.
+		cutoffDay := now.UTC().Add(-48 * time.Hour).Format("20060102")
+		for k := range m.counts {
+			if k.day < cutoffDay {
+				delete(m.counts, k)
+			}
+		}
+		m.lastSweep = now
+	}
 	if m.counts[key] >= capPerDay {
 		return false, nil
 	}

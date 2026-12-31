@@ -272,10 +272,11 @@ type AuditLog struct {
 	CreatedAt time.Time
 }
 
-// PartitionHealth reports whether either partitioned table has rows in its DEFAULT partition.
+// PartitionHealth reports whether any partitioned table has rows in its DEFAULT partition.
 type PartitionHealth struct {
-	InboxDefaultNonEmpty bool
-	LogsDefaultNonEmpty  bool
+	InboxDefaultNonEmpty     bool `json:"inbox_default_non_empty"`
+	LogsDefaultNonEmpty      bool `json:"logs_default_non_empty"`
+	AuditLogsDefaultNonEmpty bool `json:"audit_logs_default_non_empty,omitempty"`
 }
 
 // Store defines the persistence contract shared by MemoryStore and PostgresStore.
@@ -288,6 +289,8 @@ type Store interface {
 	GetTenant(ctx context.Context, tenantID int64) (Tenant, error)
 	GetTenantBySlug(ctx context.Context, slug string) (Tenant, error)
 	ListTenants(ctx context.Context) ([]Tenant, error)
+	ListTenantsPage(ctx context.Context, filter TenantListFilter, cursor string, limit int) (TenantPage, error)
+	CountTenants(ctx context.Context) (int64, error)
 	UpdateTenant(ctx context.Context, tenant Tenant) error
 
 	// Apps
@@ -296,6 +299,8 @@ type Store interface {
 	GetAppByID(ctx context.Context, appID int64) (App, error)
 	ListApps(ctx context.Context) ([]App, error)
 	ListAppsByTenant(ctx context.Context, tenantID int64) ([]App, error)
+	ListAppsPage(ctx context.Context, filter AppListFilter, cursor string, limit int) (AppPage, error)
+	CountApps(ctx context.Context) (int64, error)
 	UpdateAppVendorConfigs(ctx context.Context, appID int64, enc []byte) error
 	UpdateAppSecret(ctx context.Context, appID int64, enc []byte) error
 	RotateAppSecret(ctx context.Context, appID int64, newEnc, prevEnc []byte, prevExpiresAt time.Time) error
@@ -317,6 +322,8 @@ type Store interface {
 	ListActiveDevicesByUser(ctx context.Context, appID int64, userID string) ([]Device, error)
 	ListActiveDevicesByUsers(ctx context.Context, appID int64, userIDs []string) ([]Device, error)
 	ListActiveDevicesByApp(ctx context.Context, appID int64, lastDeviceID string, limit int) ([]Device, error)
+	ListDevicesPage(ctx context.Context, appID int64, filter DeviceListFilter, cursor string, limit int) (DevicePage, error)
+	CountActiveDevicesByApp(ctx context.Context, appID int64) (int64, error)
 	MarkDeviceTokenInvalid(ctx context.Context, appID int64, vendor, token string) error
 	UpdateDeviceTags(ctx context.Context, appID int64, deviceID string, tags []string) error
 	ListActiveDevicesByTagFilter(ctx context.Context, appID int64, filter TagFilter, lastDeviceID string, limit int) ([]Device, error)
@@ -331,6 +338,8 @@ type Store interface {
 	CreatePushTask(ctx context.Context, task PushTask) (PushTask, error)
 	GetPushTask(ctx context.Context, appID, taskID int64) (PushTask, error)
 	ListPushTasks(ctx context.Context, appID int64, limit int) ([]PushTask, error)
+	ListPushTasksPage(ctx context.Context, appID int64, filter TaskListFilter, cursor string, limit int) (TaskPage, error)
+	CountPushTasksByApp(ctx context.Context, appID int64) (int64, error)
 	ClaimDueScheduledTasks(ctx context.Context, now time.Time, limit int) ([]PushTask, error)
 	ClaimDueScheduledTasksWithLease(ctx context.Context, now time.Time, claimedBy string, lease time.Duration, limit int) ([]PushTask, error)
 	ReapExpiredTaskLeases(ctx context.Context, now time.Time) (int, error)
@@ -360,10 +369,14 @@ type Store interface {
 	InsertDeliveryLog(ctx context.Context, log DeliveryLog) error
 	BatchInsertDeliveryLogs(ctx context.Context, logs []DeliveryLog) error
 	ListMessageTrace(ctx context.Context, appID, msgID int64, since time.Time) ([]DeliveryLog, error)
+	ListMessageTracePage(ctx context.Context, appID, msgID int64, since time.Time, cursor string, limit int) (MessageTracePage, error)
 	AddTaskFunnelCount(ctx context.Context, appID, taskID int64, eventType string, delta int64) error
 	GetTaskFunnelStats(ctx context.Context, appID, taskID int64) (map[string]int64, error)
+	GetTasksFunnelStats(ctx context.Context, appID int64, taskIDs []int64) (map[string]int64, error)
 	InsertWebhookDeadLetter(ctx context.Context, dl WebhookDeadLetter) error
 	ListWebhookDeadLetters(ctx context.Context, appID int64, limit int) ([]WebhookDeadLetter, error)
+	ListWebhookDeadLettersPage(ctx context.Context, appID int64, cursor string, limit int) (WebhookDLQPage, error)
+	CountWebhookDeadLetters(ctx context.Context, appID int64) (int64, error)
 	GetWebhookDeadLetter(ctx context.Context, id int64) (WebhookDeadLetter, error)
 	DeleteWebhookDeadLetter(ctx context.Context, id int64) error
 	EnsurePartitionsAhead(ctx context.Context, daysAhead int) error
@@ -375,13 +388,16 @@ type Store interface {
 	GetAdminUserByUsername(ctx context.Context, username string) (AdminUser, error)
 	GetAdminUserByID(ctx context.Context, adminID int64) (AdminUser, error)
 	ListAdminUsers(ctx context.Context) ([]AdminUser, error)
+	ListAdminUsersPage(ctx context.Context, search string, cursor string, limit int) (AdminUserPage, error)
 	UpdateAdminLastLogin(ctx context.Context, adminID int64, at time.Time) error
 	UpsertTenantUser(ctx context.Context, u TenantUser) (TenantUser, error)
 	GetTenantUserByID(ctx context.Context, userID int64) (TenantUser, error)
 	UpsertTenantMembership(ctx context.Context, m TenantMembership) error
 	ListUserMemberships(ctx context.Context, userID int64) ([]TenantMembership, error)
 	ListTenantMembers(ctx context.Context, tenantID int64) ([]TenantMembership, error)
+	ListTenantMembersPage(ctx context.Context, tenantID int64, cursor string, limit int) (TenantMemberPage, error)
 	DeleteTenantMembership(ctx context.Context, tenantID, userID int64) error
 	InsertAuditLog(ctx context.Context, log AuditLog) error
 	ListAuditLogs(ctx context.Context, tenantID int64, limit int) ([]AuditLog, error)
+	ListAuditLogsPage(ctx context.Context, filter AuditLogFilter, cursor string, limit int) (AuditLogPage, error)
 }

@@ -362,15 +362,15 @@ func (p *PostgresStore) UpdateConnectedDevice(ctx context.Context, upd Connected
 	return out, nil
 }
 
-// GetDeviceAnalytics aggregates active devices across environment and channel dimensions in a single query.
+// GetDeviceAnalytics aggregates active devices across environment and channel dimensions in a single-pass GROUPING SETS query.
 func (p *PostgresStore) GetDeviceAnalytics(ctx context.Context, appID int64) (DeviceAnalytics, error) {
 	rows, err := p.pool.Query(ctx, `
-		WITH active AS (
+		WITH base AS (
 			SELECT
 				platform,
 				vendor,
 				os_name,
-				btrim(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END) AS os_full,
+				CASE WHEN os_name <> '' THEN btrim(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END) ELSE '' END AS os_full,
 				browser_name,
 				COALESCE(app_version, '') AS app_version,
 				sdk_version,
@@ -379,21 +379,55 @@ func (p *PostgresStore) GetDeviceAnalytics(ctx context.Context, appID int64) (De
 			FROM devices
 			WHERE app_id = $1 AND status = 1
 		),
-		counts AS (
-			SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM active
-			UNION ALL SELECT 'platform', platform, COUNT(*) FROM active WHERE platform <> '' GROUP BY platform
-			UNION ALL SELECT 'os_name', os_name, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_name
-			UNION ALL SELECT 'os', os_full, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_full
-			UNION ALL SELECT 'browser', browser_name, COUNT(*) FROM active WHERE browser_name <> '' GROUP BY browser_name
-			UNION ALL SELECT 'vendor', vendor, COUNT(*) FROM active WHERE vendor <> '' GROUP BY vendor
-			UNION ALL SELECT 'app_version', app_version, COUNT(*) FROM active WHERE app_version <> '' GROUP BY app_version
-			UNION ALL SELECT 'sdk_version', sdk_version, COUNT(*) FROM active WHERE sdk_version <> '' GROUP BY sdk_version
-			UNION ALL SELECT 'locale', locale, COUNT(*) FROM active WHERE locale <> '' GROUP BY locale
-			UNION ALL SELECT 'timezone', timezone, COUNT(*) FROM active WHERE timezone <> '' GROUP BY timezone
+		grouped AS (
+			SELECT
+				CASE
+					WHEN GROUPING(platform, os_name, os_full, browser_name, vendor, app_version, sdk_version, locale, timezone) = 511 THEN 'total'
+					WHEN GROUPING(platform) = 0 THEN 'platform'
+					WHEN GROUPING(os_name) = 0 THEN 'os_name'
+					WHEN GROUPING(os_full) = 0 THEN 'os'
+					WHEN GROUPING(browser_name) = 0 THEN 'browser'
+					WHEN GROUPING(vendor) = 0 THEN 'vendor'
+					WHEN GROUPING(app_version) = 0 THEN 'app_version'
+					WHEN GROUPING(sdk_version) = 0 THEN 'sdk_version'
+					WHEN GROUPING(locale) = 0 THEN 'locale'
+					WHEN GROUPING(timezone) = 0 THEN 'timezone'
+				END AS dim,
+				CASE
+					WHEN GROUPING(platform) = 0 THEN platform
+					WHEN GROUPING(os_name) = 0 THEN os_name
+					WHEN GROUPING(os_full) = 0 THEN os_full
+					WHEN GROUPING(browser_name) = 0 THEN browser_name
+					WHEN GROUPING(vendor) = 0 THEN vendor
+					WHEN GROUPING(app_version) = 0 THEN app_version
+					WHEN GROUPING(sdk_version) = 0 THEN sdk_version
+					WHEN GROUPING(locale) = 0 THEN locale
+					WHEN GROUPING(timezone) = 0 THEN timezone
+					ELSE ''
+				END AS val,
+				COUNT(*)::BIGINT AS cnt
+			FROM base
+			GROUP BY GROUPING SETS (
+				(),
+				(platform),
+				(os_name),
+				(os_full),
+				(browser_name),
+				(vendor),
+				(app_version),
+				(sdk_version),
+				(locale),
+				(timezone)
+			)
+		),
+		filtered AS (
+			SELECT dim, val, cnt
+			FROM grouped
+			WHERE dim = 'total' OR val <> ''
 		),
 		ranked AS (
 			SELECT dim, val, cnt, ROW_NUMBER() OVER (PARTITION BY dim ORDER BY cnt DESC, val ASC) AS rn
-			FROM counts
+			FROM filtered
 		)
 		SELECT dim, val, cnt FROM ranked WHERE rn <= 20 ORDER BY dim, rn
 	`, appID)
@@ -1085,24 +1119,30 @@ func (p *PostgresStore) EnsurePartitionsAhead(ctx context.Context, daysAhead int
 	return mapPGError(err)
 }
 
-// DropExpiredPartitions drops daily partitions older than retainDays across both partitioned tables.
+// DropExpiredPartitions drops daily partitions older than retainDays across all partitioned tables.
+// Audit logs are retained for at least 90 days.
 func (p *PostgresStore) DropExpiredPartitions(ctx context.Context, retainDays int) (int, error) {
-	var d1, d2 int
+	var d1, d2, d3 int
 	if err := p.pool.QueryRow(ctx, `SELECT drop_expired_partitions('user_inbox', $1)`, retainDays).Scan(&d1); err != nil {
 		return 0, mapPGError(err)
 	}
 	if err := p.pool.QueryRow(ctx, `SELECT drop_expired_partitions('delivery_logs', $1)`, retainDays).Scan(&d2); err != nil {
 		return d1, mapPGError(err)
 	}
-	return d1 + d2, nil
+	auditRetain := max(retainDays, 90)
+	if err := p.pool.QueryRow(ctx, `SELECT drop_expired_partitions('audit_logs', $1)`, auditRetain).Scan(&d3); err != nil {
+		return d1 + d2, mapPGError(err)
+	}
+	return d1 + d2 + d3, nil
 }
 
-// CheckDefaultPartitionsNonEmpty checks whether either DEFAULT partition contains rows.
+// CheckDefaultPartitionsNonEmpty checks whether any DEFAULT partition contains rows.
 func (p *PostgresStore) CheckDefaultPartitionsNonEmpty(ctx context.Context) (PartitionHealth, error) {
 	var h PartitionHealth
 	err := p.pool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM user_inbox_default LIMIT 1),
-		       EXISTS (SELECT 1 FROM delivery_logs_default LIMIT 1)
-	`).Scan(&h.InboxDefaultNonEmpty, &h.LogsDefaultNonEmpty)
+		       EXISTS (SELECT 1 FROM delivery_logs_default LIMIT 1),
+		       EXISTS (SELECT 1 FROM audit_logs_default LIMIT 1)
+	`).Scan(&h.InboxDefaultNonEmpty, &h.LogsDefaultNonEmpty, &h.AuditLogsDefaultNonEmpty)
 	return h, mapPGError(err)
 }

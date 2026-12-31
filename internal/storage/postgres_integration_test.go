@@ -104,4 +104,24 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || stats.TotalActive < 1 || len(stats.ByBrowser) == 0 || stats.ByBrowser[0].Name != "Chrome" {
 		t.Fatalf("GetDeviceAnalytics = (%+v, %v)", stats, err)
 	}
+
+	// Verify pagination & count methods on real PostgreSQL.
+	if n, err := st.CountActiveDevicesByApp(ctx, appID); err != nil || n < 1 {
+		t.Fatalf("CountActiveDevicesByApp = (%d, %v)", n, err)
+	}
+	if dp, err := st.ListDevicesPage(ctx, appID, DeviceListFilter{Platform: "web"}, "", 10); err != nil || len(dp.Items) < 1 {
+		t.Fatalf("ListDevicesPage = (%+v, %v)", dp, err)
+	}
+	if n, err := st.CountPushTasksByApp(ctx, appID); err != nil || n < 1 {
+		t.Fatalf("CountPushTasksByApp = (%d, %v)", n, err)
+	}
+	if tp, err := st.ListPushTasksPage(ctx, appID, TaskListFilter{}, "", 10); err != nil || len(tp.Items) < 1 {
+		t.Fatalf("ListPushTasksPage = (%+v, %v)", tp, err)
+	}
+	if err := st.AddTaskFunnelCount(ctx, appID, appID+1, "delivered", 7); err != nil {
+		t.Fatalf("AddTaskFunnelCount: %v", err)
+	}
+	if agg, err := st.GetTasksFunnelStats(ctx, appID, []int64{appID + 1}); err != nil || agg["delivered"] != 7 {
+		t.Fatalf("GetTasksFunnelStats = (%+v, %v), want delivered=7", agg, err)
+	}
 }

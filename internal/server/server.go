@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/oatapp/neopush/internal/analytics"
@@ -233,6 +234,7 @@ func (s *Server) registerRoutes() {
 		s.mux.HandleFunc("POST /v1/templates", s.withAPIDeadlines(s.requireHMACAuth(s.handleUpsertTemplate)))
 		s.mux.HandleFunc("POST /v1/receipts", s.withAPIDeadlines(s.requireHMACAuth(s.handleReportReceipt)))
 
+		s.mux.HandleFunc("GET /v1/overview", s.withAPIDeadlines(s.requireHMACAuth(s.handleOverview)))
 		s.mux.HandleFunc("GET /v1/tasks", s.withAPIDeadlines(s.requireHMACAuth(s.handleListTasks)))
 		s.mux.HandleFunc("POST /v1/tasks/{task_id}/cancel", s.withAPIDeadlines(s.requireHMACAuth(s.handleCancelTask)))
 		s.mux.HandleFunc("GET /v1/tasks/{task_id}/stats", s.withAPIDeadlines(s.requireHMACAuth(s.handleTaskStats)))
@@ -488,7 +490,12 @@ func toTemplateView(t storage.Template) templateView {
 }
 
 func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
-	apps, err := s.store.ListApps(r.Context())
+	cursor, limit, _, err := parsePagination(r, 50, 100)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListAppsPage(r.Context(), storage.AppListFilter{}, cursor, limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
@@ -497,19 +504,19 @@ func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
 	if s.gateway != nil {
 		conns = s.gateway.Manager().Count()
 	}
-	appSummaries := make([]map[string]any, 0, len(apps))
-	for _, a := range apps {
-		tasks, _ := s.store.ListPushTasks(r.Context(), a.AppID, 20)
-		taskViews := make([]taskView, 0, len(tasks))
-		for _, t := range tasks {
+	appSummaries := make([]map[string]any, 0, len(page.Items))
+	for _, a := range page.Items {
+		tasksPage, _ := s.store.ListPushTasksPage(r.Context(), a.AppID, storage.TaskListFilter{}, "", 20)
+		taskViews := make([]taskView, 0, len(tasksPage.Items))
+		for _, t := range tasksPage.Items {
 			taskViews = append(taskViews, toTaskView(t))
 		}
-		devs, _ := s.store.ListActiveDevicesByApp(r.Context(), a.AppID, "", 50)
+		devCount, _ := s.store.CountActiveDevicesByApp(r.Context(), a.AppID)
 		appSummaries = append(appSummaries, map[string]any{
 			"app_id":       strconv.FormatInt(a.AppID, 10),
 			"app_key":      a.AppKey,
 			"name":         a.Name,
-			"device_count": len(devs),
+			"device_count": devCount,
 			"recent_tasks": taskViews,
 		})
 	}
@@ -530,11 +537,78 @@ func (s *Server) handleConsoleOverview(w http.ResponseWriter, r *http.Request) {
 		"active_connections": conns,
 		"apps":               appSummaries,
 		"funnel_totals":      metrics,
+		"next_cursor":        page.NextCursor,
+		"has_more":           page.HasMore,
+		"limit":              limit,
+	})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	app, _ := AppFromContext(r.Context())
+	devCount, err := s.store.CountActiveDevicesByApp(r.Context(), app.AppID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	taskCount, err := s.store.CountPushTasksByApp(r.Context(), app.AppID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	tasksPage, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{}, "", 20)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	funnelTotals := map[string]int64{
+		"accepted":   0,
+		"dispatched": 0,
+		"delivered":  0,
+		"displayed":  0,
+		"clicked":    0,
+		"failed":     0,
+		"revoked":    0,
+	}
+	taskIDs := make([]int64, 0, len(tasksPage.Items))
+	recentTasks := make([]taskView, 0, len(tasksPage.Items))
+	for _, t := range tasksPage.Items {
+		taskIDs = append(taskIDs, t.TaskID)
+		recentTasks = append(recentTasks, toTaskView(t))
+	}
+	if s.analytics != nil && len(taskIDs) > 0 {
+		if agg, err := s.analytics.TasksFunnel(r.Context(), app.AppID, taskIDs); err == nil {
+			for k := range funnelTotals {
+				funnelTotals[k] = agg[k]
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_count":  devCount,
+		"task_count":    taskCount,
+		"funnel_totals": funnelTotals,
+		"recent_tasks":  recentTasks,
 	})
 }
 
 func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
-	apps, err := s.store.ListApps(r.Context())
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var tenantID int64
+	if raw := r.URL.Query().Get("tenant_id"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
+		tenantID = v
+	}
+	page, err := s.store.ListAppsPage(r.Context(), storage.AppListFilter{
+		TenantID: tenantID,
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
@@ -548,14 +622,19 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
 		Status       int16     `json:"status"`
 		CreatedAt    time.Time `json:"created_at"`
 	}
-	out := make([]appView, 0, len(apps))
-	for _, a := range apps {
+	out := make([]appView, 0, len(page.Items))
+	for _, a := range page.Items {
 		out = append(out, appView{
 			AppID: strconv.FormatInt(a.AppID, 10), AppKey: a.AppKey, Name: a.Name,
 			QPSLimit: a.QPSLimit, DailyUserCap: a.DailyUserCap, Status: a.Status, CreatedAt: a.CreatedAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"apps": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"apps":        out,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
@@ -807,26 +886,34 @@ func (s *Server) handleDeviceAnalytics(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
-	userID := r.URL.Query().Get("user_id")
-	var (
-		devs []storage.Device
-		err  error
-	)
-	if userID != "" {
-		devs, err = s.store.ListActiveDevicesByUser(r.Context(), app.AppID, userID)
-	} else {
-		lastID := r.URL.Query().Get("after")
-		devs, err = s.store.ListActiveDevicesByApp(r.Context(), app.AppID, lastID, 100)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	if cursor == "" {
+		cursor = r.URL.Query().Get("after")
+	}
+	page, err := s.store.ListDevicesPage(r.Context(), app.AppID, storage.DeviceListFilter{
+		UserID:   r.URL.Query().Get("user_id"),
+		Platform: r.URL.Query().Get("platform"),
+		Vendor:   r.URL.Query().Get("vendor"),
+		Search:   q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	views := make([]deviceView, 0, len(devs))
-	for _, d := range devs {
+	views := make([]deviceView, 0, len(page.Items))
+	for _, d := range page.Items {
 		views = append(views, toDeviceView(d))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": views})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":     views,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Server) handleBindDevice(w http.ResponseWriter, r *http.Request) {
@@ -1005,16 +1092,34 @@ func (s *Server) handleReportReceipt(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
-	tasks, err := s.store.ListPushTasks(r.Context(), app.AppID, 50)
+	cursor, limit, q, err := parsePagination(r, 50, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	statusPtr, err := parseTaskStatusParam(r.URL.Query().Get("status"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	page, err := s.store.ListPushTasksPage(r.Context(), app.AppID, storage.TaskListFilter{
+		Status: statusPtr,
+		Search: q,
+	}, cursor, limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	views := make([]taskView, 0, len(tasks))
-	for _, t := range tasks {
+	views := make([]taskView, 0, len(page.Items))
+	for _, t := range page.Items {
 		views = append(views, toTaskView(t))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": views})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":       views,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
@@ -1054,17 +1159,66 @@ func (s *Server) handleMessageTrace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid msg_id")
 		return
 	}
+	cursor, limit, _, err := parsePagination(r, 100, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	since := time.Now().UTC().Add(-30 * 24 * time.Hour)
-	logs, err := s.analytics.MessageTrace(r.Context(), app.AppID, msgID, since)
+	page, err := s.store.ListMessageTracePage(r.Context(), app.AppID, msgID, since, cursor, limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	views := make([]deliveryLogView, 0, len(logs))
-	for _, l := range logs {
+	views := make([]deliveryLogView, 0, len(page.Items))
+	for _, l := range page.Items {
 		views = append(views, toDeliveryLogView(l))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"msg_id": strconv.FormatInt(msgID, 10), "events": views})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"msg_id":      strconv.FormatInt(msgID, 10),
+		"events":      views,
+		"next_cursor": page.NextCursor,
+		"has_more":    page.HasMore,
+		"limit":       limit,
+	})
+}
+
+func parsePagination(r *http.Request, defaultLimit, maxLimit int) (cursor string, limit int, q string, err error) {
+	cursor = r.URL.Query().Get("cursor")
+	q = strings.TrimSpace(r.URL.Query().Get("q"))
+	limit = defaultLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, pErr := strconv.Atoi(raw)
+		if pErr != nil || v <= 0 {
+			return "", 0, "", errors.New("invalid limit parameter")
+		}
+		limit = v
+	}
+	limit = storage.ClampPageLimit(limit, defaultLimit, maxLimit)
+	return cursor, limit, q, nil
+}
+
+func parseTaskStatusParam(raw string) (*storage.TaskStatus, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "all" {
+		return nil, nil
+	}
+	var st storage.TaskStatus
+	switch s {
+	case "0", "pending":
+		st = storage.TaskPending
+	case "1", "running":
+		st = storage.TaskRunning
+	case "2", "completed":
+		st = storage.TaskCompleted
+	case "3", "cancelled", "canceled":
+		st = storage.TaskCancelled
+	case "4", "failed":
+		st = storage.TaskFailed
+	default:
+		return nil, errors.New("invalid status filter")
+	}
+	return &st, nil
 }
 
 func (s *Server) writeDecodeError(w http.ResponseWriter, err error) {
@@ -1077,7 +1231,7 @@ func (s *Server) writeDecodeError(w http.ResponseWriter, err error) {
 
 func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, logic.ErrValidation):
+	case errors.Is(err, logic.ErrValidation), errors.Is(err, storage.ErrInvalidCursor):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, logic.ErrAppDisabled):
 		writeJSONError(w, http.StatusForbidden, "application is disabled")

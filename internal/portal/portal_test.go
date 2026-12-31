@@ -236,4 +236,36 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":true`) {
 		t.Fatalf("portal delete device = %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 10. Pagination on devices, tasks, members, audit logs & accurate overview counts.
+	for i := range 3 {
+		_, _ = st.RegisterDevice(ctx, storage.Device{
+			AppID: 101, DeviceID: "p-dev-" + strconv.Itoa(i), Platform: "web", Vendor: "none",
+		})
+	}
+	reqPgDev := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/devices?limit=2", nil)
+	reqPgDev.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqPgDev)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"has_more":true`) {
+		t.Fatalf("portal paginated devices = %d body=%s", rec.Code, rec.Body.String())
+	}
+	reqPgOv := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/overview", nil)
+	reqPgOv.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqPgOv)
+	var ov2 struct {
+		DeviceCount int `json:"device_count"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ov2)
+	if ov2.DeviceCount != 3 {
+		t.Fatalf("overview device_count = %d, want 3", ov2.DeviceCount)
+	}
+	reqBadCur := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/tasks?cursor=bad", nil)
+	reqBadCur.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqBadCur)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("portal bad task cursor = %d, want 400", rec.Code)
+	}
 }
