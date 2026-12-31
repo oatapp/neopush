@@ -1,4 +1,4 @@
-.PHONY: test test-integration vet fmt build build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate sqlc
+.PHONY: test test-integration vet fmt build build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate
 
 BINARY := bin/neopush
 BENCH_BINARY := bin/neopush-bench
@@ -66,6 +66,3 @@ docker-build-portal:
 
 docker-build-migrate:
 	docker build -f deploy/docker/migrate.Dockerfile -t $(IMAGE_REGISTRY)/neopush-migrate:$(IMAGE_TAG) .
-
-sqlc:
-	sqlc generate -f sqlc.yaml

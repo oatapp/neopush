@@ -26,7 +26,7 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 - `api/proto/v1/`：Protobuf 协议定义
 - `internal/netguard/`：SSRF 防护安全 HTTP 客户端、`trusted_proxies` 感知的客户端 IP 解析与 URL/DeepLink 校验
 - `internal/config/`：TOML 文件与环境变量配置加载、优先级合并、TLS 1.2+ 配置与 AES-256-GCM `KeyRing` 密钥轮换
-- `internal/storage/`：`Store` 接口、`MemoryStore`、`PostgresStore`，含 `migrations/` 迁移脚本与 `queries/` `sqlc` 查询
+- `internal/storage/`：`Store` 接口、`MemoryStore`、`PostgresStore`，含完整数据库结构快照 `neopush.sql` 与 `migrations/` 迁移脚本
 - `internal/router/`：在线路由（内存 + Redis Lua CAS）与设备级单调 ACK 游标
 - `internal/gateway/`：64 分片连接管理器、HS256 JWT 缓存验签、WebSocket 二进制网关与优雅排空
 - `internal/nodeid/`：基于 Redis `SET NX PX` + Lua CAS 续约/释放的 Snowflake 节点 ID 分布式租约
@@ -49,11 +49,11 @@ make vet               # 静态检查
 make build             # 编译 bin/neopush
 make build-bench       # 编译 bin/neopush-bench
 make docker-up         # 启动本地 PostgreSQL + Redis
-make sqlc              # 按 sqlc.yaml 重新生成 internal/storage/db 代码
 ```
 
 ## 变更要求
 
 - 新增或修改模块需附带对应 `*_test.go` 单元测试并确保 `go test -race -shuffle=on ./...` 与 `go vet ./...` 全部通过。
 - 涉及 Lua CAS、PostgreSQL 分区、`FOR UPDATE SKIP LOCKED` 与 SQL 约束的变更，需同步维护 `//go:build integration` 集成测试。
+- 新增或修改 `internal/storage/migrations/` 迁移脚本时，同步更新 `internal/storage/neopush.sql`（含 `-- Schema Version: <N>`），由 `TestSchemaSQLMatchesMigrations` 校验一致性。
 - 修改架构边界、协议帧格式或对外 API 时，同步更新 `docs/ARCHITECTURE.md`、`README.md` 与相关 `docs/guidance/` 文档。

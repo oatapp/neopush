@@ -3,6 +3,11 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -167,6 +172,75 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 	want, err := ExpectedSchemaVersion()
 	if err != nil || want != 5 {
 		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (5, nil)", want, err)
+	}
+}
+
+func TestSchemaSQLMatchesMigrations(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("neopush.sql")
+	if err != nil {
+		t.Fatalf("read neopush.sql: %v", err)
+	}
+	schemaText := string(raw)
+
+	wantVer, err := ExpectedSchemaVersion()
+	if err != nil {
+		t.Fatalf("ExpectedSchemaVersion: %v", err)
+	}
+	verRe := regexp.MustCompile(`(?m)^--\s*Schema Version:\s*(\d+)\s*$`)
+	verMatch := verRe.FindStringSubmatch(schemaText)
+	if len(verMatch) != 2 {
+		t.Fatalf("neopush.sql missing '-- Schema Version: <N>' header")
+	}
+	gotVer, err := strconv.Atoi(verMatch[1])
+	if err != nil || gotVer != wantVer {
+		t.Fatalf("neopush.sql version = %q, want %d", verMatch[1], wantVer)
+	}
+
+	commentRe := regexp.MustCompile(`(?m)--.*$`)
+	schemaBody := strings.ToLower(commentRe.ReplaceAllString(schemaText, ""))
+
+	migs, err := ListEmbeddedMigrations()
+	if err != nil {
+		t.Fatalf("ListEmbeddedMigrations: %v", err)
+	}
+	patterns := []struct {
+		kind string
+		re   *regexp.Regexp
+	}{
+		{"table", regexp.MustCompile(`(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)`)},
+		{"column", regexp.MustCompile(`(?i)\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)`)},
+		{"index", regexp.MustCompile(`(?i)\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)`)},
+		{"function", regexp.MustCompile(`(?i)\bCREATE\s+OR\s+REPLACE\s+FUNCTION\s+([a-z_][a-z0-9_]*)`)},
+	}
+
+	checked := make(map[string]bool)
+	for _, m := range migs {
+		if strings.Contains(m.Name, "neopush.sql") {
+			t.Fatalf("neopush.sql must not be included in ListEmbeddedMigrations: %s", m.Name)
+		}
+		migBody := commentRe.ReplaceAllString(m.SQL, "")
+		for _, p := range patterns {
+			for _, match := range p.re.FindAllStringSubmatch(migBody, -1) {
+				ident := strings.ToLower(match[1])
+				key := p.kind + ":" + ident
+				if checked[key] {
+					continue
+				}
+				checked[key] = true
+				identRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(ident) + `\b`)
+				if !identRe.MatchString(schemaBody) {
+					t.Errorf("neopush.sql missing %s %q from migration %s", p.kind, ident, m.Name)
+				}
+			}
+		}
+	}
+	if len(checked) == 0 {
+		t.Fatal("expected to extract schema objects from migrations")
+	}
+	// Ensure ensure_partitions_ahead covers all partitioned tables (including audit_logs from v2).
+	if !strings.Contains(schemaBody, fmt.Sprintf("perform %s(", "create_audit_logs_partition")) {
+		t.Errorf("neopush.sql ensure_partitions_ahead must invoke create_audit_logs_partition")
 	}
 }
 
