@@ -47,6 +47,21 @@ jobs:
             echo "ERROR: internal/gateway violates AGENTS.md import boundary"
             exit 1
           fi
+          check_deps() {
+            pkg="$1"; pattern="$2"
+            if go list -f '{{join .Deps "\n"}}' "$pkg" | grep -Eq "$pattern"; then
+              echo "ERROR: $pkg imports forbidden dependency matching $pattern"
+              go list -f '{{join .Deps "\n"}}' "$pkg" | grep -E "$pattern"
+              exit 1
+            fi
+          }
+          check_deps ./cmd/migrate '^(github\.com/redis/go-redis|github\.com/twmb/franz-go|github\.com/coder/websocket|github\.com/oatapp/neopush/web|github\.com/oatapp/neopush/internal/(gateway|admin|portal|server))'
+          check_deps ./cmd/gateway '^github\.com/oatapp/neopush/(internal/(server|admin|portal|authn|scheduler)|web)(/|$)'
+          check_deps ./cmd/admin '^(github\.com/coder/websocket|github\.com/oatapp/neopush/(internal/(gateway|portal|server|scheduler)|web/(portal|static))(/|$))'
+          check_deps ./cmd/dispatcher '^github\.com/oatapp/neopush/(internal/(server|admin|portal|authn)|web)(/|$)'
+          check_deps ./cmd/scheduler '^github\.com/oatapp/neopush/(internal/(server|admin|portal|authn)|web)(/|$)'
+          check_deps ./cmd/portal '^github\.com/oatapp/neopush/(internal/(server|admin|scheduler)|web/(admin|static))(/|$)'
+          check_deps ./cmd/logic '^github\.com/oatapp/neopush/(internal/(admin|portal|scheduler)|web)(/|$)'
 
       - name: Static analysis (go vet)
         run: go vet ./...
@@ -63,10 +78,12 @@ jobs:
       - name: Build Linux binaries (amd64 & arm64)
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/neopush-linux-amd64 ./cmd/neopush
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/neopush-bench-linux-amd64 ./cmd/bench
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/neopush-linux-arm64 ./cmd/neopush
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/neopush-bench-linux-arm64 ./cmd/bench
+          for arch in amd64 arm64; do
+            for bin in neopush gateway logic dispatcher scheduler admin portal migrate; do
+              CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -tags timetzdata -ldflags="-s -w" -o "dist/${bin}-linux-${arch}" "./cmd/${bin}"
+            done
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "dist/neopush-bench-linux-${arch}" ./cmd/bench
+          done
 
   integration:
     name: Integration Tests (PostgreSQL 16 + Redis 7)

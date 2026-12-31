@@ -64,7 +64,7 @@ spec:
       containers:
         - name: logic
           image: ghcr.io/oatapp/neopush-logic:latest
-          args: ["--mode=logic", "--config=/etc/neopush/logic.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+          args: ["--config=/etc/neopush/logic.toml", "--http-addr=:8080", "--admin-addr=:9090"]
           ports:
             - { name: http, containerPort: 8080 }
             - { name: metrics, containerPort: 9090 }

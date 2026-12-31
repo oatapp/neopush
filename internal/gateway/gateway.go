@@ -508,6 +508,14 @@ func (g *Gateway) Manager() *ConnManager {
 	return g.manager
 }
 
+// ConnectionCount returns the number of active connections managed by this gateway.
+func (g *Gateway) ConnectionCount() int64 {
+	if g == nil || g.manager == nil {
+		return 0
+	}
+	return g.manager.Count()
+}
+
 // InvalidateAppSecret evicts appID from the local JWT signing secret cache.
 func (g *Gateway) InvalidateAppSecret(appID int64) {
 	g.secrets.Invalidate(appID)

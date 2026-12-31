@@ -19,8 +19,10 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 
 ## 目录速查
 
-- `cmd/neopush/`：主入口（`--mode=all|gateway|logic|dispatcher|scheduler|admin|portal`，含 `healthcheck` 子命令）
+- `cmd/neopush/`：全量一体化主入口（`--mode=all|gateway|logic|dispatcher|scheduler|admin|portal`，含 `healthcheck` 子命令）
+- `cmd/{gateway,logic,dispatcher,scheduler,admin,portal,migrate}/`：按组件拆分的独立精简二进制入口（缩小攻击面与二进制体积，由 CI `go list -deps` 校验依赖隔离）
 - `cmd/bench/`：内置 WebSocket 与推送延迟压测工具
+- `internal/runtime/`：分层运行时公共包（`cli`、`migratecmd`、`admincmd`、`probe`、`base`）
 - `pkg/protocol/`：16B 二进制帧编解码、压缩与 Proto3/JSON 消息载荷编解码
 - `pkg/snowflake/`：单调 64 位全局唯一 ID 生成器
 - `api/proto/v1/`：Protobuf 协议定义
@@ -36,7 +38,7 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 - `internal/scheduler/`：PG `FOR UPDATE SKIP LOCKED` 定时/按时区调度、日分区维护与 Redis ZSet 重试队列
 - `internal/analytics/`：五级转化漏斗 + `failed`/`revoked` 统计、Prometheus `/metrics` 与 HMAC 签名异步 Webhook
 - `internal/server/`：`/v1` REST API、HMAC-SHA256 防重放鉴权中间件与 `/ws` / 管控台挂载
-- `web/`：`//go:embed` 零构建静态管控台
+- `web/`：`//go:embed` 零构建静态管控台（拆分为 `web/shared`、`web/admin`、`web/portal`、`web/static` 四个独立子包，避免交叉打包静态资源）
 - `sdk/web|ios|android/`：三端轻量客户端 SDK 与 Service Worker 示例
 - `deploy/`：基础设施 Compose（`docker-compose.yml`）、拆分构建 Dockerfile（`docker/` + `docker-bake.hcl`）、分组件配置模板（`config/`）、模块化 Compose（`compose/`）与 Kustomize K8s 加固清单（`k8s/`）
 
@@ -46,7 +48,8 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 make test              # 运行全部单元测试（-race -shuffle=on）
 make test-integration  # 在真实 PostgreSQL/Redis 上运行 integration 测试
 make vet               # 静态检查
-make build             # 编译 bin/neopush
+make build             # 编译一体化 bin/neopush
+make build-all         # 编译一体化与全部拆分组件二进制（bin/{gateway,logic,dispatcher,scheduler,admin,portal,migrate}）
 make build-bench       # 编译 bin/neopush-bench
 make docker-up         # 启动本地 PostgreSQL + Redis
 ```

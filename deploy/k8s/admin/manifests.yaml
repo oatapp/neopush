@@ -62,7 +62,7 @@ spec:
       containers:
         - name: admin
           image: ghcr.io/oatapp/neopush-admin:latest
-          args: ["--mode=admin", "--config=/etc/neopush/admin.toml", "--admin-addr=:9090"]
+          args: ["--config=/etc/neopush/admin.toml", "--admin-addr=:9090"]
           ports:
             - { name: admin, containerPort: 9090 }
           envFrom:

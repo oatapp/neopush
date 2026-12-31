@@ -95,19 +95,20 @@ NEOPUSH_PORTAL_OIDC_REDIRECT_URL="https://push.example.com/portal/v1/auth/callba
 ./bin/neopush --mode=all --http-addr=:8080 --admin-addr=127.0.0.1:9090
 ```
 
-### Horizontal role splitting (`--mode`)
+### Horizontal role splitting (dedicated binaries & `--mode`)
 
-You can run NeoPush as a single process or scale individual roles independently:
+You can run NeoPush as a single process (`bin/neopush --mode=...`) or build dedicated stripped per-component binaries (`make build-all`, or individual targets like `make build-gateway`) to minimize linked dependencies, embedded assets, and attack surface:
 
-| `--mode` | Runs |
-| :--- | :--- |
-| `all` | All roles in one binary (admin & `/metrics` remain isolated on `NEOPUSH_ADMIN_ADDR`) |
-| `logic` | S2S `/v1/*` REST API and push engine (enqueues bulk tasks and vendor jobs to bus) |
-| `gateway` | WebSocket `/ws` long-connection gateway, bus consumer, and Redis secret-invalidation subscriber |
-| `dispatcher` | Offline vendor dispatcher bus workers |
-| `scheduler` | Leased scheduled/timezone task execution (`FOR UPDATE SKIP LOCKED`) and UTC daily partition maintenance |
-| `admin` | Isolated Admin Dashboard (`/admin`, `/admin/v1/*`) and `/metrics` on `NEOPUSH_ADMIN_ADDR` |
-| `portal` | Public Tenant Portal (`/portal`, `/portal/v1/*`) on `NEOPUSH_HTTP_ADDR` |
+| Binary | `--mode` | Runs |
+| :--- | :--- | :--- |
+| `bin/neopush` | `all` | All roles in one binary (admin & `/metrics` remain isolated on `NEOPUSH_ADMIN_ADDR`) |
+| `bin/logic` | `logic` | S2S `/v1/*` REST API and push engine (enqueues bulk tasks and vendor jobs to bus) |
+| `bin/gateway` | `gateway` | WebSocket `/ws` long-connection gateway, bus consumer, and Redis secret-invalidation subscriber |
+| `bin/dispatcher` | `dispatcher` | Offline vendor dispatcher bus workers |
+| `bin/scheduler` | `scheduler` | Leased scheduled/timezone task execution (`FOR UPDATE SKIP LOCKED`) and UTC daily partition maintenance |
+| `bin/admin` | `admin` | Isolated Admin Dashboard (`/admin`, `/admin/v1/*`), `/metrics`, and `create-user` subcommand |
+| `bin/portal` | `portal` | Public Tenant Portal (`/portal`, `/portal/v1/*`) on `NEOPUSH_HTTP_ADDR` |
+| `bin/migrate` | — | Minimal schema migration CLI (`up` / `status`; zero Redis/Kafka/WS/web dependencies) |
 
 ## Configuration via TOML file
 

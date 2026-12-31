@@ -11,7 +11,7 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/neopush ./cmd/neopush
+    go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/portal ./cmd/portal
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
@@ -19,10 +19,10 @@ LABEL org.opencontainers.image.title="neopush-portal" \
       org.opencontainers.image.component="portal" \
       org.opencontainers.image.source="https://github.com/oatapp/neopush"
 
-COPY --from=builder /out/neopush /usr/local/bin/neopush
+COPY --from=builder /out/portal /usr/local/bin/portal
 COPY --chown=65532:65532 deploy/config/portal.toml /etc/neopush/portal.toml
 
 USER 65532:65532
 EXPOSE 8080 9090
-ENTRYPOINT ["/usr/local/bin/neopush"]
-CMD ["--mode=portal", "--config=/etc/neopush/portal.toml"]
+ENTRYPOINT ["/usr/local/bin/portal"]
+CMD ["--config=/etc/neopush/portal.toml"]

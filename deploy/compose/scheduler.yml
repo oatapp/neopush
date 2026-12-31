@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/scheduler.Dockerfile
-    command: ["--mode=scheduler", "--config=/etc/neopush/scheduler.toml", "--admin-addr=:9090"]
+    command: ["--config=/etc/neopush/scheduler.toml", "--admin-addr=:9090"]
     volumes:
       - ../config/scheduler.toml:/etc/neopush/scheduler.toml:ro
     environment:
@@ -24,7 +24,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 256
     healthcheck:
-      test: ["/usr/local/bin/neopush", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
+      test: ["/usr/local/bin/scheduler", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
       interval: 10s
       timeout: 3s
       retries: 5

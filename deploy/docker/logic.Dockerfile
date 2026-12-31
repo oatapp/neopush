@@ -11,7 +11,7 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/neopush ./cmd/neopush
+    go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/logic ./cmd/logic
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
@@ -19,10 +19,10 @@ LABEL org.opencontainers.image.title="neopush-logic" \
       org.opencontainers.image.component="logic" \
       org.opencontainers.image.source="https://github.com/oatapp/neopush"
 
-COPY --from=builder /out/neopush /usr/local/bin/neopush
+COPY --from=builder /out/logic /usr/local/bin/logic
 COPY --chown=65532:65532 deploy/config/logic.toml /etc/neopush/logic.toml
 
 USER 65532:65532
 EXPOSE 8080 9090
-ENTRYPOINT ["/usr/local/bin/neopush"]
-CMD ["--mode=logic", "--config=/etc/neopush/logic.toml"]
+ENTRYPOINT ["/usr/local/bin/logic"]
+CMD ["--config=/etc/neopush/logic.toml"]

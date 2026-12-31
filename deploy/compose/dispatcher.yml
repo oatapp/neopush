@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/dispatcher.Dockerfile
-    command: ["--mode=dispatcher", "--config=/etc/neopush/dispatcher.toml", "--admin-addr=:9090"]
+    command: ["--config=/etc/neopush/dispatcher.toml", "--admin-addr=:9090"]
     volumes:
       - ../config/dispatcher.toml:/etc/neopush/dispatcher.toml:ro
     environment:
@@ -24,7 +24,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
     healthcheck:
-      test: ["/usr/local/bin/neopush", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
+      test: ["/usr/local/bin/dispatcher", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
       interval: 10s
       timeout: 3s
       retries: 5

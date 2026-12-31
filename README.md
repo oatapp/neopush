@@ -71,9 +71,12 @@ NEOPUSH_MASTER_KEY="<64-hex-char-32-byte-aes-256-key>" \
 ./bin/neopush --mode=all --http-addr=:8080 --admin-addr=127.0.0.1:9090
 ```
 
-Split services horizontally via `--mode=logic|gateway|dispatcher|scheduler|admin|portal`, or launch the full multi-container topology with the split per-component compose files, distroless Dockerfiles, and TOML configs:
+Run the all-in-one binary with `--mode=logic|gateway|dispatcher|scheduler|admin|portal`, build dedicated stripped per-component binaries (`bin/{gateway,logic,dispatcher,scheduler,admin,portal,migrate}`) for minimal attack surface and smaller binary size, or launch the full multi-container topology:
 
 ```bash
+# Build all-in-one + split per-component binaries (or individual `make build-gateway`, etc.)
+make build-all
+
 # Modular distributed Docker Compose stack (uses deploy/compose/*.yml & deploy/docker/*.Dockerfile)
 make docker-up-distributed
 

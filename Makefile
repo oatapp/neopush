@@ -1,4 +1,4 @@
-.PHONY: test test-integration vet fmt build build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate
+.PHONY: test test-integration vet fmt build build-all build-gateway build-logic build-dispatcher build-scheduler build-admin build-portal build-migrate build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate
 
 BINARY := bin/neopush
 BENCH_BINARY := bin/neopush-bench
@@ -24,6 +24,36 @@ tidy:
 build:
 	mkdir -p bin
 	go build -o $(BINARY) ./cmd/neopush
+
+build-all: build build-gateway build-logic build-dispatcher build-scheduler build-admin build-portal build-migrate build-bench
+
+build-gateway:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/gateway ./cmd/gateway
+
+build-logic:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/logic ./cmd/logic
+
+build-dispatcher:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/dispatcher ./cmd/dispatcher
+
+build-scheduler:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/scheduler ./cmd/scheduler
+
+build-admin:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/admin ./cmd/admin
+
+build-portal:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/portal ./cmd/portal
+
+build-migrate:
+	mkdir -p bin
+	go build -trimpath -ldflags="-s -w" -o bin/migrate ./cmd/migrate
 
 build-bench:
 	mkdir -p bin

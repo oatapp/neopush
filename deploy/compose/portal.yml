@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/portal.Dockerfile
-    command: ["--mode=portal", "--config=/etc/neopush/portal.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+    command: ["--config=/etc/neopush/portal.toml", "--http-addr=:8080", "--admin-addr=:9090"]
     volumes:
       - ../config/portal.toml:/etc/neopush/portal.toml:ro
     environment:
@@ -30,7 +30,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 256
     healthcheck:
-      test: ["/usr/local/bin/neopush", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
+      test: ["/usr/local/bin/portal", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
       interval: 10s
       timeout: 3s
       retries: 5

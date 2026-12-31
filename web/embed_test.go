@@ -7,6 +7,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/oatapp/neopush/web/admin"
+	"github.com/oatapp/neopush/web/portal"
+	"github.com/oatapp/neopush/web/shared"
+	"github.com/oatapp/neopush/web/static"
 )
 
 func TestEmbeddedHandlersServeSharedAndLocalAssetsWithCSP(t *testing.T) {
@@ -60,41 +65,45 @@ func TestEmbeddedAssetsAreCSPCompliantAndSelfContained(t *testing.T) {
 	inlineStyleAttrRe := regexp.MustCompile(`(?i)\bstyle\s*=\s*["']`)
 	inlineEventAttrRe := regexp.MustCompile(`(?i)\bon(?:click|change|input|submit|load|error|keydown|keyup|mouseover)\s*=\s*["']`)
 
-	files := []string{
-		"shared/i18n.js",
-		"shared/ui.js",
-		"static/index.html",
-		"static/app.js",
-		"portal/index.html",
-		"portal/app.js",
-		"admin/index.html",
-		"admin/app.js",
+	files := []struct {
+		name string
+		fsys fs.FS
+		path string
+	}{
+		{"shared/i18n.js", shared.FS, "i18n.js"},
+		{"shared/ui.js", shared.FS, "ui.js"},
+		{"static/index.html", static.FS, "index.html"},
+		{"static/app.js", static.FS, "app.js"},
+		{"portal/index.html", portal.FS, "index.html"},
+		{"portal/app.js", portal.FS, "app.js"},
+		{"admin/index.html", admin.FS, "index.html"},
+		{"admin/app.js", admin.FS, "app.js"},
 	}
 
-	for _, name := range files {
-		raw, err := fs.ReadFile(embeddedAssets, name)
+	for _, f := range files {
+		raw, err := fs.ReadFile(f.fsys, f.path)
 		if err != nil {
-			t.Fatalf("read embedded %s: %v", name, err)
+			t.Fatalf("read embedded %s: %v", f.name, err)
 		}
 		text := string(raw)
 
 		for _, cdn := range forbiddenCDNs {
 			if strings.Contains(text, cdn) {
-				t.Errorf("%s references forbidden external CDN %q", name, cdn)
+				t.Errorf("%s references forbidden external CDN %q", f.name, cdn)
 			}
 		}
-		if strings.HasSuffix(name, ".html") {
+		if strings.HasSuffix(f.name, ".html") {
 			for _, m := range inlineScriptRe.FindAllStringSubmatch(text, -1) {
 				if strings.TrimSpace(m[1]) != "" {
-					t.Errorf("%s contains inline <script> body: %q", name, m[1])
+					t.Errorf("%s contains inline <script> body: %q", f.name, m[1])
 				}
 			}
 		}
 		if inlineStyleAttrRe.MatchString(text) {
-			t.Errorf("%s contains inline style= attribute", name)
+			t.Errorf("%s contains inline style= attribute", f.name)
 		}
 		if inlineEventAttrRe.MatchString(text) {
-			t.Errorf("%s contains inline on*= event handler attribute", name)
+			t.Errorf("%s contains inline on*= event handler attribute", f.name)
 		}
 	}
 }
@@ -102,25 +111,28 @@ func TestEmbeddedAssetsAreCSPCompliantAndSelfContained(t *testing.T) {
 func TestEmbeddedHTMLIncludesI18nScript(t *testing.T) {
 	t.Parallel()
 
-	pages := []string{
-		"static/index.html",
-		"portal/index.html",
-		"admin/index.html",
+	pages := []struct {
+		name string
+		fsys fs.FS
+	}{
+		{"static/index.html", static.FS},
+		{"portal/index.html", portal.FS},
+		{"admin/index.html", admin.FS},
 	}
 	for _, page := range pages {
-		raw, err := fs.ReadFile(embeddedAssets, page)
+		raw, err := fs.ReadFile(page.fsys, "index.html")
 		if err != nil {
-			t.Fatalf("read embedded %s: %v", page, err)
+			t.Fatalf("read embedded %s: %v", page.name, err)
 		}
 		html := string(raw)
 		i18nIdx := strings.Index(html, "i18n.js")
 		uiIdx := strings.Index(html, "ui.js")
 		appIdx := strings.Index(html, "app.js")
 		if i18nIdx < 0 || uiIdx < 0 || appIdx < 0 {
-			t.Fatalf("%s missing script reference (i18n=%d ui=%d app=%d)", page, i18nIdx, uiIdx, appIdx)
+			t.Fatalf("%s missing script reference (i18n=%d ui=%d app=%d)", page.name, i18nIdx, uiIdx, appIdx)
 		}
 		if !(i18nIdx < uiIdx && uiIdx < appIdx) {
-			t.Fatalf("%s must load scripts in order i18n.js -> ui.js -> app.js", page)
+			t.Fatalf("%s must load scripts in order i18n.js -> ui.js -> app.js", page.name)
 		}
 	}
 }

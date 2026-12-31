@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/admin.Dockerfile
-    command: ["--mode=admin", "--config=/etc/neopush/admin.toml", "--admin-addr=:9090"]
+    command: ["--config=/etc/neopush/admin.toml", "--admin-addr=:9090"]
     volumes:
       - ../config/admin.toml:/etc/neopush/admin.toml:ro
     environment:
@@ -26,7 +26,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 256
     healthcheck:
-      test: ["/usr/local/bin/neopush", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
+      test: ["/usr/local/bin/admin", "healthcheck", "--url=http://127.0.0.1:9090/livez"]
       interval: 10s
       timeout: 3s
       retries: 5

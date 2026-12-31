@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,6 +31,9 @@ import (
 	"github.com/oatapp/neopush/internal/nodeid"
 	"github.com/oatapp/neopush/internal/portal"
 	"github.com/oatapp/neopush/internal/router"
+	"github.com/oatapp/neopush/internal/runtime/admincmd"
+	"github.com/oatapp/neopush/internal/runtime/cli"
+	"github.com/oatapp/neopush/internal/runtime/migratecmd"
 	"github.com/oatapp/neopush/internal/scheduler"
 	"github.com/oatapp/neopush/internal/server"
 	"github.com/oatapp/neopush/internal/storage"
@@ -46,13 +48,13 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "migrate":
-			runMigrateCmd(os.Args[2:])
+			migratecmd.Run(os.Args[2:])
 			return
 		case "admin":
 			runAdminCmd(os.Args[2:])
 			return
 		case "healthcheck":
-			runHealthcheckCmd(os.Args[2:])
+			cli.RunHealthcheckCmd(os.Args[2:])
 			return
 		}
 	}
@@ -62,14 +64,14 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
-		var fErr *flagParseError
+		var fErr *cli.FlagParseError
 		if errors.As(err, &fErr) {
 			os.Exit(2)
 		}
 		slog.Error("load config failed", "error", err)
 		os.Exit(1)
 	}
-	configureLogger(cfg.LogFormat)
+	cli.ConfigureLogger(cfg.LogFormat)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -487,7 +489,11 @@ func main() {
 	}
 
 	if enableAdmin {
-		adminSvc := admin.New(store, sessStore, keyring, idGen, sink, gw, web.AdminHandler(), admin.Options{
+		var connCounter admin.ConnectionCounter
+		if gw != nil {
+			connCounter = gw
+		}
+		adminSvc := admin.New(store, sessStore, keyring, idGen, sink, connCounter, web.AdminHandler(), admin.Options{
 			SecureCookies:      secureCookies || adminTLS,
 			EnableHSTS:         secureCookies || adminTLS,
 			AllowUnsafeURLs:    !cfg.IsProduction() && cfg.AllowCustomVendorEndpoints,
@@ -589,15 +595,6 @@ func main() {
 	slog.Info("neopush stopped cleanly")
 }
 
-func configureLogger(format string) {
-	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
-	if format == "json" {
-		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, opts)))
-		return
-	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, opts)))
-}
-
 func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient, gw *gateway.Gateway, eng *logic.Engine) {
 	pubsub := rdb.Subscribe(ctx, secretInvalidateChannel)
 	defer pubsub.Close()
@@ -623,188 +620,12 @@ func subscribeSecretInvalidations(ctx context.Context, rdb redis.UniversalClient
 	}
 }
 
-type flagParseError struct {
-	err error
-}
-
-func (e *flagParseError) Error() string { return e.err.Error() }
-func (e *flagParseError) Unwrap() error { return e.err }
-
 func loadServerConfig(args []string) (config.Config, error) {
-	fs := flag.NewFlagSet("neopush", flag.ContinueOnError)
-	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
-	modeFlag := fs.String("mode", "", "service role: all|gateway|logic|dispatcher|scheduler|admin|portal")
-	addrFlag := fs.String("http-addr", "", "public HTTP/WS listen address")
-	adminAddrFlag := fs.String("admin-addr", "", "internal admin and /metrics listen address")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return config.Config{}, err
-		}
-		return config.Config{}, &flagParseError{err: err}
-	}
-
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-
-	configPath := strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
-	if visited["config"] {
-		configPath = strings.TrimSpace(*configFlag)
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return config.Config{}, err
-	}
-	if visited["mode"] {
-		cfg.Mode = config.Mode(*modeFlag)
-	}
-	if visited["http-addr"] {
-		cfg.HTTPAddr = *addrFlag
-	}
-	if visited["admin-addr"] {
-		cfg.AdminAddr = *adminAddrFlag
-	}
-	if err := cfg.Validate(); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
+	return cli.LoadServerConfig(args, "")
 }
 
 func parseMigrateArgs(args []string) (action, configPath string, err error) {
-	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
-	if err := fs.Parse(args); err != nil {
-		return "", "", err
-	}
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-
-	rest := fs.Args()
-	if len(rest) == 0 {
-		return "", "", errors.New("missing migrate action (want up|status)")
-	}
-	action = rest[0]
-
-	if len(rest) > 1 {
-		fs2 := flag.NewFlagSet("migrate", flag.ContinueOnError)
-		configFlag2 := fs2.String("config", *configFlag, "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
-		if err := fs2.Parse(rest[1:]); err != nil {
-			return "", "", err
-		}
-		if fs2.NArg() > 0 {
-			return "", "", fmt.Errorf("unexpected argument(s): %s", strings.Join(fs2.Args(), " "))
-		}
-		fs2.Visit(func(f *flag.Flag) {
-			if f.Name == "config" {
-				visited["config"] = true
-				*configFlag = *configFlag2
-			}
-		})
-	}
-
-	if visited["config"] {
-		configPath = strings.TrimSpace(*configFlag)
-	} else {
-		configPath = strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
-	}
-	return action, configPath, nil
-}
-
-func runHealthcheckCmd(args []string) {
-	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
-	targetURL := fs.String("url", "http://127.0.0.1:9090/livez", "healthcheck URL")
-	timeout := fs.Duration("timeout", 3*time.Second, "request timeout")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		os.Exit(2)
-	}
-	if _, err := netguard.ValidateHTTPOrHTTPSURL(*targetURL); err != nil {
-		fmt.Fprintf(os.Stderr, "healthcheck: invalid url: %v\n", err)
-		os.Exit(2)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *targetURL, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "healthcheck: %v\n", err)
-		os.Exit(1)
-	}
-	client := &http.Client{
-		Timeout: *timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
-		os.Exit(1)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		fmt.Fprintf(os.Stderr, "healthcheck returned status %d\n", resp.StatusCode)
-		os.Exit(1)
-	}
-}
-
-func runMigrateCmd(args []string) {
-	action, configPath, err := parseMigrateArgs(args)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		fmt.Fprintf(os.Stderr, "error: %v\nusage: neopush migrate [--config=<path>] <up|status>\n", err)
-		os.Exit(2)
-	}
-	dsn, err := config.LoadPostgresDSN(configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
-		os.Exit(1)
-	}
-	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: postgres.host/database (NEOPUSH_POSTGRES_HOST/NEOPUSH_POSTGRES_DATABASE) or postgres.dsn (NEOPUSH_POSTGRES_DSN) is required for migrate")
-		os.Exit(1)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	pgStore, err := storage.NewPostgresStore(ctx, dsn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect postgres failed: %v\n", err)
-		os.Exit(1)
-	}
-	defer pgStore.Close()
-
-	switch action {
-	case "up":
-		n, err := storage.MigrateUp(ctx, pgStore.Pool())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "migrate up failed: %v\n", err)
-			os.Exit(1)
-		}
-		ver, _ := storage.SchemaVersion(ctx, pgStore.Pool())
-		fmt.Printf("migrations applied=%d current_version=%d\n", n, ver)
-	case "status":
-		got, err := storage.SchemaVersion(ctx, pgStore.Pool())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "migrate status failed: %v\n", err)
-			os.Exit(1)
-		}
-		want, _ := storage.ExpectedSchemaVersion()
-		fmt.Printf("current_version=%d expected_version=%d\n", got, want)
-		if got < want {
-			os.Exit(1)
-		}
-	default:
-		fmt.Fprintf(os.Stderr, "unknown migrate action %q (want up|status)\n", action)
-		os.Exit(2)
-	}
+	return cli.ParseMigrateArgs(args)
 }
 
 func runAdminCmd(args []string) {
@@ -812,64 +633,7 @@ func runAdminCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: neopush admin create-user [--config=<path>] --username=<name> --password=<pass> [--email=<email>]")
 		os.Exit(2)
 	}
-	fs := flag.NewFlagSet("create-user", flag.ExitOnError)
-	configFlag := fs.String("config", "", "path to TOML configuration file (overrides NEOPUSH_CONFIG)")
-	username := fs.String("username", "", "admin username")
-	password := fs.String("password", "", "admin password (min 10 chars)")
-	email := fs.String("email", "", "optional admin email")
-	_ = fs.Parse(args[1:])
-
-	if *username == "" || *password == "" {
-		fmt.Fprintln(os.Stderr, "error: --username and --password are required")
-		os.Exit(2)
-	}
-	configVisited := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "config" {
-			configVisited = true
-		}
-	})
-	configPath := strings.TrimSpace(os.Getenv("NEOPUSH_CONFIG"))
-	if configVisited {
-		configPath = strings.TrimSpace(*configFlag)
-	}
-	dsn, err := config.LoadPostgresDSN(configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
-		os.Exit(1)
-	}
-	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: postgres.host/database (NEOPUSH_POSTGRES_HOST/NEOPUSH_POSTGRES_DATABASE) or postgres.dsn (NEOPUSH_POSTGRES_DSN) is required")
-		os.Exit(1)
-	}
-	hash, err := authn.HashPassword(*password)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "hash password failed: %v\n", err)
-		os.Exit(1)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	pgStore, err := storage.NewPostgresStore(ctx, dsn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect postgres failed: %v\n", err)
-		os.Exit(1)
-	}
-	defer pgStore.Close()
-
-	idGen, _ := snowflake.New(1)
-	u, err := pgStore.CreateAdminUser(ctx, storage.AdminUser{
-		AdminID:      idGen.NextID(),
-		Username:     *username,
-		Email:        *email,
-		PasswordHash: hash,
-		Status:       1,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "create admin user failed: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("created admin user id=%d username=%s\n", u.AdminID, u.Username)
+	admincmd.RunCreateUser(args[1:])
 }
 
 func bootstrapDemoApp(ctx context.Context, st storage.Store, kr *config.KeyRing, idGen *snowflake.Generator, cfg config.Config) {

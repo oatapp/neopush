@@ -19,7 +19,6 @@ import (
 	"github.com/oatapp/neopush/internal/authn"
 	"github.com/oatapp/neopush/internal/authz"
 	"github.com/oatapp/neopush/internal/config"
-	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/snowflake"
@@ -40,6 +39,11 @@ type Options struct {
 	OnInvalidateSecret func(appID int64)
 }
 
+// ConnectionCounter reports active long-lived connections when an in-process gateway is attached.
+type ConnectionCounter interface {
+	ConnectionCount() int64
+}
+
 // Service exposes /admin/v1/* endpoints and optional embedded Admin UI.
 type Service struct {
 	store     storage.Store
@@ -48,7 +52,7 @@ type Service struct {
 	keyring   *config.KeyRing
 	idGen     *snowflake.Generator
 	analytics *analytics.Service
-	gateway   *gateway.Gateway
+	gateway   ConnectionCounter
 	uiHandler http.Handler
 	opts      Options
 	mux       *http.ServeMux
@@ -61,7 +65,7 @@ func New(
 	keyring *config.KeyRing,
 	idGen *snowflake.Generator,
 	sink *analytics.Service,
-	gw *gateway.Gateway,
+	gw ConnectionCounter,
 	uiHandler http.Handler,
 	opts Options,
 ) *Service {
@@ -260,7 +264,7 @@ func (s *Service) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	var conns int64
 	if s.gateway != nil {
-		conns = s.gateway.Manager().Count()
+		conns = s.gateway.ConnectionCount()
 	}
 	funnel := map[string]int64{}
 	if s.analytics != nil {

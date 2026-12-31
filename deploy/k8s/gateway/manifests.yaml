@@ -81,7 +81,7 @@ spec:
       containers:
         - name: gateway
           image: ghcr.io/oatapp/neopush-gateway:latest
-          args: ["--mode=gateway", "--config=/etc/neopush/gateway.toml", "--http-addr=:8080", "--admin-addr=:9090"]
+          args: ["--config=/etc/neopush/gateway.toml", "--http-addr=:8080", "--admin-addr=:9090"]
           ports:
             - { name: ws, containerPort: 8080 }
             - { name: metrics, containerPort: 9090 }

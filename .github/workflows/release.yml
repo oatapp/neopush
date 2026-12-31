@@ -57,7 +57,9 @@ jobs:
           for arch in amd64 arm64; do
             stage="release/neopush_${TAG}_linux_${arch}"
             mkdir -p "$stage"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/neopush" ./cmd/neopush
+            for bin in neopush gateway logic dispatcher scheduler admin portal migrate; do
+              CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -tags timetzdata -ldflags="-s -w" -o "$stage/$bin" "./cmd/${bin}"
+            done
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$stage/neopush-bench" ./cmd/bench
             cp README.md "$stage/"
             cp -r deploy "$stage/"
