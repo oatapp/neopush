@@ -31,11 +31,13 @@ NeoPush 是一个面向 **Web / iOS / Android** 的高并发推送服务。v1 �
 | `0` | 1 B | `Magic` | 固定 `0x9E` |
 | `1` | 1 B | `VerExt` | 高 4 位版本（`0x1`），低 4 位扩展头长度 `ExtLen`（以 4B 计，默认 `0`；紧随 16B 帧头，未知扩展按长度跳过） |
 | `2` | 1 B | `Flags` | `Bit7` 保留（必须为 `0`）、`Bit6` IsDup、`Bit5..4` QoS(0/1)、`Bit3..2` Compress(0无/1LZ4/2Zstd)、`Bit1..0` Codec(0Proto/1JSON)；非法取值直接拒收 |
-| `3` | 1 B | `Cmd` | `0x01/02` AUTH_REQ/RESP、`0x03/04` PING/PONG、`0x05/06` PUSH/PUSH_ACK、`0x07/08` SYNC_REQ/RESP、`0x09/0A` SUB_REQ/RESP（载荷内区分 subscribe/unsubscribe）、`0x0B` RECONNECT、`0x0C` KICK、`0x0D` REVOKE、`0x0E` RECEIPT、`0x0F` ERROR |
+| `3` | 1 B | `Cmd` | `0x01/02` AUTH_REQ/RESP、`0x03/04` PING/PONG、`0x05/06` PUSH/PUSH_ACK、`0x07/08` SYNC_REQ/RESP、`0x09/0A` SUB_REQ/RESP（载荷内区分 subscribe/unsubscribe）、`0x0B` RECONNECT、`0x0C` KICK、`0x0D` REVOKE、`0x0E` RECEIPT、`0x0F` ERROR、`0x10/11` DEVICE_UPDATE_REQ/RESP |
 | `4..7` | 4 B | `BodyLen` | 载荷字节数（不含 16B 帧头与扩展头，上限 `64 KiB`；解压后上限 `256 KiB` 防压缩炸弹；总帧长 `16 + ExtLen*4 + BodyLen`） |
 | `8..15` | 8 B | `SeqID` | 连接内单调递增序列号 |
 
-- **`AUTH_REQ`（`0x01`）鉴权与设备自动注册**：除 `app_id` / `token` / `device_id` / `platform` / `last_inbox_seq` 外，支持可选携带 `locale`、`timezone` 与 `app_version`。鉴权通过后，网关通过 `Backend.RegisterConnectedDevice` 非破坏性地写入/刷新 `devices`（仅新建或更新活跃时间及连接元数据，保留既有离线厂商 Token、`web_push_sub`、标签与免打扰配置），无需业务方额外调用 `POST /v1/devices` 即可在管控台查看设备并接收在线推送。
+- **`AUTH_REQ`（`0x01`）鉴权与环境采集自动注册**：除 `app_id` / `token` / `device_id` / `platform` / `last_inbox_seq` 外，支持携带 `locale`、`timezone`、`app_version`、`os_name`、`os_version`、`browser_name`、`browser_version`、`device_model`、`sdk_version`、`user_agent`、`env_meta` 以及可选的缓存离线通道信息（`vendor` / `push_token` / `web_push_sub`）。服务端通过 `internal/deviceenv` 对 UA 进行零依赖解析与长度/体积裁剪（未传 `user_agent` 时回退至 HTTP 握手头），非破坏性地写入/刷新 `devices`（保留既有标签与免打扰配置），并在 `AUTH_RESP` 中下发 `vapid_public_key`（如已配置 Web Push，私钥永不出服务端）。
+- **`DEVICE_UPDATE_REQ / RESP`（`0x10` / `0x11`）会话内自注册更新**：长连接鉴权建立后，当前会话即被视为已验证，SDK 可直接上报离线厂商 Token、`web_push_sub`、`clear_push_token`、环境信息及设备级 DND（`dnd_start_min` / `dnd_end_min` / `clear_dnd`），无需额外鉴权或业务端代理接口；`app_id` / `user_id` / `device_id` 严格取自已验签 JWT，`tags` 与 `user_id` 绑定/解绑仍保持服务端权威。若上报的活跃离线 Token 已绑定在旧 `device_id` 上，会在同一事务内自动置失效防重复推送。
+- **设备环境分析**：`GET /v1/devices/analytics`（S2S HMAC）与 `GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices/analytics` 返回活跃设备在 `platform`、`os_name`、`os`、`browser`、`vendor`、`app_version`、`sdk_version`、`locale`、`timezone` 维度的 Top-20 分布统计。
 - **`PUSH_ACK`（`0x06`）批量确认载荷**：携带 `msg_ids[]` 与设备当前已确认的 `max_inbox_seq`；网关按 `msg_ids[]` 清理在途重试条目并单调推进设备级 ACK 游标。
 - **`REVOKE`（`0x0D`） / `RECEIPT`（`0x0E`） / `ERROR`（`0x0F`）**：分别用于服务端在线撤回（按 `msg_id`）、客户端上报 `displayed`/`clicked`（系统通知场景辅以 REST `/v1/receipts`）及统一协议错误/NACK 响应（携带 `code` 与 `ref_seq_id`）。
 

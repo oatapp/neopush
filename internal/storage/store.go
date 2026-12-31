@@ -47,23 +47,59 @@ type App struct {
 
 // Device represents a registered client endpoint on Web, iOS, or Android.
 type Device struct {
-	AppID        int64
-	DeviceID     string
-	UserID       string // Empty string represents SQL NULL (anonymous device).
-	Platform     string // web | ios | android
-	Vendor       string // none | webpush | apns | fcm | hms | xiaomi | ...
-	PushToken    string
-	WebPushSub   json.RawMessage
-	Tags         []string
-	Locale       string
-	Timezone     string
-	AppVersion   string
-	DNDStartMin  *int16
-	DNDEndMin    *int16
-	Status       int16 // 1: active, 0: invalid token
-	LastActiveAt time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	AppID          int64
+	DeviceID       string
+	UserID         string // Empty string represents SQL NULL (anonymous device).
+	Platform       string // web | ios | android
+	Vendor         string // none | webpush | apns | fcm | hms | xiaomi | ...
+	PushToken      string
+	WebPushSub     json.RawMessage
+	Tags           []string
+	Locale         string
+	Timezone       string
+	AppVersion     string
+	OSName         string
+	OSVersion      string
+	BrowserName    string
+	BrowserVersion string
+	DeviceModel    string
+	SDKVersion     string
+	UserAgent      string
+	EnvMeta        json.RawMessage
+	DNDStartMin    *int16
+	DNDEndMin      *int16
+	Status         int16 // 1: active, 0: invalid token
+	LastActiveAt   time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// ConnectedDeviceUpdate describes an authenticated WebSocket device upsert/update.
+// Empty optional fields preserve existing stored values.
+type ConnectedDeviceUpdate struct {
+	Device         Device
+	ClearPushToken bool
+	HasDND         bool
+}
+
+// DimCount holds a single dimension value and count in DeviceAnalytics.
+type DimCount struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+// DeviceAnalytics aggregates active device breakdowns across environment and channel dimensions.
+type DeviceAnalytics struct {
+	TotalActive int64      `json:"total_active"`
+	ByPlatform  []DimCount `json:"by_platform"`
+	ByOSName    []DimCount `json:"by_os_name"`
+	ByOS        []DimCount `json:"by_os"`
+	ByBrowser   []DimCount `json:"by_browser"`
+	ByVendor    []DimCount `json:"by_vendor"`
+	ByAppVer    []DimCount `json:"by_app_version"`
+	BySDKVer    []DimCount `json:"by_sdk_version"`
+	ByLocale    []DimCount `json:"by_locale"`
+	ByTimezone  []DimCount `json:"by_timezone"`
 }
 
 // TagFilter expresses structured tag targeting (AND / OR / NOT).
@@ -270,6 +306,8 @@ type Store interface {
 	// Devices
 	RegisterDevice(ctx context.Context, dev Device) (Device, error)
 	UpsertConnectedDevice(ctx context.Context, dev Device) (Device, error)
+	UpdateConnectedDevice(ctx context.Context, upd ConnectedDeviceUpdate) (Device, error)
+	GetDeviceAnalytics(ctx context.Context, appID int64) (DeviceAnalytics, error)
 	BindDeviceUser(ctx context.Context, appID int64, deviceID, userID string) error
 	UnbindDeviceUser(ctx context.Context, appID int64, deviceID string) error
 	ClearDevicePushToken(ctx context.Context, appID int64, deviceID string) error

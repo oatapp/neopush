@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/oatapp/neopush/internal/analytics"
 	"github.com/oatapp/neopush/internal/bus"
 	"github.com/oatapp/neopush/internal/config"
@@ -18,6 +19,7 @@ import (
 	"github.com/oatapp/neopush/internal/logic"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/internal/storage"
+	"github.com/oatapp/neopush/pkg/protocol"
 	"github.com/oatapp/neopush/pkg/snowflake"
 )
 
@@ -296,5 +298,148 @@ func TestServerMountPublicAndAdminWithUI(t *testing.T) {
 	srv.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/v1/auth/login", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /admin/v1/auth/login = %d, want 200", rec.Code)
+	}
+}
+
+func TestEndToEndSelfContainedDeviceRegistrationAndAnalytics(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ring, _ := config.NewKeyRing("v1", map[string]string{"v1": strings.Repeat("ee", 32)})
+	idGen, _ := snowflake.New(4)
+	st := storage.NewMemoryStore()
+	rt := router.NewMemoryRouter()
+	q := bus.NewMemoryBus(32)
+	defer q.Close()
+	sink := analytics.NewService(st, nil)
+	disp := dispatcher.NewDispatcher(true, dispatcher.Hooks{})
+	eng := logic.NewEngine(st, rt, q, disp, sink, ring, idGen, nil)
+	gw := gateway.New(gateway.Options{
+		GatewayID:         "gw-e2e",
+		HeartbeatInterval: 10 * time.Second,
+		HeartbeatTimeout:  30 * time.Second,
+		AllowAnyOrigin:    true,
+	}, rt, eng)
+	gw.Start(ctx)
+	eng.SetOnlinePusher(gw)
+
+	const appSecret = "e2e-app-secret-0123456789abcdef0"
+	secEnc, _ := ring.Encrypt([]byte(appSecret))
+	vendorEnc, _ := ring.Encrypt([]byte(`{"webpush":{"subject":"mailto:ops@example.com","vapid_public_key":"BPUB_E2E","vapid_private_key":"BPRIV_E2E"}}`))
+	app, err := st.CreateApp(ctx, storage.App{
+		AppID: idGen.NextID(), TenantID: 1, AppKey: "k_e2e", AppSecretEnc: secEnc,
+		VendorConfigsEnc: vendorEnc, Name: "E2E App", Status: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+
+	srv := New(st, eng, gw, sink, ring, idGen, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Mint client JWT via S2S API (the only backend endpoint integrators need).
+	tokReq := signedRequest(http.MethodPost, "/v1/auth/token", "k_e2e", []byte(appSecret), "e2e-tok-1", map[string]any{
+		"user_id":   "u-e2e",
+		"device_id": "web-e2e-1",
+	})
+	tokRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(tokRec, tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/auth/token = %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp struct {
+		AppID string `json:"app_id"`
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+
+	// 2. Connect WebSocket with environment telemetry in AUTH_REQ.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer ws.CloseNow()
+
+	authBody, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.AuthReq{
+		AppID:      app.AppID,
+		Token:      tokResp.Token,
+		DeviceID:   "web-e2e-1",
+		Platform:   "web",
+		Locale:     "en-US",
+		Timezone:   "UTC",
+		AppVersion: "1.2.3",
+		SDKVersion: "web-1.1.0",
+		UserAgent:  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+		EnvMeta:    map[string]string{"screen": "1920x1080"},
+	})
+	authFrame, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdAuthReq, Codec: protocol.CodecJSON, SeqID: 1},
+		Body:   authBody,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, authFrame); err != nil {
+		t.Fatalf("write AUTH_REQ: %v", err)
+	}
+	_, rawResp, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read AUTH_RESP: %v", err)
+	}
+	rf, _ := protocol.DecodeFrame(rawResp)
+	var authResp protocol.AuthResp
+	if err := protocol.UnmarshalPayload(rf.Header.Codec, rf.Body, &authResp); err != nil || !authResp.OK {
+		t.Fatalf("AUTH_RESP failed: %+v (%v)", authResp, err)
+	}
+	if authResp.VAPIDPublicKey != "BPUB_E2E" {
+		t.Fatalf("VAPIDPublicKey = %q, want BPUB_E2E", authResp.VAPIDPublicKey)
+	}
+
+	// 3. Self-register offline Web Push subscription over the validated session.
+	updBody, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.DeviceUpdateReq{
+		Vendor:     "webpush",
+		WebPushSub: []byte(`{"endpoint":"https://push.example/e2e","keys":{"p256dh":"pk","auth":"ak"}}`),
+	})
+	updFrame, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdDeviceUpdateReq, Codec: protocol.CodecJSON, SeqID: 2},
+		Body:   updBody,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, updFrame); err != nil {
+		t.Fatalf("write DEVICE_UPDATE_REQ: %v", err)
+	}
+	_, rawUpdResp, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read DEVICE_UPDATE_RESP: %v", err)
+	}
+	urf, _ := protocol.DecodeFrame(rawUpdResp)
+	var updResp protocol.DeviceUpdateResp
+	if err := protocol.UnmarshalPayload(urf.Header.Codec, urf.Body, &updResp); err != nil || !updResp.OK {
+		t.Fatalf("DEVICE_UPDATE_RESP failed: %+v (%v)", updResp, err)
+	}
+
+	// 4. Verify GET /v1/devices and GET /v1/devices/analytics reflect full data.
+	listReq := signedRequest(http.MethodGet, "/v1/devices", "k_e2e", []byte(appSecret), "e2e-list-1", nil)
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/devices = %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Devices []deviceView `json:"devices"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Devices) != 1 || listResp.Devices[0].Vendor != "webpush" || listResp.Devices[0].OSName != "macOS" || listResp.Devices[0].BrowserName != "Chrome" || listResp.Devices[0].SDKVersion != "web-1.1.0" {
+		t.Fatalf("unexpected devices list: %+v", listResp.Devices)
+	}
+
+	statsReq := signedRequest(http.MethodGet, "/v1/devices/analytics", "k_e2e", []byte(appSecret), "e2e-stats-1", nil)
+	statsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(statsRec, statsReq)
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/devices/analytics = %d %s", statsRec.Code, statsRec.Body.String())
+	}
+	var devStats storage.DeviceAnalytics
+	_ = json.Unmarshal(statsRec.Body.Bytes(), &devStats)
+	if devStats.TotalActive != 1 || len(devStats.ByBrowser) != 1 || devStats.ByBrowser[0].Name != "Chrome" || len(devStats.ByVendor) != 1 || devStats.ByVendor[0].Name != "webpush" {
+		t.Fatalf("unexpected device analytics: %+v", devStats)
 	}
 }

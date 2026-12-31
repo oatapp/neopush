@@ -64,6 +64,8 @@
 
     tasks: [],
     devices: [],
+    deviceAnalytics: null,
+    deviceAnalyticsDim: "os",
     segments: loadJson(SEG_KEY, [
       { id: "seg_vip", name: t("static.audiences.defaultSegVip"), all: ["vip"], any: [], not: ["muted"] },
       { id: "seg_beta", name: t("static.audiences.defaultSegBeta"), all: [], any: ["beta", "internal"], not: [] },
@@ -226,17 +228,55 @@
     if (el) el.textContent = state.wsLogs.join("\n");
   }
 
+  function detectBrowserEnv() {
+    const ua = navigator.userAgent || "";
+    const out = { os_name: "", os_version: "", browser_name: "", browser_version: "", device_model: "", sdk_version: "web-console-1.1.0", user_agent: ua };
+    if (/iPad/.test(ua)) {
+      out.os_name = "iPadOS";
+      out.os_version = (ua.match(/iPad.*?(?:CPU OS|OS)\s+([0-9_]+)/)?.[1] || "").replaceAll("_", ".");
+      out.device_model = "iPad";
+    } else if (/iPhone|iPod/.test(ua)) {
+      out.os_name = "iOS";
+      out.os_version = (ua.match(/(?:iPhone|iPod).*?(?:CPU iPhone OS|CPU OS|OS)\s+([0-9_]+)/)?.[1] || "").replaceAll("_", ".");
+      out.device_model = /iPhone/.test(ua) ? "iPhone" : "iPod";
+    } else if (/Android/.test(ua)) {
+      out.os_name = "Android";
+      out.os_version = ua.match(/Android\s+([0-9][0-9.]*)/)?.[1] || "";
+    } else if (/Mac OS X/.test(ua)) {
+      out.os_name = "macOS";
+      out.os_version = (ua.match(/Mac OS X\s+([0-9_]+)/)?.[1] || "").replaceAll("_", ".");
+    } else if (/Windows NT/.test(ua)) {
+      out.os_name = "Windows";
+      const nt = ua.match(/Windows NT\s+([0-9.]+)/)?.[1] || "";
+      out.os_version = nt === "10.0" ? "10/11" : nt;
+    } else if (/Linux/.test(ua)) {
+      out.os_name = "Linux";
+    }
+    const browsers = [
+      ["Edge", /(?:Edg|EdgiOS|EdgA)\/([0-9.]+)/],
+      ["Opera", /(?:OPR|Opera)\/([0-9.]+)/],
+      ["Firefox", /(?:Firefox|FxiOS)\/([0-9.]+)/],
+      ["Chrome", /(?:Chrome|CriOS)\/([0-9.]+)/],
+      ["Safari", /Version\/([0-9.]+).*Safari\//],
+    ];
+    for (const [name, re] of browsers) {
+      const m = ua.match(re);
+      if (m) { out.browser_name = name; out.browser_version = m[1]; break; }
+    }
+    const env_meta = {};
+    if (typeof screen !== "undefined" && screen.width && screen.height) env_meta.screen = `${screen.width}x${screen.height}`;
+    if (typeof window !== "undefined" && window.devicePixelRatio) env_meta.dpr = String(window.devicePixelRatio);
+    if (typeof Notification !== "undefined" && Notification.permission) env_meta.notification_permission = String(Notification.permission);
+    out.env_meta = env_meta;
+    return out;
+  }
+
   async function connectWS() {
     try {
       const userId = state.cfg.wsUser.trim();
       const deviceId = state.cfg.wsDevice.trim();
       if (!deviceId) throw new Error(t("static.ws.deviceRequired"));
-      await signedFetch("POST", "/v1/devices", {
-        device_id: deviceId,
-        user_id: userId,
-        platform: "web",
-        vendor: "none",
-      });
+      // Only mint a short-lived JWT; device registration and environment telemetry happen inside AUTH_REQ.
       const tokRes = await signedFetch("POST", "/v1/auth/token", { user_id: userId, device_id: deviceId });
       if (!tokRes.token) throw new Error(t("static.ws.emptyToken"));
       if (tokRes.app_id) {
@@ -249,6 +289,7 @@
       ws = new WebSocket(`${proto}://${location.host}/ws`);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
+        const env = detectBrowserEnv();
         state.wsState = "online";
         pushWsLog(`WS connected; sending AUTH_REQ (app_id=${state.cfg.appId || "auto"})`);
         ws.send(encodeFrame(CMD.AUTH_REQ, {
@@ -259,12 +300,23 @@
           last_inbox_seq: lastInboxSeq,
           locale: navigator.language || "",
           timezone: (Intl.DateTimeFormat && Intl.DateTimeFormat().resolvedOptions().timeZone) || "",
+          os_name: env.os_name,
+          os_version: env.os_version,
+          browser_name: env.browser_name,
+          browser_version: env.browser_version,
+          device_model: env.device_model,
+          sdk_version: env.sdk_version,
+          user_agent: env.user_agent,
+          env_meta: env.env_meta,
         }));
         renderAll();
       };
       ws.onmessage = (ev) => {
         const f = decodeFrame(ev.data);
         pushWsLog(`RECV cmd=0x${f.cmd.toString(16)} ${JSON.stringify(f.body)}`);
+        if (f.cmd === CMD.AUTH_RESP && f.body?.ok) {
+          refreshData();
+        }
         if (f.cmd === CMD.PUSH && f.body) {
           const msgId = String(f.body.msg_id || "");
           const taskId = String(f.body.task_id || "");
@@ -347,12 +399,14 @@
   async function refreshData() {
     await refreshHealth();
     try {
-      const [taskRes, devRes] = await Promise.all([
+      const [taskRes, devRes, daRes] = await Promise.all([
         signedFetch("GET", "/v1/tasks"),
         signedFetch("GET", "/v1/devices"),
+        signedFetch("GET", "/v1/devices/analytics").catch(() => null),
       ]);
       state.tasks = taskRes.tasks || [];
       state.devices = devRes.devices || [];
+      state.deviceAnalytics = daRes;
       state.loadError = "";
     } catch (err) {
       state.loadError = err.message || t("common.loadFailedDesc");
@@ -660,25 +714,132 @@
     );
   }
 
+  function formatDeviceEnvPrimary(d) {
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ");
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ");
+    if (os && br) return `${os} · ${d.browser_name}`;
+    if (os) return os;
+    if (d.device_model) return d.device_model;
+    return br || "—";
+  }
+
+  function formatDeviceEnvSub(d) {
+    const parts = [];
+    if (d.device_model && d.os_name) parts.push(d.device_model);
+    if (d.app_version) parts.push(`v${d.app_version}`);
+    if (d.sdk_version) parts.push(d.sdk_version);
+    return parts.join(" · ");
+  }
+
+  function renderDeviceAnalyticsCard() {
+    const stats = state.deviceAnalytics;
+    const total = Number(stats?.total_active || state.devices.length || 0);
+    const dims = [
+      { id: "os", label: t("devices.dimOs"), key: "by_os" },
+      { id: "browser", label: t("devices.dimBrowser"), key: "by_browser" },
+      { id: "platform", label: t("devices.dimPlatform"), key: "by_platform" },
+      { id: "vendor", label: t("devices.dimVendor"), key: "by_vendor" },
+      { id: "app_version", label: t("devices.dimAppVersion"), key: "by_app_version" },
+    ];
+    const activeDim = dims.find((x) => x.id === state.deviceAnalyticsDim) || dims[0];
+    const rows = (stats && Array.isArray(stats[activeDim.key]) ? stats[activeDim.key] : []).slice(0, 6);
+    const maxCount = rows.reduce((m, r) => Math.max(m, Number(r.count || 0)), 0);
+
+    return (
+      '<div class="shadcn-card card-pad mb-4">' +
+      '<div class="card-head">' +
+      `<div><h2 class="card-title">${esc(t("devices.envTitle"))}</h2><p class="card-sub">${esc(t("devices.envSub", { dim: activeDim.label }))}</p></div>` +
+      '<div class="shadcn-tabs-list" role="tablist">' +
+      dims.map((d) =>
+        `<button type="button" role="tab" aria-selected="${activeDim.id === d.id}" class="shadcn-tab" data-dev-dim="${d.id}" data-active="${activeDim.id === d.id}">${esc(d.label)}</button>`
+      ).join("") +
+      "</div></div>" +
+      (rows.length
+        ? '<div class="env-breakdown-list">' +
+          rows.map((r) => {
+            const cnt = Number(r.count || 0);
+            const pct = total > 0 ? (cnt / total) * 100 : 0;
+            return (
+              '<div class="env-bar-row">' +
+              `<span class="env-bar-label" title="${esc(r.name)}">${esc(r.name)}</span>` +
+              `<progress class="env-bar-progress" value="${cnt}" max="${maxCount || 1}"></progress>` +
+              `<span class="env-bar-val">${fmt(cnt)} · ${pct.toFixed(1)}%</span>` +
+              "</div>"
+            );
+          }).join("") +
+          "</div>"
+        : `<p class="text-xs text-muted">${esc(t("devices.envEmpty"))}</p>`) +
+      "</div>"
+    );
+  }
+
+  function openDeviceDetailsModal(deviceId) {
+    const d = state.devices.find((x) => x.device_id === deviceId);
+    if (!d) return;
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ") || "—";
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ") || "—";
+    const meta = d.env_meta && Object.keys(d.env_meta).length ? JSON.stringify(d.env_meta, null, 2) : "";
+    UI.openModal({
+      title: t("devices.detailTitle"),
+      wide: true,
+      bodyHtml:
+        '<div class="inset-box kv-list">' +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.device"))}</span><span class="mono">${esc(d.device_id)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.user"))}</span><span class="mono">${esc(d.user_id || t("common.anonymous"))}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.platform"))}</span><span>${esc(d.platform)} · <span class="mono">${esc(d.vendor || "none")}</span></span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailOs"))}</span><span>${esc(os)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailBrowser"))}</span><span>${esc(br)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailModel"))}</span><span>${esc(d.device_model || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailAppVer"))}</span><span class="mono">${esc(d.app_version || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailSdkVer"))}</span><span class="mono">${esc(d.sdk_version || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.locale"))}</span><span class="mono">${esc(d.locale || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailTimezone"))}</span><span class="mono">${esc(d.timezone || "—")}</span></div>` +
+        "</div>" +
+        (d.user_agent
+          ? `<div class="mt-3"><div class="row-between mb-1"><span class="field-label">${esc(t("devices.detailUserAgent"))}</span><button type="button" id="m-cp-ua" class="shadcn-btn-ghost btn-xs">${esc(t("common.copy"))}</button></div><pre class="code-block code-block-soft">${esc(d.user_agent)}</pre></div>`
+          : "") +
+        (meta
+          ? `<div class="mt-3"><span class="field-label">${esc(t("devices.detailEnvMeta"))}</span><pre class="code-block code-block-soft">${esc(meta)}</pre></div>`
+          : ""),
+      footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+      onMount: () => {
+        const cp = document.getElementById("m-cp-ua");
+        if (cp) cp.addEventListener("click", () => UI.copyText(d.user_agent, t("devices.uaCopied")));
+        document.getElementById("m-ok").addEventListener("click", UI.closeModal);
+      },
+    });
+  }
+
   function renderDeviceRows() {
     const q = state.deviceSearch.toLowerCase();
     const hasFilter = Boolean(q) || state.devicePlatformFilter !== "All" || state.deviceVendorFilter !== "All";
     const filtered = state.devices.filter((d) => {
-      const mQ = !q || d.device_id.toLowerCase().includes(q) || (d.user_id || "").toLowerCase().includes(q) || (d.push_token || "").toLowerCase().includes(q);
+      const mQ =
+        !q ||
+        d.device_id.toLowerCase().includes(q) ||
+        (d.user_id || "").toLowerCase().includes(q) ||
+        (d.push_token || "").toLowerCase().includes(q) ||
+        (d.os_name || "").toLowerCase().includes(q) ||
+        (d.os_version || "").toLowerCase().includes(q) ||
+        (d.browser_name || "").toLowerCase().includes(q) ||
+        (d.device_model || "").toLowerCase().includes(q) ||
+        (d.app_version || "").toLowerCase().includes(q) ||
+        (d.sdk_version || "").toLowerCase().includes(q) ||
+        (d.user_agent || "").toLowerCase().includes(q);
       const mP = state.devicePlatformFilter === "All" || d.platform === state.devicePlatformFilter;
       const mV = state.deviceVendorFilter === "All" || d.vendor === state.deviceVendorFilter;
       return mQ && mP && mV;
     });
     if (!filtered.length) {
       if (state.devices.length > 0 && hasFilter) {
-        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+        return `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
           actionLabel: t("common.clearFilters"),
           actionId: "btn-clear-dev-filters",
         })}</td></tr>`;
       }
-      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
+      return `<tr><td colspan="7" class="td-empty">${UI.renderEmptyState({
         title: t("static.devices.empty"),
         description: t("static.devices.emptyDesc"),
         actionLabel: t("static.devices.registerBtn"),
@@ -686,9 +847,10 @@
       })}</td></tr>`;
     }
     return filtered.map((d) => (
-      "<tr>" +
+      `<tr class="row-clickable" tabindex="0" data-inspect-dev="${esc(d.device_id)}">` +
       `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
       `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
+      `<td><div>${esc(formatDeviceEnvPrimary(d))}</div><div class="text-11 text-muted mono truncate max-cell-tok">${esc(formatDeviceEnvSub(d) || "—")}</div></td>` +
       `<td><div class="row-wrap">${(d.tags || []).length ? d.tags.map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") : '<span class="text-muted">—</span>'}</div></td>` +
       `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
       `<td class="text-muted whitespace-nowrap tabular-nums">${esc(UI.formatTime(d.last_active_at))}</td>` +
@@ -710,6 +872,7 @@
           `<button type="button" id="btn-reg-dev" class="shadcn-btn-primary btn-xs">${icon("plus", "ui-icon-xs")}${esc(t("static.devices.registerBtn"))}</button>`
       ) +
       renderErrorIfAny() +
+      renderDeviceAnalyticsCard() +
       '<div class="shadcn-card">' +
       '<div class="table-toolbar">' +
       `<input id="inp-dev-search" type="search" class="shadcn-input input-max-xs mono" aria-label="${esc(t("static.devices.searchPlaceholder"))}" value="${esc(state.deviceSearch)}" placeholder="${esc(t("static.devices.searchPlaceholder"))}" />` +
@@ -721,7 +884,7 @@
       ["All", "none", "apns", "fcm", "webpush", "hms", "xiaomi"].map((v) => `<option value="${v}" ${state.deviceVendorFilter === v ? "selected" : ""}>${esc(v === "All" ? t("common.allVendors") : v)}</option>`).join("") +
       "</select></div></div>" +
       '<div class="table-wrap"><table><thead><tr>' +
-      `<th>${esc(t("static.devices.colDeviceUser"))}</th><th>${esc(t("static.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("static.devices.colLastActive"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
+      `<th>${esc(t("static.devices.colDeviceUser"))}</th><th>${esc(t("static.devices.colPlatformVendor"))}</th><th>${esc(t("devices.colEnv"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th>${esc(t("static.devices.colLastActive"))}</th><th class="text-right">${esc(t("common.actions"))}</th>` +
       `</tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`
     );
   }
@@ -1243,14 +1406,16 @@
       state.deviceVendorFilter = "All";
       renderViewContent();
     });
+    UI.bindClickableRows(document, "tr[data-inspect-dev]", (row) => openDeviceDetailsModal(row.getAttribute("data-inspect-dev")));
     document.querySelectorAll("[data-test-dev]").forEach((b) =>
-      b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev"), "device"))
+      b.addEventListener("click", (e) => { e.stopPropagation(); openQuickTestModal(b.getAttribute("data-test-dev"), "device"); })
     );
     document.querySelectorAll("[data-copy-dev]").forEach((b) =>
-      b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("static.devices.copiedToast")))
+      b.addEventListener("click", (e) => { e.stopPropagation(); UI.copyText(b.getAttribute("data-copy-dev"), t("static.devices.copiedToast")); })
     );
     document.querySelectorAll("[data-tags-dev]").forEach((b) =>
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
         const id = b.getAttribute("data-tags-dev");
         const d = state.devices.find((x) => x.device_id === id);
         UI.openModal({
@@ -1278,7 +1443,8 @@
       })
     );
     document.querySelectorAll("[data-del-dev]").forEach((b) =>
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
         const id = b.getAttribute("data-del-dev");
         UI.confirm({
           title: t("confirm.deleteDeviceTitle", { id }),
@@ -1542,6 +1708,12 @@
     }
 
     if (state.activeView === "devices") {
+      document.querySelectorAll("[data-dev-dim]").forEach((b) =>
+        b.addEventListener("click", () => {
+          state.deviceAnalyticsDim = b.getAttribute("data-dev-dim");
+          renderViewContent();
+        })
+      );
       const ds = document.getElementById("inp-dev-search");
       if (ds) ds.addEventListener("input", (e) => {
         state.deviceSearch = e.target.value;

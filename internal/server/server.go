@@ -16,6 +16,7 @@ import (
 
 	"github.com/oatapp/neopush/internal/analytics"
 	"github.com/oatapp/neopush/internal/config"
+	"github.com/oatapp/neopush/internal/deviceenv"
 	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/logic"
 	"github.com/oatapp/neopush/internal/netguard"
@@ -220,6 +221,7 @@ func (s *Server) registerRoutes() {
 
 		s.mux.HandleFunc("POST /v1/devices", s.withAPIDeadlines(s.requireHMACAuth(s.handleRegisterDevice)))
 		s.mux.HandleFunc("GET /v1/devices", s.withAPIDeadlines(s.requireHMACAuth(s.handleListDevices)))
+		s.mux.HandleFunc("GET /v1/devices/analytics", s.withAPIDeadlines(s.requireHMACAuth(s.handleDeviceAnalytics)))
 		s.mux.HandleFunc("POST /v1/devices/{device_id}/bind", s.withAPIDeadlines(s.requireHMACAuth(s.handleBindDevice)))
 		s.mux.HandleFunc("POST /v1/devices/{device_id}/unbind", s.withAPIDeadlines(s.requireHMACAuth(s.handleUnbindDevice)))
 		s.mux.HandleFunc("PUT /v1/devices/{device_id}/tags", s.withAPIDeadlines(s.requireHMACAuth(s.handleUpdateTags)))
@@ -370,44 +372,60 @@ func toTaskView(t storage.PushTask) taskView {
 }
 
 type deviceView struct {
-	AppID        string          `json:"app_id"`
-	DeviceID     string          `json:"device_id"`
-	UserID       string          `json:"user_id,omitempty"`
-	Platform     string          `json:"platform"`
-	Vendor       string          `json:"vendor"`
-	PushToken    string          `json:"push_token,omitempty"`
-	WebPushSub   json.RawMessage `json:"web_push_sub,omitempty"`
-	Tags         []string        `json:"tags"`
-	Locale       string          `json:"locale"`
-	Timezone     string          `json:"timezone"`
-	AppVersion   string          `json:"app_version,omitempty"`
-	DNDStartMin  *int16          `json:"dnd_start_min,omitempty"`
-	DNDEndMin    *int16          `json:"dnd_end_min,omitempty"`
-	Status       int16           `json:"status"`
-	LastActiveAt time.Time       `json:"last_active_at"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	AppID          string          `json:"app_id"`
+	DeviceID       string          `json:"device_id"`
+	UserID         string          `json:"user_id,omitempty"`
+	Platform       string          `json:"platform"`
+	Vendor         string          `json:"vendor"`
+	PushToken      string          `json:"push_token,omitempty"`
+	WebPushSub     json.RawMessage `json:"web_push_sub,omitempty"`
+	Tags           []string        `json:"tags"`
+	Locale         string          `json:"locale"`
+	Timezone       string          `json:"timezone"`
+	AppVersion     string          `json:"app_version,omitempty"`
+	OSName         string          `json:"os_name,omitempty"`
+	OSVersion      string          `json:"os_version,omitempty"`
+	BrowserName    string          `json:"browser_name,omitempty"`
+	BrowserVersion string          `json:"browser_version,omitempty"`
+	DeviceModel    string          `json:"device_model,omitempty"`
+	SDKVersion     string          `json:"sdk_version,omitempty"`
+	UserAgent      string          `json:"user_agent,omitempty"`
+	EnvMeta        json.RawMessage `json:"env_meta,omitempty"`
+	DNDStartMin    *int16          `json:"dnd_start_min,omitempty"`
+	DNDEndMin      *int16          `json:"dnd_end_min,omitempty"`
+	Status         int16           `json:"status"`
+	LastActiveAt   time.Time       `json:"last_active_at"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
 }
 
 func toDeviceView(d storage.Device) deviceView {
 	return deviceView{
-		AppID:        strconv.FormatInt(d.AppID, 10),
-		DeviceID:     d.DeviceID,
-		UserID:       d.UserID,
-		Platform:     d.Platform,
-		Vendor:       d.Vendor,
-		PushToken:    d.PushToken,
-		WebPushSub:   d.WebPushSub,
-		Tags:         d.Tags,
-		Locale:       d.Locale,
-		Timezone:     d.Timezone,
-		AppVersion:   d.AppVersion,
-		DNDStartMin:  d.DNDStartMin,
-		DNDEndMin:    d.DNDEndMin,
-		Status:       d.Status,
-		LastActiveAt: d.LastActiveAt,
-		CreatedAt:    d.CreatedAt,
-		UpdatedAt:    d.UpdatedAt,
+		AppID:          strconv.FormatInt(d.AppID, 10),
+		DeviceID:       d.DeviceID,
+		UserID:         d.UserID,
+		Platform:       d.Platform,
+		Vendor:         d.Vendor,
+		PushToken:      d.PushToken,
+		WebPushSub:     d.WebPushSub,
+		Tags:           d.Tags,
+		Locale:         d.Locale,
+		Timezone:       d.Timezone,
+		AppVersion:     d.AppVersion,
+		OSName:         d.OSName,
+		OSVersion:      d.OSVersion,
+		BrowserName:    d.BrowserName,
+		BrowserVersion: d.BrowserVersion,
+		DeviceModel:    d.DeviceModel,
+		SDKVersion:     d.SDKVersion,
+		UserAgent:      d.UserAgent,
+		EnvMeta:        d.EnvMeta,
+		DNDStartMin:    d.DNDStartMin,
+		DNDEndMin:      d.DNDEndMin,
+		Status:         d.Status,
+		LastActiveAt:   d.LastActiveAt,
+		CreatedAt:      d.CreatedAt,
+		UpdatedAt:      d.UpdatedAt,
 	}
 }
 
@@ -696,18 +714,26 @@ func (s *Server) handleRevokePush(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	app, _ := AppFromContext(r.Context())
 	var req struct {
-		DeviceID    string          `json:"device_id"`
-		UserID      string          `json:"user_id,omitempty"`
-		Platform    string          `json:"platform"`
-		Vendor      string          `json:"vendor,omitempty"`
-		PushToken   string          `json:"push_token,omitempty"`
-		WebPushSub  json.RawMessage `json:"web_push_sub,omitempty"`
-		Tags        []string        `json:"tags,omitempty"`
-		Locale      string          `json:"locale,omitempty"`
-		Timezone    string          `json:"timezone,omitempty"`
-		AppVersion  string          `json:"app_version,omitempty"`
-		DNDStartMin *int16          `json:"dnd_start_min,omitempty"`
-		DNDEndMin   *int16          `json:"dnd_end_min,omitempty"`
+		DeviceID       string            `json:"device_id"`
+		UserID         string            `json:"user_id,omitempty"`
+		Platform       string            `json:"platform"`
+		Vendor         string            `json:"vendor,omitempty"`
+		PushToken      string            `json:"push_token,omitempty"`
+		WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
+		Tags           []string          `json:"tags,omitempty"`
+		Locale         string            `json:"locale,omitempty"`
+		Timezone       string            `json:"timezone,omitempty"`
+		AppVersion     string            `json:"app_version,omitempty"`
+		OSName         string            `json:"os_name,omitempty"`
+		OSVersion      string            `json:"os_version,omitempty"`
+		BrowserName    string            `json:"browser_name,omitempty"`
+		BrowserVersion string            `json:"browser_version,omitempty"`
+		DeviceModel    string            `json:"device_model,omitempty"`
+		SDKVersion     string            `json:"sdk_version,omitempty"`
+		UserAgent      string            `json:"user_agent,omitempty"`
+		EnvMeta        map[string]string `json:"env_meta,omitempty"`
+		DNDStartMin    *int16            `json:"dnd_start_min,omitempty"`
+		DNDEndMin      *int16            `json:"dnd_end_min,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		s.writeDecodeError(w, err)
@@ -729,26 +755,54 @@ func (s *Server) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "dnd_end_min must be in [0, 1439]")
 		return
 	}
+	env := deviceenv.EnrichAndSanitize(deviceenv.Info{
+		OSName:         req.OSName,
+		OSVersion:      req.OSVersion,
+		BrowserName:    req.BrowserName,
+		BrowserVersion: req.BrowserVersion,
+		DeviceModel:    req.DeviceModel,
+		SDKVersion:     req.SDKVersion,
+		UserAgent:      req.UserAgent,
+		EnvMeta:        req.EnvMeta,
+	})
 	dev, err := s.store.RegisterDevice(r.Context(), storage.Device{
-		AppID:       app.AppID,
-		DeviceID:    req.DeviceID,
-		UserID:      req.UserID,
-		Platform:    req.Platform,
-		Vendor:      req.Vendor,
-		PushToken:   req.PushToken,
-		WebPushSub:  req.WebPushSub,
-		Tags:        req.Tags,
-		Locale:      req.Locale,
-		Timezone:    req.Timezone,
-		AppVersion:  req.AppVersion,
-		DNDStartMin: req.DNDStartMin,
-		DNDEndMin:   req.DNDEndMin,
+		AppID:          app.AppID,
+		DeviceID:       req.DeviceID,
+		UserID:         req.UserID,
+		Platform:       req.Platform,
+		Vendor:         req.Vendor,
+		PushToken:      req.PushToken,
+		WebPushSub:     req.WebPushSub,
+		Tags:           req.Tags,
+		Locale:         req.Locale,
+		Timezone:       req.Timezone,
+		AppVersion:     req.AppVersion,
+		OSName:         env.OSName,
+		OSVersion:      env.OSVersion,
+		BrowserName:    env.BrowserName,
+		BrowserVersion: env.BrowserVersion,
+		DeviceModel:    env.DeviceModel,
+		SDKVersion:     env.SDKVersion,
+		UserAgent:      env.UserAgent,
+		EnvMeta:        deviceenv.MarshalEnvMeta(env.EnvMeta),
+		DNDStartMin:    req.DNDStartMin,
+		DNDEndMin:      req.DNDEndMin,
 	})
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toDeviceView(dev))
+}
+
+func (s *Server) handleDeviceAnalytics(w http.ResponseWriter, r *http.Request) {
+	app, _ := AppFromContext(r.Context())
+	stats, err := s.store.GetDeviceAnalytics(r.Context(), app.AppID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {

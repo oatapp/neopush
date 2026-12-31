@@ -14,6 +14,17 @@ message AuthReq {
   string locale = 6;         // Optional BCP-47 locale (e.g. en-US)
   string timezone = 7;       // Optional IANA timezone (e.g. Asia/Shanghai)
   string app_version = 8;    // Optional client/app version string
+  string os_name = 9;        // Optional OS name (e.g. macOS, iOS, Android, Windows)
+  string os_version = 10;    // Optional OS version (e.g. 15.2, 18.2, 15)
+  string browser_name = 11;  // Optional browser name (e.g. Chrome, Safari, Edge)
+  string browser_version = 12; // Optional browser version
+  string device_model = 13;  // Optional hardware device model
+  string sdk_version = 14;   // Optional SDK version string
+  string user_agent = 15;    // Optional raw User-Agent string
+  map<string, string> env_meta = 16; // Optional compact environment key-value pairs
+  string vendor = 17;        // Optional offline push vendor (webpush | apns | fcm | hms | xiaomi)
+  string push_token = 18;    // Optional native offline push token
+  bytes web_push_sub = 19;   // Optional serialized Web Push PushSubscription JSON
 }
 
 // AuthResp acknowledges authentication and reports the latest user inbox cursor.
@@ -23,6 +34,7 @@ message AuthResp {
   int64 latest_inbox_seq = 3;
   int32 heartbeat_sec = 4;
   string error = 5;
+  string vapid_public_key = 6; // Public VAPID key when Web Push is configured for the app
 }
 
 // PushMessage carries a notification payload from server to client.
@@ -102,4 +114,33 @@ message ErrorFrame {
   int32 code = 1;
   string message = 2;
   uint64 ref_seq_id = 3;
+}
+
+// DeviceUpdateReq updates device push channel, environment metadata, or DND over an authenticated session.
+message DeviceUpdateReq {
+  string platform = 1;
+  string vendor = 2;
+  string push_token = 3;
+  bytes web_push_sub = 4;
+  string locale = 5;
+  string timezone = 6;
+  string app_version = 7;
+  string os_name = 8;
+  string os_version = 9;
+  string browser_name = 10;
+  string browser_version = 11;
+  string device_model = 12;
+  string sdk_version = 13;
+  string user_agent = 14;
+  map<string, string> env_meta = 15;
+  optional int32 dnd_start_min = 16;
+  optional int32 dnd_end_min = 17;
+  bool clear_push_token = 18;
+  bool clear_dnd = 19;
+}
+
+// DeviceUpdateResp acknowledges a DeviceUpdateReq.
+message DeviceUpdateResp {
+  bool ok = 1;
+  string error = 2;
 }

@@ -14,26 +14,17 @@ import (
 	"github.com/oatapp/neopush/pkg/protocol"
 )
 
-type registeredConnDevice struct {
-	appID      int64
-	userID     string
-	deviceID   string
-	platform   string
-	locale     string
-	timezone   string
-	appVersion string
-}
-
 type stubBackend struct {
 	mu           sync.Mutex
 	secret       []byte
+	vapidPubKey  string
 	latestSeq    int64
 	syncMsgs     []protocol.PushMessage
 	topics       map[string][]string
 	delivered    []int64
 	fallbacks    []int64
 	receipts     []protocol.ReceiptReport
-	regDevices   []registeredConnDevice
+	regDevices   []ConnectedDeviceInfo
 	fallbackDone chan int64
 }
 
@@ -48,19 +39,16 @@ func newStubBackend() *stubBackend {
 func (s *stubBackend) GetAppSecret(_ context.Context, _ int64) ([]byte, error) {
 	return s.secret, nil
 }
-func (s *stubBackend) RegisterConnectedDevice(_ context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error {
+func (s *stubBackend) RegisterConnectedDevice(_ context.Context, info ConnectedDeviceInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.regDevices = append(s.regDevices, registeredConnDevice{
-		appID:      appID,
-		userID:     userID,
-		deviceID:   deviceID,
-		platform:   platform,
-		locale:     locale,
-		timezone:   timezone,
-		appVersion: appVersion,
-	})
+	s.regDevices = append(s.regDevices, info)
 	return nil
+}
+func (s *stubBackend) GetAppVAPIDPublicKey(_ context.Context, _ int64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.vapidPubKey, nil
 }
 func (s *stubBackend) GetUserLatestInboxSeq(_ context.Context, _ int64, _ string) (int64, error) {
 	s.mu.Lock()
@@ -416,6 +404,7 @@ func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
 
 	rt := router.NewMemoryRouter()
 	be := newStubBackend()
+	be.vapidPubKey = "BPUB_KEY_TEST"
 	gw := New(Options{
 		GatewayID:         "gw-autoreg",
 		HeartbeatInterval: 10 * time.Second,
@@ -438,7 +427,9 @@ func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
 		t.Fatalf("SignClientToken failed: %v", err)
 	}
 
-	ws, _, err := websocket.Dial(ctx, wsURL, nil)
+	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"User-Agent": []string{"TestAgent/1.0 (Macintosh; Intel Mac OS X 10_15_7)"}},
+	})
 	if err != nil {
 		t.Fatalf("websocket.Dial failed: %v", err)
 	}
@@ -452,6 +443,8 @@ func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
 		Locale:     "en-US",
 		Timezone:   "America/New_York",
 		AppVersion: "3.0.1",
+		OSName:     "macOS",
+		SDKVersion: "web-1.1.0",
 	})
 	raw, _ := protocol.EncodeFrame(protocol.Frame{
 		Header: protocol.Header{Cmd: protocol.CmdAuthReq, Codec: protocol.CodecJSON, SeqID: 1},
@@ -472,14 +465,62 @@ func TestGatewayAutoRegistersConnectedDeviceOnAuth(t *testing.T) {
 	if err := protocol.UnmarshalPayload(rf.Header.Codec, rf.Body, &authResp); err != nil || !authResp.OK {
 		t.Fatalf("AUTH_RESP failed: %+v, err=%v", authResp, err)
 	}
+	if authResp.VAPIDPublicKey != "BPUB_KEY_TEST" {
+		t.Fatalf("expected VAPIDPublicKey in AUTH_RESP, got %q", authResp.VAPIDPublicKey)
+	}
+
+	// Valid DEVICE_UPDATE_REQ over authenticated session.
+	dndStart, dndEnd := int16(1380), int16(420)
+	updBody, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.DeviceUpdateReq{
+		Vendor:      "webpush",
+		WebPushSub:  []byte(`{"endpoint":"https://push.example/sub","keys":{"p256dh":"p","auth":"a"}}`),
+		DNDStartMin: &dndStart,
+		DNDEndMin:   &dndEnd,
+		EnvMeta:     map[string]string{"screen": "1440x900"},
+	})
+	updRaw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdDeviceUpdateReq, Codec: protocol.CodecJSON, SeqID: 2},
+		Body:   updBody,
+	})
+	if err := ws.Write(ctx, websocket.MessageBinary, updRaw); err != nil {
+		t.Fatalf("write DEVICE_UPDATE_REQ failed: %v", err)
+	}
+	_, updRespBytes, err := ws.Read(ctx)
+	if err != nil {
+		t.Fatalf("read DEVICE_UPDATE_RESP failed: %v", err)
+	}
+	urf, _ := protocol.DecodeFrame(updRespBytes)
+	var updResp protocol.DeviceUpdateResp
+	if err := protocol.UnmarshalPayload(urf.Header.Codec, urf.Body, &updResp); err != nil || !updResp.OK || urf.Header.SeqID != 2 {
+		t.Fatalf("expected OK DEVICE_UPDATE_RESP seq=2, got (%+v, seq=%d, err=%v)", updResp, urf.Header.SeqID, err)
+	}
+
+	// Invalid vendor rejected with OK=false.
+	badBody, _ := protocol.MarshalPayload(protocol.CodecJSON, protocol.DeviceUpdateReq{Vendor: "INVALID!"})
+	badRaw, _ := protocol.EncodeFrame(protocol.Frame{
+		Header: protocol.Header{Cmd: protocol.CmdDeviceUpdateReq, Codec: protocol.CodecJSON, SeqID: 3},
+		Body:   badBody,
+	})
+	_ = ws.Write(ctx, websocket.MessageBinary, badRaw)
+	_, badRespBytes, _ := ws.Read(ctx)
+	brf, _ := protocol.DecodeFrame(badRespBytes)
+	var badResp protocol.DeviceUpdateResp
+	_ = protocol.UnmarshalPayload(brf.Header.Codec, brf.Body, &badResp)
+	if badResp.OK {
+		t.Fatalf("expected invalid vendor to be rejected, got %+v", badResp)
+	}
 
 	be.mu.Lock()
 	defer be.mu.Unlock()
-	if len(be.regDevices) != 1 {
-		t.Fatalf("expected 1 auto-registered device, got %d", len(be.regDevices))
+	if len(be.regDevices) != 2 {
+		t.Fatalf("expected 2 RegisterConnectedDevice calls, got %d", len(be.regDevices))
 	}
 	got := be.regDevices[0]
-	if got.appID != 1 || got.userID != "user-ws" || got.deviceID != "web-auto-1" || got.platform != "web" || got.locale != "en-US" || got.timezone != "America/New_York" || got.appVersion != "3.0.1" {
+	if got.AppID != 1 || got.UserID != "user-ws" || got.DeviceID != "web-auto-1" || got.Platform != "web" || got.Locale != "en-US" || got.Timezone != "America/New_York" || got.AppVersion != "3.0.1" || got.OSName != "macOS" || !strings.HasPrefix(got.UserAgent, "TestAgent/1.0") {
 		t.Fatalf("unexpected auto-registered device payload: %+v", got)
+	}
+	upd := be.regDevices[1]
+	if upd.Vendor != "webpush" || !upd.HasDND || upd.DNDStartMin == nil || *upd.DNDStartMin != 1380 || upd.EnvMeta["screen"] != "1440x900" {
+		t.Fatalf("unexpected device update payload: %+v", upd)
 	}
 }

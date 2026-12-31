@@ -204,6 +204,29 @@ func TestPortalTenantIsolationRBACSecretRotationAndPush(t *testing.T) {
 		t.Fatalf("IDOR GET overview = %d, want 404", rec.Code)
 	}
 
+	// Device analytics endpoint + cross-tenant isolation.
+	reqStats := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/101/devices/analytics", nil)
+	reqStats.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqStats)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("portal devices analytics = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var devStats storage.DeviceAnalytics
+	if err := json.Unmarshal(rec.Body.Bytes(), &devStats); err != nil {
+		t.Fatalf("decode device analytics: %v", err)
+	}
+	if devStats.TotalActive != 1 {
+		t.Fatalf("TotalActive = %d, want 1", devStats.TotalActive)
+	}
+	reqIDORStats := httptest.NewRequest(http.MethodGet, "/portal/v1/tenants/10/apps/201/devices/analytics", nil)
+	reqIDORStats.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqIDORStats)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("IDOR GET devices analytics = %d, want 404", rec.Code)
+	}
+
 	// 9. Delete device.
 	reqDelDev := httptest.NewRequest(http.MethodDelete, "/portal/v1/tenants/10/apps/101/devices/dev-p1", nil)
 	reqDelDev.AddCookie(cookie)

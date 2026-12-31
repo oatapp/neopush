@@ -28,6 +28,8 @@
     overview: { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] },
     tasks: [],
     devices: [],
+    deviceAnalytics: null,
+    deviceAnalyticsDim: "os",
     members: [],
     auditLogs: [],
     segments: [
@@ -246,14 +248,16 @@
     }, 180);
 
     try {
-      const [ov, tRes, dRes] = await Promise.all([
+      const [ov, tRes, dRes, daRes] = await Promise.all([
         api("GET", `${appBase()}/overview`),
         api("GET", `${appBase()}/tasks`),
         api("GET", `${appBase()}/devices`),
+        api("GET", `${appBase()}/devices/analytics`).catch(() => null),
       ]);
       state.overview = ov || { device_count: 0, task_count: 0, funnel_totals: {}, recent_tasks: [] };
       state.tasks = tRes.tasks || [];
       state.devices = dRes.devices || [];
+      state.deviceAnalytics = daRes;
     } catch (err) {
       state.loadError = err.message || t("common.loadFailedDesc");
     } finally {
@@ -511,24 +515,131 @@
     );
   }
 
+  function formatDeviceEnvPrimary(d) {
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ");
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ");
+    if (os && br) return `${os} · ${d.browser_name}`;
+    if (os) return os;
+    if (d.device_model) return d.device_model;
+    return br || "—";
+  }
+
+  function formatDeviceEnvSub(d) {
+    const parts = [];
+    if (d.device_model && d.os_name) parts.push(d.device_model);
+    if (d.app_version) parts.push(`v${d.app_version}`);
+    if (d.sdk_version) parts.push(d.sdk_version);
+    return parts.join(" · ");
+  }
+
+  function renderDeviceAnalyticsCard() {
+    const stats = state.deviceAnalytics;
+    const total = Number(stats?.total_active || state.devices.length || 0);
+    const dims = [
+      { id: "os", label: t("devices.dimOs"), key: "by_os" },
+      { id: "browser", label: t("devices.dimBrowser"), key: "by_browser" },
+      { id: "platform", label: t("devices.dimPlatform"), key: "by_platform" },
+      { id: "vendor", label: t("devices.dimVendor"), key: "by_vendor" },
+      { id: "app_version", label: t("devices.dimAppVersion"), key: "by_app_version" },
+    ];
+    const activeDim = dims.find((x) => x.id === state.deviceAnalyticsDim) || dims[0];
+    const rows = (stats && Array.isArray(stats[activeDim.key]) ? stats[activeDim.key] : []).slice(0, 6);
+    const maxCount = rows.reduce((m, r) => Math.max(m, Number(r.count || 0)), 0);
+
+    return (
+      '<div class="shadcn-card card-pad mb-4">' +
+      '<div class="card-head">' +
+      `<div><h2 class="card-title">${esc(t("devices.envTitle"))}</h2><p class="card-sub">${esc(t("devices.envSub", { dim: activeDim.label }))}</p></div>` +
+      '<div class="shadcn-tabs-list" role="tablist">' +
+      dims.map((d) =>
+        `<button type="button" role="tab" aria-selected="${activeDim.id === d.id}" class="shadcn-tab" data-dev-dim="${d.id}" data-active="${activeDim.id === d.id}">${esc(d.label)}</button>`
+      ).join("") +
+      "</div></div>" +
+      (rows.length
+        ? '<div class="env-breakdown-list">' +
+          rows.map((r) => {
+            const cnt = Number(r.count || 0);
+            const pct = total > 0 ? (cnt / total) * 100 : 0;
+            return (
+              '<div class="env-bar-row">' +
+              `<span class="env-bar-label" title="${esc(r.name)}">${esc(r.name)}</span>` +
+              `<progress class="env-bar-progress" value="${cnt}" max="${maxCount || 1}"></progress>` +
+              `<span class="env-bar-val">${fmt(cnt)} · ${pct.toFixed(1)}%</span>` +
+              "</div>"
+            );
+          }).join("") +
+          "</div>"
+        : `<p class="text-xs text-muted">${esc(t("devices.envEmpty"))}</p>`) +
+      "</div>"
+    );
+  }
+
+  function openDeviceDetailsModal(deviceId) {
+    const d = state.devices.find((x) => x.device_id === deviceId);
+    if (!d) return;
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ") || "—";
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ") || "—";
+    const meta = d.env_meta && Object.keys(d.env_meta).length ? JSON.stringify(d.env_meta, null, 2) : "";
+    UI.openModal({
+      title: t("devices.detailTitle"),
+      wide: true,
+      bodyHtml:
+        '<div class="inset-box kv-list">' +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.device"))}</span><span class="mono">${esc(d.device_id)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.user"))}</span><span class="mono">${esc(d.user_id || t("common.anonymous"))}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.platform"))}</span><span>${esc(d.platform)} · <span class="mono">${esc(d.vendor || "none")}</span></span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailOs"))}</span><span>${esc(os)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailBrowser"))}</span><span>${esc(br)}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailModel"))}</span><span>${esc(d.device_model || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailAppVer"))}</span><span class="mono">${esc(d.app_version || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailSdkVer"))}</span><span class="mono">${esc(d.sdk_version || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("common.locale"))}</span><span class="mono">${esc(d.locale || "—")}</span></div>` +
+        `<div class="cred-kv"><span class="cred-kv-label">${esc(t("devices.detailTimezone"))}</span><span class="mono">${esc(d.timezone || "—")}</span></div>` +
+        "</div>" +
+        (d.user_agent
+          ? `<div class="mt-3"><div class="row-between mb-1"><span class="field-label">${esc(t("devices.detailUserAgent"))}</span><button type="button" id="m-cp-ua" class="shadcn-btn-ghost btn-xs">${esc(t("common.copy"))}</button></div><pre class="code-block code-block-soft">${esc(d.user_agent)}</pre></div>`
+          : "") +
+        (meta
+          ? `<div class="mt-3"><span class="field-label">${esc(t("devices.detailEnvMeta"))}</span><pre class="code-block code-block-soft">${esc(meta)}</pre></div>`
+          : ""),
+      footerHtml: `<button type="button" id="m-ok" class="shadcn-btn-primary btn-xs">${esc(t("common.close"))}</button>`,
+      onMount: () => {
+        const cp = document.getElementById("m-cp-ua");
+        if (cp) cp.addEventListener("click", () => UI.copyText(d.user_agent, t("devices.uaCopied")));
+        document.getElementById("m-ok").addEventListener("click", UI.closeModal);
+      },
+    });
+  }
+
   function renderDeviceRows() {
     const q = state.deviceSearch.toLowerCase();
     const hasFilter = Boolean(q) || state.devicePlatformFilter !== "All";
     const filtered = state.devices.filter((d) => {
-      const mQ = !q || d.device_id.toLowerCase().includes(q) || (d.user_id || "").toLowerCase().includes(q) || (d.push_token || "").toLowerCase().includes(q);
+      const mQ =
+        !q ||
+        d.device_id.toLowerCase().includes(q) ||
+        (d.user_id || "").toLowerCase().includes(q) ||
+        (d.push_token || "").toLowerCase().includes(q) ||
+        (d.os_name || "").toLowerCase().includes(q) ||
+        (d.os_version || "").toLowerCase().includes(q) ||
+        (d.browser_name || "").toLowerCase().includes(q) ||
+        (d.device_model || "").toLowerCase().includes(q) ||
+        (d.app_version || "").toLowerCase().includes(q) ||
+        (d.sdk_version || "").toLowerCase().includes(q) ||
+        (d.user_agent || "").toLowerCase().includes(q);
       const mP = state.devicePlatformFilter === "All" || d.platform === state.devicePlatformFilter;
       return mQ && mP;
     });
     if (!filtered.length) {
       if (state.devices.length > 0 && hasFilter) {
-        return `<tr><td colspan="5" class="td-empty">${UI.renderEmptyState({
+        return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
           title: t("common.noResults"),
           description: t("common.noResultsDesc"),
           actionLabel: t("common.clearFilters"),
           actionId: "btn-clear-dev-filters",
         })}</td></tr>`;
       }
-      return `<tr><td colspan="5" class="td-empty">${UI.renderEmptyState({
+      return `<tr><td colspan="6" class="td-empty">${UI.renderEmptyState({
         title: t("portal.devices.empty"),
         description: t("portal.devices.emptyDesc"),
         actionLabel: canOperate() ? t("portal.devices.registerBtn") : "",
@@ -536,9 +647,10 @@
       })}</td></tr>`;
     }
     return filtered.map((d) => (
-      "<tr>" +
+      `<tr class="row-clickable" tabindex="0" data-inspect-dev="${esc(d.device_id)}">` +
       `<td><div class="mono font-medium">${esc(d.device_id)}</div><div class="text-11 text-muted">${esc(d.user_id || t("common.anonymous"))}</div></td>` +
       `<td><div>${esc(d.platform)} · <span class="mono text-11">${esc(d.vendor || t("common.none"))}</span></div><div class="mono text-11 text-muted truncate max-cell-tok">${esc(d.push_token || t("common.wsOnly"))}</div></td>` +
+      `<td><div>${esc(formatDeviceEnvPrimary(d))}</div><div class="text-11 text-muted mono truncate max-cell-tok">${esc(formatDeviceEnvSub(d) || "—")}</div></td>` +
       `<td><div class="row-wrap">${(d.tags || []).map((tg) => `<span class="badge badge-outline">${esc(tg)}</span>`).join("") || '<span class="text-muted">—</span>'}</div></td>` +
       `<td>${UI.statusBadge(d.status === 1 ? "Active" : "Disabled")}</td>` +
       '<td class="text-right whitespace-nowrap">' +
@@ -561,13 +673,14 @@
       renderErrorIfAny() +
       (state.showSkeleton
         ? UI.renderSkeleton("skeleton-h-table")
-        : '<div class="shadcn-card">' +
+        : renderDeviceAnalyticsCard() +
+          '<div class="shadcn-card">' +
           '<div class="table-toolbar">' +
           `<input id="inp-dev-search" type="search" class="shadcn-input input-max-xs mono" aria-label="${esc(t("portal.devices.searchPlaceholder"))}" value="${esc(state.deviceSearch)}" placeholder="${esc(t("portal.devices.searchPlaceholder"))}" />` +
           `<select id="sel-dev-plat" class="shadcn-select shadcn-select-auto" aria-label="${esc(t("common.platform"))}">` +
           ["All", "ios", "android", "web"].map((p) => `<option value="${p}" ${state.devicePlatformFilter === p ? "selected" : ""}>${esc(p === "All" ? t("common.allPlatforms") : p)}</option>`).join("") +
           "</select></div>" +
-          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`)
+          `<div class="table-wrap"><table><thead><tr><th>${esc(t("portal.devices.colDeviceUser"))}</th><th>${esc(t("portal.devices.colPlatformVendor"))}</th><th>${esc(t("devices.colEnv"))}</th><th>${esc(t("common.tags"))}</th><th>${esc(t("common.status"))}</th><th class="text-right">${esc(t("common.actions"))}</th></tr></thead><tbody id="devices-tbody">${renderDeviceRows()}</tbody></table></div></div>`)
     );
   }
 
@@ -1145,14 +1258,16 @@
       state.devicePlatformFilter = "All";
       renderViewContent();
     });
+    UI.bindClickableRows(document, "tr[data-inspect-dev]", (row) => openDeviceDetailsModal(row.getAttribute("data-inspect-dev")));
     document.querySelectorAll("[data-test-dev]").forEach((b) =>
-      b.addEventListener("click", () => openQuickTestModal(b.getAttribute("data-test-dev")))
+      b.addEventListener("click", (e) => { e.stopPropagation(); openQuickTestModal(b.getAttribute("data-test-dev")); })
     );
     document.querySelectorAll("[data-copy-dev]").forEach((b) =>
-      b.addEventListener("click", () => UI.copyText(b.getAttribute("data-copy-dev"), t("portal.devices.copiedToast")))
+      b.addEventListener("click", (e) => { e.stopPropagation(); UI.copyText(b.getAttribute("data-copy-dev"), t("portal.devices.copiedToast")); })
     );
     document.querySelectorAll("[data-del-dev]").forEach((b) =>
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
         const id = b.getAttribute("data-del-dev");
         UI.confirm({
           title: t("confirm.deleteDeviceTitle", { id }),
@@ -1400,6 +1515,12 @@
     }
 
     if (state.activeView === "devices") {
+      document.querySelectorAll("[data-dev-dim]").forEach((b) =>
+        b.addEventListener("click", () => {
+          state.deviceAnalyticsDim = b.getAttribute("data-dev-dim");
+          renderViewContent();
+        })
+      );
       const ds = document.getElementById("inp-dev-search");
       if (ds) ds.addEventListener("input", (e) => {
         state.deviceSearch = e.target.value;

@@ -31,21 +31,23 @@ const (
 type Command byte
 
 const (
-	CmdAuthReq   Command = 0x01
-	CmdAuthResp  Command = 0x02
-	CmdPing      Command = 0x03
-	CmdPong      Command = 0x04
-	CmdPush      Command = 0x05
-	CmdPushAck   Command = 0x06
-	CmdSyncReq   Command = 0x07
-	CmdSyncResp  Command = 0x08
-	CmdSubReq    Command = 0x09
-	CmdSubResp   Command = 0x0A
-	CmdReconnect Command = 0x0B
-	CmdKick      Command = 0x0C
-	CmdRevoke    Command = 0x0D
-	CmdReceipt   Command = 0x0E
-	CmdError     Command = 0x0F
+	CmdAuthReq          Command = 0x01
+	CmdAuthResp         Command = 0x02
+	CmdPing             Command = 0x03
+	CmdPong             Command = 0x04
+	CmdPush             Command = 0x05
+	CmdPushAck          Command = 0x06
+	CmdSyncReq          Command = 0x07
+	CmdSyncResp         Command = 0x08
+	CmdSubReq           Command = 0x09
+	CmdSubResp          Command = 0x0A
+	CmdReconnect        Command = 0x0B
+	CmdKick             Command = 0x0C
+	CmdRevoke           Command = 0x0D
+	CmdReceipt          Command = 0x0E
+	CmdError            Command = 0x0F
+	CmdDeviceUpdateReq  Command = 0x10
+	CmdDeviceUpdateResp Command = 0x11
 )
 
 // QoS represents message delivery quality of service.
@@ -151,7 +153,7 @@ func releaseZstdDecoder(dec *zstd.Decoder) {
 
 // ValidCommand reports whether cmd is a known NeoPush v1 command code.
 func ValidCommand(cmd Command) bool {
-	return cmd >= CmdAuthReq && cmd <= CmdError
+	return cmd >= CmdAuthReq && cmd <= CmdDeviceUpdateResp
 }
 
 // PackFlags encodes Header flag fields into a single byte, rejecting invalid values.

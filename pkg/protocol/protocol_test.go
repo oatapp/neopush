@@ -350,8 +350,116 @@ func TestJSONSnowflakeIDsEncodedAsStringsAndAcceptBothForms(t *testing.T) {
 	if err := UnmarshalPayload(CodecProto, protoRaw, &fromProto); err != nil {
 		t.Fatalf("UnmarshalPayload proto AuthReq failed: %v", err)
 	}
-	if fromProto != fromNum {
+	if !reflect.DeepEqual(fromProto, fromNum) {
 		t.Fatalf("proto AuthReq roundtrip = %+v, want %+v", fromProto, fromNum)
+	}
+}
+
+func TestDeviceEnvAndUpdateCodecsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	if !ValidCommand(CmdDeviceUpdateReq) || !ValidCommand(CmdDeviceUpdateResp) {
+		t.Fatalf("expected 0x10 and 0x11 to be valid commands")
+	}
+	if ValidCommand(Command(0x12)) {
+		t.Fatalf("expected 0x12 to be invalid command")
+	}
+
+	sub := []byte(`{"endpoint":"https://push.example.com/sub","keys":{"p256dh":"pk","auth":"ak"}}`)
+	authReq := AuthReq{
+		AppID:          260123456789012349,
+		Token:          "jwt-tok",
+		DeviceID:       "web-1",
+		Platform:       "web",
+		LastInboxSeq:   7,
+		Locale:         "en-US",
+		Timezone:       "UTC",
+		AppVersion:     "2.0.0",
+		OSName:         "macOS",
+		OSVersion:      "15.2",
+		BrowserName:    "Chrome",
+		BrowserVersion: "131.0",
+		DeviceModel:    "Mac",
+		SDKVersion:     "web-1.1.0",
+		UserAgent:      "Mozilla/5.0",
+		EnvMeta:        map[string]string{"screen": "1440x900", "dpr": "2"},
+		Vendor:         "webpush",
+		PushToken:      "tok-123",
+		WebPushSub:     sub,
+	}
+	authResp := AuthResp{OK: true, ConnID: "gw-1-1", LatestInboxSeq: 9, HeartbeatSec: 30, VAPIDPublicKey: "BPubKey"}
+	dndStart, dndEnd := int16(1380), int16(420)
+	updReq := DeviceUpdateReq{
+		Platform:       "web",
+		Vendor:         "webpush",
+		PushToken:      "",
+		WebPushSub:     sub,
+		Locale:         "en-US",
+		Timezone:       "America/Los_Angeles",
+		AppVersion:     "2.0.1",
+		OSName:         "macOS",
+		OSVersion:      "15.2",
+		BrowserName:    "Chrome",
+		BrowserVersion: "131.0",
+		DeviceModel:    "Mac",
+		SDKVersion:     "web-1.1.0",
+		UserAgent:      "Mozilla/5.0",
+		EnvMeta:        map[string]string{"notification_permission": "granted"},
+		DNDStartMin:    &dndStart,
+		DNDEndMin:      &dndEnd,
+		ClearPushToken: false,
+		ClearDND:       true,
+	}
+	updResp := DeviceUpdateResp{OK: false, Error: "invalid vendor"}
+
+	for _, codec := range []Codec{CodecProto, CodecJSON} {
+		rawAR, err := MarshalPayload(codec, authReq)
+		if err != nil {
+			t.Fatalf("MarshalPayload AuthReq(%d): %v", codec, err)
+		}
+		var decAR AuthReq
+		if err := UnmarshalPayload(codec, rawAR, &decAR); err != nil {
+			t.Fatalf("UnmarshalPayload AuthReq(%d): %v", codec, err)
+		}
+		if !reflect.DeepEqual(decAR, authReq) {
+			t.Fatalf("AuthReq codec %d mismatch:\ngot  %+v\nwant %+v", codec, decAR, authReq)
+		}
+
+		rawAS, err := MarshalPayload(codec, authResp)
+		if err != nil {
+			t.Fatalf("MarshalPayload AuthResp(%d): %v", codec, err)
+		}
+		var decAS AuthResp
+		if err := UnmarshalPayload(codec, rawAS, &decAS); err != nil {
+			t.Fatalf("UnmarshalPayload AuthResp(%d): %v", codec, err)
+		}
+		if decAS != authResp {
+			t.Fatalf("AuthResp codec %d mismatch: got %+v want %+v", codec, decAS, authResp)
+		}
+
+		rawUR, err := MarshalPayload(codec, updReq)
+		if err != nil {
+			t.Fatalf("MarshalPayload DeviceUpdateReq(%d): %v", codec, err)
+		}
+		var decUR DeviceUpdateReq
+		if err := UnmarshalPayload(codec, rawUR, &decUR); err != nil {
+			t.Fatalf("UnmarshalPayload DeviceUpdateReq(%d): %v", codec, err)
+		}
+		if !reflect.DeepEqual(decUR, updReq) {
+			t.Fatalf("DeviceUpdateReq codec %d mismatch:\ngot  %+v\nwant %+v", codec, decUR, updReq)
+		}
+
+		rawUS, err := MarshalPayload(codec, updResp)
+		if err != nil {
+			t.Fatalf("MarshalPayload DeviceUpdateResp(%d): %v", codec, err)
+		}
+		var decUS DeviceUpdateResp
+		if err := UnmarshalPayload(codec, rawUS, &decUS); err != nil {
+			t.Fatalf("UnmarshalPayload DeviceUpdateResp(%d): %v", codec, err)
+		}
+		if decUS != updResp {
+			t.Fatalf("DeviceUpdateResp codec %d mismatch: got %+v want %+v", codec, decUS, updResp)
+		}
 	}
 }
 

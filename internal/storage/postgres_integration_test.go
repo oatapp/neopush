@@ -88,4 +88,20 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || touched.Vendor != "webpush" || len(touched.Tags) != 1 || touched.DNDStartMin == nil || *touched.DNDStartMin != sMin {
 		t.Fatalf("UpsertConnectedDevice clobbered existing fields: (%+v, %v)", touched, err)
 	}
+
+	// Verify environment telemetry, duplicate token deactivation, and GetDeviceAnalytics.
+	if _, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device: Device{
+			AppID: appID, DeviceID: "it-ws-1", Platform: "web",
+			OSName: "macOS", OSVersion: "15.2", BrowserName: "Chrome", BrowserVersion: "131.0",
+			SDKVersion: "web-1.1.0", UserAgent: "Mozilla/5.0",
+			EnvMeta: json.RawMessage(`{"screen":"1440x900"}`),
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConnectedDevice env failed: %v", err)
+	}
+	stats, err := st.GetDeviceAnalytics(ctx, appID)
+	if err != nil || stats.TotalActive < 1 || len(stats.ByBrowser) == 0 || stats.ByBrowser[0].Name != "Chrome" {
+		t.Fatalf("GetDeviceAnalytics = (%+v, %v)", stats, err)
+	}
 }

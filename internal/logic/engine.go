@@ -14,7 +14,9 @@ import (
 	"github.com/oatapp/neopush/internal/analytics"
 	"github.com/oatapp/neopush/internal/bus"
 	"github.com/oatapp/neopush/internal/config"
+	"github.com/oatapp/neopush/internal/deviceenv"
 	"github.com/oatapp/neopush/internal/dispatcher"
+	"github.com/oatapp/neopush/internal/gateway"
 	"github.com/oatapp/neopush/internal/router"
 	"github.com/oatapp/neopush/internal/storage"
 	"github.com/oatapp/neopush/pkg/protocol"
@@ -244,22 +246,63 @@ func (e *Engine) ResolveWebhookTarget(ctx context.Context, appID int64) (analyti
 	return analytics.WebhookTarget{URL: app.WebhookURL, Secret: secret}, true
 }
 
-// RegisterConnectedDevice auto-registers or touches a device discovered via an authenticated
-// WebSocket connection without overwriting existing vendor tokens, web_push_sub, tags, or DND settings.
-func (e *Engine) RegisterConnectedDevice(ctx context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error {
-	if deviceID == "" {
+// RegisterConnectedDevice auto-registers or updates a device discovered via an authenticated
+// WebSocket session, enriching and sanitizing environment metadata from User-Agent when needed.
+func (e *Engine) RegisterConnectedDevice(ctx context.Context, info gateway.ConnectedDeviceInfo) error {
+	if info.DeviceID == "" {
 		return nil
 	}
-	_, err := e.store.UpsertConnectedDevice(ctx, storage.Device{
-		AppID:      appID,
-		DeviceID:   deviceID,
-		UserID:     userID,
-		Platform:   platform,
-		Locale:     locale,
-		Timezone:   timezone,
-		AppVersion: appVersion,
+	env := deviceenv.EnrichAndSanitize(deviceenv.Info{
+		OSName:         info.OSName,
+		OSVersion:      info.OSVersion,
+		BrowserName:    info.BrowserName,
+		BrowserVersion: info.BrowserVersion,
+		DeviceModel:    info.DeviceModel,
+		SDKVersion:     info.SDKVersion,
+		UserAgent:      info.UserAgent,
+		EnvMeta:        info.EnvMeta,
+	})
+	_, err := e.store.UpdateConnectedDevice(ctx, storage.ConnectedDeviceUpdate{
+		Device: storage.Device{
+			AppID:          info.AppID,
+			DeviceID:       info.DeviceID,
+			UserID:         info.UserID,
+			Platform:       info.Platform,
+			Vendor:         info.Vendor,
+			PushToken:      info.PushToken,
+			WebPushSub:     info.WebPushSub,
+			Locale:         info.Locale,
+			Timezone:       info.Timezone,
+			AppVersion:     info.AppVersion,
+			OSName:         env.OSName,
+			OSVersion:      env.OSVersion,
+			BrowserName:    env.BrowserName,
+			BrowserVersion: env.BrowserVersion,
+			DeviceModel:    env.DeviceModel,
+			SDKVersion:     env.SDKVersion,
+			UserAgent:      env.UserAgent,
+			EnvMeta:        deviceenv.MarshalEnvMeta(env.EnvMeta),
+			DNDStartMin:    info.DNDStartMin,
+			DNDEndMin:      info.DNDEndMin,
+		},
+		ClearPushToken: info.ClearPushToken,
+		HasDND:         info.HasDND,
 	})
 	return err
+}
+
+// GetAppVAPIDPublicKey returns the app's configured Web Push VAPID public key (if any).
+// Private keys are never returned.
+func (e *Engine) GetAppVAPIDPublicKey(ctx context.Context, appID int64) (string, error) {
+	app, err := e.store.GetAppByID(ctx, appID)
+	if err != nil || app.Status != 1 {
+		return "", nil
+	}
+	creds := e.decryptVendorCreds(app)
+	if creds.WebPush == nil {
+		return "", nil
+	}
+	return creds.WebPush.VAPIDPublicKey, nil
 }
 
 // GetUserLatestInboxSeq returns the authoritative user inbox sequence cursor from user_seq.

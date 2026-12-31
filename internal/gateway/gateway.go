@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +25,38 @@ const (
 	maxFramesPerSecond = 60
 	maxFrameBurst      = 120
 	maxSyncedTracked   = 1000
+	maxPushTokenLen    = 512
+	maxWebPushSubBytes = 4096
 )
+
+var validVendorRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
+// ConnectedDeviceInfo carries device, push channel, and environment metadata reported over an
+// authenticated WebSocket session. AppID, UserID, and DeviceID are always server-authoritative.
+type ConnectedDeviceInfo struct {
+	AppID          int64
+	UserID         string
+	DeviceID       string
+	Platform       string
+	Vendor         string
+	PushToken      string
+	WebPushSub     json.RawMessage
+	ClearPushToken bool
+	Locale         string
+	Timezone       string
+	AppVersion     string
+	OSName         string
+	OSVersion      string
+	BrowserName    string
+	BrowserVersion string
+	DeviceModel    string
+	SDKVersion     string
+	UserAgent      string
+	EnvMeta        map[string]string
+	DNDStartMin    *int16
+	DNDEndMin      *int16
+	HasDND         bool
+}
 
 type multiSecretBackend interface {
 	GetAppSecrets(ctx context.Context, appID int64) ([][]byte, error)
@@ -40,7 +72,8 @@ type fallbackJob struct {
 // Backend is the consumer-side interface gateway uses to interact with logic/analytics without touching PostgreSQL.
 type Backend interface {
 	GetAppSecret(ctx context.Context, appID int64) ([]byte, error)
-	RegisterConnectedDevice(ctx context.Context, appID int64, userID, deviceID, platform, locale, timezone, appVersion string) error
+	RegisterConnectedDevice(ctx context.Context, info ConnectedDeviceInfo) error
+	GetAppVAPIDPublicKey(ctx context.Context, appID int64) (string, error)
 	GetUserLatestInboxSeq(ctx context.Context, appID int64, userID string) (int64, error)
 	SyncUserInbox(ctx context.Context, appID int64, userID, deviceID string, afterSeq int64, limit int) ([]protocol.PushMessage, bool, int64, error)
 	SubscribeTopics(ctx context.Context, appID int64, userID string, topics []string) error
@@ -133,12 +166,13 @@ type inflightEntry struct {
 
 // ClientConn represents a single authenticated WebSocket client connection.
 type ClientConn struct {
-	ConnID   string
-	AppID    int64
-	UserID   string
-	DeviceID string
-	Platform string
-	Codec    protocol.Codec
+	ConnID    string
+	AppID     int64
+	UserID    string
+	DeviceID  string
+	Platform  string
+	UserAgent string
+	Codec     protocol.Codec
 
 	ws           *websocket.Conn
 	sendCh       chan []byte
@@ -557,10 +591,48 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	g.wg.Add(1)
 	defer g.wg.Done()
-	g.handleConnection(r.Context(), wsConn, releasePendingAuth)
+	g.handleConnection(r.Context(), wsConn, r.UserAgent(), releasePendingAuth)
 }
 
-func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn, releasePendingAuth func()) {
+func validatePushChannel(vendor, pushToken string, webPushSub json.RawMessage, clearPushToken bool) error {
+	if clearPushToken {
+		return nil
+	}
+	if len(pushToken) > maxPushTokenLen {
+		return errors.New("push_token exceeds 512 bytes")
+	}
+	if vendor == "" {
+		return nil
+	}
+	if !validVendorRe.MatchString(vendor) {
+		return errors.New("invalid vendor identifier")
+	}
+	if vendor == "none" {
+		return nil
+	}
+	if vendor == "webpush" {
+		if len(webPushSub) == 0 || len(webPushSub) > maxWebPushSubBytes {
+			return errors.New("web_push_sub must be a valid JSON object <= 4096 bytes")
+		}
+		var sub struct {
+			Endpoint string `json:"endpoint"`
+			Keys     struct {
+				P256dh string `json:"p256dh"`
+				Auth   string `json:"auth"`
+			} `json:"keys"`
+		}
+		if err := json.Unmarshal(webPushSub, &sub); err != nil || sub.Endpoint == "" || sub.Keys.P256dh == "" || sub.Keys.Auth == "" {
+			return errors.New("web_push_sub requires endpoint, keys.p256dh, and keys.auth")
+		}
+		return nil
+	}
+	if pushToken == "" {
+		return errors.New("push_token is required for non-webpush vendor")
+	}
+	return nil
+}
+
+func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.Conn, httpUserAgent string, releasePendingAuth func()) {
 	connCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
@@ -611,18 +683,23 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 	releasePendingAuth()
 
 	connID := fmt.Sprintf("%s-%d", g.opts.GatewayID, g.connSeq.Add(1))
+	ua := authReq.UserAgent
+	if ua == "" {
+		ua = httpUserAgent
+	}
 	cc := &ClientConn{
-		ConnID:   connID,
-		AppID:    claims.AppID,
-		UserID:   claims.UserID,
-		DeviceID: authReq.DeviceID,
-		Platform: authReq.Platform,
-		Codec:    frame.Header.Codec,
-		ws:       wsConn,
-		sendCh:   make(chan []byte, 256),
-		closed:   make(chan struct{}),
-		inflight: make(map[int64]*inflightEntry),
-		synced:   make(map[int64]int64),
+		ConnID:    connID,
+		AppID:     claims.AppID,
+		UserID:    claims.UserID,
+		DeviceID:  authReq.DeviceID,
+		Platform:  authReq.Platform,
+		UserAgent: ua,
+		Codec:     frame.Header.Codec,
+		ws:        wsConn,
+		sendCh:    make(chan []byte, 256),
+		closed:    make(chan struct{}),
+		inflight:  make(map[int64]*inflightEntry),
+		synced:    make(map[int64]int64),
 	}
 	cc.touch()
 
@@ -662,7 +739,34 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		})
 	}
 
-	if err := g.backend.RegisterConnectedDevice(connCtx, cc.AppID, cc.UserID, cc.DeviceID, cc.Platform, authReq.Locale, authReq.Timezone, authReq.AppVersion); err != nil {
+	authVendor := authReq.Vendor
+	authPushToken := authReq.PushToken
+	authWebPushSub := authReq.WebPushSub
+	if err := validatePushChannel(authVendor, authPushToken, authWebPushSub, false); err != nil {
+		slog.WarnContext(connCtx, "ignoring invalid push channel metadata on AUTH_REQ",
+			"app_id", cc.AppID, "device_id", cc.DeviceID, "error", err)
+		authVendor, authPushToken, authWebPushSub = "", "", nil
+	}
+	if err := g.backend.RegisterConnectedDevice(connCtx, ConnectedDeviceInfo{
+		AppID:          cc.AppID,
+		UserID:         cc.UserID,
+		DeviceID:       cc.DeviceID,
+		Platform:       cc.Platform,
+		Vendor:         authVendor,
+		PushToken:      authPushToken,
+		WebPushSub:     authWebPushSub,
+		Locale:         authReq.Locale,
+		Timezone:       authReq.Timezone,
+		AppVersion:     authReq.AppVersion,
+		OSName:         authReq.OSName,
+		OSVersion:      authReq.OSVersion,
+		BrowserName:    authReq.BrowserName,
+		BrowserVersion: authReq.BrowserVersion,
+		DeviceModel:    authReq.DeviceModel,
+		SDKVersion:     authReq.SDKVersion,
+		UserAgent:      ua,
+		EnvMeta:        authReq.EnvMeta,
+	}); err != nil {
 		slog.WarnContext(connCtx, "auto-register connected device failed",
 			"app_id", cc.AppID, "user_id", cc.UserID, "device_id", cc.DeviceID, "error", err)
 	}
@@ -671,6 +775,7 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 	if cc.UserID != "" {
 		latestSeq, _ = g.backend.GetUserLatestInboxSeq(connCtx, cc.AppID, cc.UserID)
 	}
+	vapidPubKey, _ := g.backend.GetAppVAPIDPublicKey(connCtx, cc.AppID)
 
 	// Start dedicated writer goroutine so concurrent sends never race on websocket.Write.
 	var writerWG sync.WaitGroup
@@ -683,6 +788,7 @@ func (g *Gateway) handleConnection(parentCtx context.Context, wsConn *websocket.
 		ConnID:         cc.ConnID,
 		LatestInboxSeq: latestSeq,
 		HeartbeatSec:   int32(g.opts.HeartbeatInterval.Seconds()),
+		VAPIDPublicKey: vapidPubKey,
 	})
 
 	// Step 2: Main read loop.
@@ -864,6 +970,75 @@ func (g *Gateway) dispatchFrame(ctx context.Context, cc *ClientConn, frame proto
 			return
 		}
 		g.backend.RecordReceipt(ctx, cc.AppID, cc.UserID, cc.DeviceID, report)
+
+	case protocol.CmdDeviceUpdateReq:
+		var req protocol.DeviceUpdateReq
+		if err := protocol.UnmarshalPayload(frame.Header.Codec, frame.Body, &req); err != nil {
+			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "invalid device_update_req"})
+			return
+		}
+		if req.Platform != "" && req.Platform != "web" && req.Platform != "ios" && req.Platform != "android" {
+			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "platform must be web, ios, or android"})
+			return
+		}
+		if err := validatePushChannel(req.Vendor, req.PushToken, req.WebPushSub, req.ClearPushToken); err != nil {
+			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: err.Error()})
+			return
+		}
+		hasDND := false
+		var dndStart, dndEnd *int16
+		if req.ClearDND {
+			hasDND = true
+		} else if req.DNDStartMin != nil || req.DNDEndMin != nil {
+			if req.DNDStartMin == nil || req.DNDEndMin == nil {
+				_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "both dnd_start_min and dnd_end_min are required"})
+				return
+			}
+			if *req.DNDStartMin < 0 || *req.DNDStartMin > 1439 || *req.DNDEndMin < 0 || *req.DNDEndMin > 1439 {
+				_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "dnd minutes must be in [0, 1439]"})
+				return
+			}
+			hasDND = true
+			dndStart = req.DNDStartMin
+			dndEnd = req.DNDEndMin
+		}
+		ua := req.UserAgent
+		if ua == "" {
+			ua = cc.UserAgent
+		}
+		platform := req.Platform
+		if platform == "" {
+			platform = cc.Platform
+		}
+		if err := g.backend.RegisterConnectedDevice(ctx, ConnectedDeviceInfo{
+			AppID:          cc.AppID,
+			UserID:         cc.UserID,
+			DeviceID:       cc.DeviceID,
+			Platform:       platform,
+			Vendor:         req.Vendor,
+			PushToken:      req.PushToken,
+			WebPushSub:     req.WebPushSub,
+			ClearPushToken: req.ClearPushToken,
+			Locale:         req.Locale,
+			Timezone:       req.Timezone,
+			AppVersion:     req.AppVersion,
+			OSName:         req.OSName,
+			OSVersion:      req.OSVersion,
+			BrowserName:    req.BrowserName,
+			BrowserVersion: req.BrowserVersion,
+			DeviceModel:    req.DeviceModel,
+			SDKVersion:     req.SDKVersion,
+			UserAgent:      ua,
+			EnvMeta:        req.EnvMeta,
+			DNDStartMin:    dndStart,
+			DNDEndMin:      dndEnd,
+			HasDND:         hasDND,
+		}); err != nil {
+			slog.WarnContext(ctx, "device_update_req backend failed", "app_id", cc.AppID, "device_id", cc.DeviceID, "error", err)
+			_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: false, Error: "update failed"})
+			return
+		}
+		_ = cc.sendFrame(protocol.CmdDeviceUpdateResp, protocol.QoS0, false, frame.Header.SeqID, protocol.DeviceUpdateResp{OK: true})
 
 	default:
 		_ = cc.sendFrame(protocol.CmdError, protocol.QoS0, false, cc.nextSeq(), protocol.ErrorFrame{Code: 400, Message: "unsupported command", RefSeqID: frame.Header.SeqID})

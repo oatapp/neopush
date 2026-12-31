@@ -19,6 +19,7 @@ import (
 	"github.com/oatapp/neopush/internal/authn"
 	"github.com/oatapp/neopush/internal/authz"
 	"github.com/oatapp/neopush/internal/config"
+	"github.com/oatapp/neopush/internal/deviceenv"
 	"github.com/oatapp/neopush/internal/logic"
 	"github.com/oatapp/neopush/internal/netguard"
 	"github.com/oatapp/neopush/internal/storage"
@@ -110,6 +111,7 @@ func (s *Service) registerRoutes() {
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/push", s.requireTenantRole(authz.RoleOperator, s.handleSubmitPush))
 	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/overview", s.requireTenantRole(authz.RoleViewer, s.handleAppOverview))
 	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices", s.requireTenantRole(authz.RoleViewer, s.handleListDevices))
+	s.mux.HandleFunc("GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices/analytics", s.requireTenantRole(authz.RoleViewer, s.handleDeviceAnalytics))
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices", s.requireTenantRole(authz.RoleOperator, s.handleRegisterDevice))
 	s.mux.HandleFunc("DELETE /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices/{device_id}", s.requireTenantRole(authz.RoleOperator, s.handleDeleteDevice))
 	s.mux.HandleFunc("POST /portal/v1/tenants/{tenant_id}/apps/{app_id}/topics/subscribe", s.requireTenantRole(authz.RoleOperator, s.handleSubscribeTopics))
@@ -675,23 +677,31 @@ func (s *Service) handleListTasks(w http.ResponseWriter, r *http.Request) {
 
 func toPortalDeviceMap(d storage.Device) map[string]any {
 	return map[string]any{
-		"app_id":         strconv.FormatInt(d.AppID, 10),
-		"device_id":      d.DeviceID,
-		"user_id":        d.UserID,
-		"platform":       d.Platform,
-		"vendor":         d.Vendor,
-		"push_token":     d.PushToken,
-		"web_push_sub":   d.WebPushSub,
-		"tags":           d.Tags,
-		"locale":         d.Locale,
-		"timezone":       d.Timezone,
-		"app_version":    d.AppVersion,
-		"dnd_start_min":  d.DNDStartMin,
-		"dnd_end_min":    d.DNDEndMin,
-		"status":         d.Status,
-		"last_active_at": d.LastActiveAt,
-		"created_at":     d.CreatedAt,
-		"updated_at":     d.UpdatedAt,
+		"app_id":          strconv.FormatInt(d.AppID, 10),
+		"device_id":       d.DeviceID,
+		"user_id":         d.UserID,
+		"platform":        d.Platform,
+		"vendor":          d.Vendor,
+		"push_token":      d.PushToken,
+		"web_push_sub":    d.WebPushSub,
+		"tags":            d.Tags,
+		"locale":          d.Locale,
+		"timezone":        d.Timezone,
+		"app_version":     d.AppVersion,
+		"os_name":         d.OSName,
+		"os_version":      d.OSVersion,
+		"browser_name":    d.BrowserName,
+		"browser_version": d.BrowserVersion,
+		"device_model":    d.DeviceModel,
+		"sdk_version":     d.SDKVersion,
+		"user_agent":      d.UserAgent,
+		"env_meta":        d.EnvMeta,
+		"dnd_start_min":   d.DNDStartMin,
+		"dnd_end_min":     d.DNDEndMin,
+		"status":          d.Status,
+		"last_active_at":  d.LastActiveAt,
+		"created_at":      d.CreatedAt,
+		"updated_at":      d.UpdatedAt,
 	}
 }
 
@@ -784,6 +794,20 @@ func (s *Service) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
 }
 
+func (s *Service) handleDeviceAnalytics(w http.ResponseWriter, r *http.Request) {
+	_, app, code, msg := s.resolveOwnedApp(r.Context(), r)
+	if code != 0 {
+		writeJSONError(w, code, msg)
+		return
+	}
+	stats, err := s.store.GetDeviceAnalytics(r.Context(), app.AppID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
 func (s *Service) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	p, _ := authz.TenantFromContext(r.Context())
 	tenantID, app, code, msg := s.resolveOwnedApp(r.Context(), r)
@@ -792,18 +816,26 @@ func (s *Service) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		DeviceID    string          `json:"device_id"`
-		UserID      string          `json:"user_id,omitempty"`
-		Platform    string          `json:"platform"`
-		Vendor      string          `json:"vendor,omitempty"`
-		PushToken   string          `json:"push_token,omitempty"`
-		WebPushSub  json.RawMessage `json:"web_push_sub,omitempty"`
-		Tags        []string        `json:"tags,omitempty"`
-		Locale      string          `json:"locale,omitempty"`
-		Timezone    string          `json:"timezone,omitempty"`
-		AppVersion  string          `json:"app_version,omitempty"`
-		DNDStartMin *int16          `json:"dnd_start_min,omitempty"`
-		DNDEndMin   *int16          `json:"dnd_end_min,omitempty"`
+		DeviceID       string            `json:"device_id"`
+		UserID         string            `json:"user_id,omitempty"`
+		Platform       string            `json:"platform"`
+		Vendor         string            `json:"vendor,omitempty"`
+		PushToken      string            `json:"push_token,omitempty"`
+		WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
+		Tags           []string          `json:"tags,omitempty"`
+		Locale         string            `json:"locale,omitempty"`
+		Timezone       string            `json:"timezone,omitempty"`
+		AppVersion     string            `json:"app_version,omitempty"`
+		OSName         string            `json:"os_name,omitempty"`
+		OSVersion      string            `json:"os_version,omitempty"`
+		BrowserName    string            `json:"browser_name,omitempty"`
+		BrowserVersion string            `json:"browser_version,omitempty"`
+		DeviceModel    string            `json:"device_model,omitempty"`
+		SDKVersion     string            `json:"sdk_version,omitempty"`
+		UserAgent      string            `json:"user_agent,omitempty"`
+		EnvMeta        map[string]string `json:"env_meta,omitempty"`
+		DNDStartMin    *int16            `json:"dnd_start_min,omitempty"`
+		DNDEndMin      *int16            `json:"dnd_end_min,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
@@ -817,20 +849,38 @@ func (s *Service) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "platform must be web, ios, or android")
 		return
 	}
+	env := deviceenv.EnrichAndSanitize(deviceenv.Info{
+		OSName:         req.OSName,
+		OSVersion:      req.OSVersion,
+		BrowserName:    req.BrowserName,
+		BrowserVersion: req.BrowserVersion,
+		DeviceModel:    req.DeviceModel,
+		SDKVersion:     req.SDKVersion,
+		UserAgent:      req.UserAgent,
+		EnvMeta:        req.EnvMeta,
+	})
 	dev, err := s.store.RegisterDevice(r.Context(), storage.Device{
-		AppID:       app.AppID,
-		DeviceID:    req.DeviceID,
-		UserID:      req.UserID,
-		Platform:    req.Platform,
-		Vendor:      req.Vendor,
-		PushToken:   req.PushToken,
-		WebPushSub:  req.WebPushSub,
-		Tags:        req.Tags,
-		Locale:      req.Locale,
-		Timezone:    req.Timezone,
-		AppVersion:  req.AppVersion,
-		DNDStartMin: req.DNDStartMin,
-		DNDEndMin:   req.DNDEndMin,
+		AppID:          app.AppID,
+		DeviceID:       req.DeviceID,
+		UserID:         req.UserID,
+		Platform:       req.Platform,
+		Vendor:         req.Vendor,
+		PushToken:      req.PushToken,
+		WebPushSub:     req.WebPushSub,
+		Tags:           req.Tags,
+		Locale:         req.Locale,
+		Timezone:       req.Timezone,
+		AppVersion:     req.AppVersion,
+		OSName:         env.OSName,
+		OSVersion:      env.OSVersion,
+		BrowserName:    env.BrowserName,
+		BrowserVersion: env.BrowserVersion,
+		DeviceModel:    env.DeviceModel,
+		SDKVersion:     env.SDKVersion,
+		UserAgent:      env.UserAgent,
+		EnvMeta:        deviceenv.MarshalEnvMeta(env.EnvMeta),
+		DNDStartMin:    req.DNDStartMin,
+		DNDEndMin:      req.DNDEndMin,
 	})
 	if err != nil {
 		s.writeError(w, r, err)

@@ -372,4 +372,29 @@ func TestWebSocketConnectAutoRegistersDeviceInStore(t *testing.T) {
 	if len(devs) != 1 || devs[0].DeviceID != "web-auto-dev" || devs[0].UserID != "u-auto" || devs[0].Platform != "web" || devs[0].Vendor != "none" || devs[0].Locale != "en-US" || devs[0].Timezone != "Asia/Shanghai" {
 		t.Fatalf("expected auto-registered device in store, got %+v", devs)
 	}
+
+	// Verify RegisterConnectedDevice enriches env from UA and GetAppVAPIDPublicKey only returns public key.
+	vendorEnc, _ := ring.Encrypt([]byte(`{"webpush":{"subject":"mailto:ops@example.com","vapid_public_key":"BPUB_123","vapid_private_key":"BPRIV_SECRET"}}`))
+	if err := st.UpdateAppVendorConfigs(ctx, 1, vendorEnc); err != nil {
+		t.Fatalf("UpdateAppVendorConfigs: %v", err)
+	}
+	pubKey, err := engine.GetAppVAPIDPublicKey(ctx, 1)
+	if err != nil || pubKey != "BPUB_123" {
+		t.Fatalf("GetAppVAPIDPublicKey = (%q, %v), want BPUB_123", pubKey, err)
+	}
+	if err := engine.RegisterConnectedDevice(ctx, gateway.ConnectedDeviceInfo{
+		AppID:      1,
+		UserID:     "u-auto",
+		DeviceID:   "web-auto-dev",
+		Platform:   "web",
+		SDKVersion: "web-1.1.0",
+		UserAgent:  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+		EnvMeta:    map[string]string{"screen": "1440x900"},
+	}); err != nil {
+		t.Fatalf("RegisterConnectedDevice enrich: %v", err)
+	}
+	enriched, err := st.GetDevice(ctx, 1, "web-auto-dev")
+	if err != nil || enriched.OSName != "macOS" || enriched.BrowserName != "Chrome" || enriched.SDKVersion != "web-1.1.0" {
+		t.Fatalf("expected UA-enriched device, got (%+v, %v)", enriched, err)
+	}
 }

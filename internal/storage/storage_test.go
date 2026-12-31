@@ -161,12 +161,12 @@ func TestEmbeddedMigrationsDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEmbeddedMigrations failed: %v", err)
 	}
-	if len(migs) < 2 || migs[0].Version != 1 || migs[1].Version != 2 {
+	if len(migs) < 3 || migs[0].Version != 1 || migs[1].Version != 2 || migs[2].Version != 3 {
 		t.Fatalf("unexpected embedded migrations: %+v", migs)
 	}
 	want, err := ExpectedSchemaVersion()
-	if err != nil || want != 2 {
-		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (2, nil)", want, err)
+	if err != nil || want != 3 {
+		t.Fatalf("ExpectedSchemaVersion = (%d, %v), want (3, nil)", want, err)
 	}
 }
 
@@ -251,5 +251,103 @@ func TestMemoryStoreUpsertConnectedDevicePreservesMetadata(t *testing.T) {
 	}
 	if reactivated.Status != 1 || reactivated.Vendor != "none" || reactivated.PushToken != "" {
 		t.Fatalf("expected reactivated device with cleared stale token, got %+v", reactivated)
+	}
+}
+
+func TestMemoryStoreUpdateConnectedDeviceAndAnalytics(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := NewMemoryStore()
+
+	// Seed device holding an APNs token that will be rotated to a new device_id.
+	if _, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device: Device{
+			AppID: 1, DeviceID: "ios-old", UserID: "u1", Platform: "ios",
+			Vendor: "apns", PushToken: "tok-shared",
+			OSName: "iOS", OSVersion: "17.5", DeviceModel: "iPhone15,2",
+			SDKVersion: "ios-1.1.0", AppVersion: "1.0.0",
+			EnvMeta: json.RawMessage(`{"a":"1","b":"2"}`),
+		},
+	}); err != nil {
+		t.Fatalf("seed ios-old failed: %v", err)
+	}
+
+	// New device takes over tok-shared -> ios-old must be deactivated.
+	sMin, eMin := int16(1380), int16(420)
+	if _, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device: Device{
+			AppID: 1, DeviceID: "ios-new", UserID: "u1", Platform: "ios",
+			Vendor: "apns", PushToken: "tok-shared",
+			OSName: "iOS", OSVersion: "18.2", DeviceModel: "iPhone16,2",
+			SDKVersion: "ios-1.1.0", AppVersion: "1.1.0",
+			Locale: "en-US", Timezone: "America/New_York",
+			DNDStartMin: &sMin, DNDEndMin: &eMin,
+			EnvMeta: json.RawMessage(`{"b":"20","c":"3"}`),
+		},
+		HasDND: true,
+	}); err != nil {
+		t.Fatalf("seed ios-new failed: %v", err)
+	}
+
+	oldDev, err := st.GetDevice(ctx, 1, "ios-old")
+	if err != nil || oldDev.Status != 0 || oldDev.PushToken != "" {
+		t.Fatalf("expected ios-old deactivated on duplicate token, got (%+v, %v)", oldDev, err)
+	}
+
+	// Partial env update merges EnvMeta and preserves OS/model/token/DND.
+	merged, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device: Device{
+			AppID: 1, DeviceID: "ios-new",
+			EnvMeta: json.RawMessage(`{"d":"4"}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("partial merge failed: %v", err)
+	}
+	if merged.OSName != "iOS" || merged.OSVersion != "18.2" || merged.Vendor != "apns" || merged.PushToken != "tok-shared" {
+		t.Fatalf("partial update clobbered fields: %+v", merged)
+	}
+	if merged.DNDStartMin == nil || *merged.DNDStartMin != sMin {
+		t.Fatalf("partial update clobbered DND: %+v", merged)
+	}
+	var meta map[string]string
+	if err := json.Unmarshal(merged.EnvMeta, &meta); err != nil || meta["b"] != "20" || meta["d"] != "4" {
+		t.Fatalf("unexpected merged env_meta: %s (%v)", merged.EnvMeta, err)
+	}
+
+	// Add a web device with browser info.
+	if _, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device: Device{
+			AppID: 1, DeviceID: "web-1", UserID: "u2", Platform: "web",
+			Vendor: "webpush", WebPushSub: json.RawMessage(`{"endpoint":"https://p/1","keys":{"p256dh":"k","auth":"a"}}`),
+			OSName: "macOS", OSVersion: "15.2", BrowserName: "Chrome", BrowserVersion: "131.0",
+			SDKVersion: "web-1.1.0", AppVersion: "2.0.0", Locale: "en-US", Timezone: "UTC",
+		},
+	}); err != nil {
+		t.Fatalf("seed web-1 failed: %v", err)
+	}
+
+	stats, err := st.GetDeviceAnalytics(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetDeviceAnalytics failed: %v", err)
+	}
+	if stats.TotalActive != 2 {
+		t.Fatalf("TotalActive = %d, want 2", stats.TotalActive)
+	}
+	if len(stats.ByBrowser) != 1 || stats.ByBrowser[0].Name != "Chrome" || stats.ByBrowser[0].Count != 1 {
+		t.Fatalf("unexpected ByBrowser: %+v", stats.ByBrowser)
+	}
+	if len(stats.ByOS) != 2 {
+		t.Fatalf("unexpected ByOS: %+v", stats.ByOS)
+	}
+
+	// ClearPushToken & Clear DND.
+	cleared, err := st.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{
+		Device:         Device{AppID: 1, DeviceID: "ios-new"},
+		ClearPushToken: true,
+		HasDND:         true,
+	})
+	if err != nil || cleared.Vendor != "none" || cleared.PushToken != "" || cleared.DNDStartMin != nil || cleared.DNDEndMin != nil {
+		t.Fatalf("expected cleared token and DND, got (%+v, %v)", cleared, err)
 	}
 }

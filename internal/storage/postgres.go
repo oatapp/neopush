@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -208,33 +209,44 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 		}
 	}
 
+	dev.EnvMeta = normalizeEnvMetaJSON(dev.EnvMeta)
 	row := tx.QueryRow(ctx, `
 		INSERT INTO devices (
 			app_id, device_id, user_id, platform, vendor,
 			push_token, web_push_sub, tags, locale, timezone,
-			app_version, dnd_start_min, dnd_end_min, status, last_active_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,NOW())
+			app_version, os_name, os_version, browser_name, browser_version,
+			device_model, sdk_version, user_agent, env_meta,
+			dnd_start_min, dnd_end_min, status, last_active_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,1,NOW())
 		ON CONFLICT (app_id, device_id) DO UPDATE SET
-			user_id        = COALESCE(EXCLUDED.user_id, devices.user_id),
-			platform       = EXCLUDED.platform,
-			vendor         = EXCLUDED.vendor,
-			push_token     = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.push_token, devices.push_token) END,
-			web_push_sub   = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.web_push_sub, devices.web_push_sub) END,
-			tags           = CASE WHEN $14 THEN EXCLUDED.tags ELSE devices.tags END,
-			locale         = EXCLUDED.locale,
-			timezone       = EXCLUDED.timezone,
-			app_version    = COALESCE(EXCLUDED.app_version, devices.app_version),
-			dnd_start_min  = EXCLUDED.dnd_start_min,
-			dnd_end_min    = EXCLUDED.dnd_end_min,
-			status         = 1,
-			last_active_at = NOW(),
-			updated_at     = NOW()
-		RETURNING app_id, device_id, COALESCE(user_id,''), platform, vendor, COALESCE(push_token,''),
-		          web_push_sub, tags, locale, timezone, COALESCE(app_version,''), dnd_start_min, dnd_end_min,
-		          status, last_active_at, created_at, updated_at
+			user_id         = COALESCE(EXCLUDED.user_id, devices.user_id),
+			platform        = EXCLUDED.platform,
+			vendor          = EXCLUDED.vendor,
+			push_token      = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.push_token, devices.push_token) END,
+			web_push_sub    = CASE WHEN EXCLUDED.vendor = 'none' THEN NULL ELSE COALESCE(EXCLUDED.web_push_sub, devices.web_push_sub) END,
+			tags            = CASE WHEN $22 THEN EXCLUDED.tags ELSE devices.tags END,
+			locale          = EXCLUDED.locale,
+			timezone        = EXCLUDED.timezone,
+			app_version     = COALESCE(EXCLUDED.app_version, devices.app_version),
+			os_name         = CASE WHEN EXCLUDED.os_name <> '' THEN EXCLUDED.os_name ELSE devices.os_name END,
+			os_version      = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE devices.os_version END,
+			browser_name    = CASE WHEN EXCLUDED.browser_name <> '' THEN EXCLUDED.browser_name ELSE devices.browser_name END,
+			browser_version = CASE WHEN EXCLUDED.browser_version <> '' THEN EXCLUDED.browser_version ELSE devices.browser_version END,
+			device_model    = CASE WHEN EXCLUDED.device_model <> '' THEN EXCLUDED.device_model ELSE devices.device_model END,
+			sdk_version     = CASE WHEN EXCLUDED.sdk_version <> '' THEN EXCLUDED.sdk_version ELSE devices.sdk_version END,
+			user_agent      = CASE WHEN EXCLUDED.user_agent <> '' THEN EXCLUDED.user_agent ELSE devices.user_agent END,
+			env_meta        = CASE WHEN EXCLUDED.env_meta <> '{}'::JSONB THEN devices.env_meta || EXCLUDED.env_meta ELSE devices.env_meta END,
+			dnd_start_min   = EXCLUDED.dnd_start_min,
+			dnd_end_min     = EXCLUDED.dnd_end_min,
+			status          = 1,
+			last_active_at  = NOW(),
+			updated_at      = NOW()
+		RETURNING `+deviceSelectCols+`
 	`, dev.AppID, dev.DeviceID, nullString(dev.UserID), dev.Platform, dev.Vendor,
 		nullString(dev.PushToken), nullableJSON(dev.WebPushSub), dev.Tags, dev.Locale, dev.Timezone,
-		nullString(dev.AppVersion), dev.DNDStartMin, dev.DNDEndMin, tagsProvided)
+		nullString(dev.AppVersion), dev.OSName, dev.OSVersion, dev.BrowserName, dev.BrowserVersion,
+		dev.DeviceModel, dev.SDKVersion, dev.UserAgent, []byte(dev.EnvMeta),
+		dev.DNDStartMin, dev.DNDEndMin, tagsProvided)
 
 	out, err := scanDevice(row)
 	if err != nil {
@@ -249,36 +261,189 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, dev Device) (Device,
 // UpsertConnectedDevice inserts a new active device on WebSocket connect or refreshes connection
 // metadata on an existing device without overwriting vendor tokens, web_push_sub, tags, or DND settings.
 func (p *PostgresStore) UpsertConnectedDevice(ctx context.Context, dev Device) (Device, error) {
-	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(dev)
-	row := p.pool.QueryRow(ctx, `
+	return p.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{Device: dev})
+}
+
+// UpdateConnectedDevice upserts device metadata from an authenticated WebSocket session,
+// optionally updating or clearing offline push tokens (with duplicate deactivation) and DND.
+func (p *PostgresStore) UpdateConnectedDevice(ctx context.Context, upd ConnectedDeviceUpdate) (Device, error) {
+	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(upd.Device)
+	vendorProvided := !upd.ClearPushToken && norm.Vendor != "" && norm.Vendor != "none"
+	insertVendor := "none"
+	var insertToken string
+	var insertWebPushSub json.RawMessage
+	if vendorProvided {
+		insertVendor = norm.Vendor
+		insertToken = norm.PushToken
+		insertWebPushSub = norm.WebPushSub
+	}
+	var insertDNDStart, insertDNDEnd *int16
+	if upd.HasDND {
+		insertDNDStart = norm.DNDStartMin
+		insertDNDEnd = norm.DNDEndMin
+	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return Device{}, fmt.Errorf("storage: begin update connected device tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if vendorProvided && norm.PushToken != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE devices
+			SET status = 0, push_token = NULL, updated_at = NOW()
+			WHERE app_id = $1 AND vendor = $2 AND push_token = $3 AND device_id <> $4 AND status = 1
+		`, norm.AppID, norm.Vendor, norm.PushToken, norm.DeviceID); err != nil {
+			return Device{}, mapPGError(err)
+		}
+	}
+
+	row := tx.QueryRow(ctx, `
 		INSERT INTO devices (
 			app_id, device_id, user_id, platform, vendor,
-			tags, locale, timezone, app_version, status, last_active_at
-		) VALUES ($1, $2, $3, $4, 'none', '{}'::TEXT[], $5, $6, $7, 1, NOW())
+			push_token, web_push_sub, tags, locale, timezone, app_version,
+			os_name, os_version, browser_name, browser_version,
+			device_model, sdk_version, user_agent, env_meta,
+			dnd_start_min, dnd_end_min, status, last_active_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,'{}'::TEXT[],$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,1,NOW())
 		ON CONFLICT (app_id, device_id) DO UPDATE SET
-			user_id        = COALESCE(EXCLUDED.user_id, devices.user_id),
-			platform       = CASE WHEN $8 THEN EXCLUDED.platform ELSE devices.platform END,
-			vendor         = CASE WHEN devices.status = 0 THEN 'none' ELSE devices.vendor END,
-			push_token     = CASE WHEN devices.status = 0 THEN NULL ELSE devices.push_token END,
-			web_push_sub   = CASE WHEN devices.status = 0 THEN NULL ELSE devices.web_push_sub END,
-			locale         = CASE WHEN $9 THEN EXCLUDED.locale ELSE devices.locale END,
-			timezone       = CASE WHEN $10 THEN EXCLUDED.timezone ELSE devices.timezone END,
-			app_version    = COALESCE(EXCLUDED.app_version, devices.app_version),
-			status         = 1,
-			last_active_at = NOW(),
-			updated_at     = NOW()
-		RETURNING app_id, device_id, COALESCE(user_id,''), platform, vendor, COALESCE(push_token,''),
-		          web_push_sub, tags, locale, timezone, COALESCE(app_version,''), dnd_start_min, dnd_end_min,
-		          status, last_active_at, created_at, updated_at
-	`, norm.AppID, norm.DeviceID, nullString(norm.UserID), norm.Platform,
-		norm.Locale, norm.Timezone, nullString(norm.AppVersion),
-		platformProvided, localeProvided, timezoneProvided)
+			user_id         = COALESCE(EXCLUDED.user_id, devices.user_id),
+			platform        = CASE WHEN $21 THEN EXCLUDED.platform ELSE devices.platform END,
+			vendor          = CASE
+			                      WHEN $22 THEN 'none'
+			                      WHEN $23 THEN EXCLUDED.vendor
+			                      WHEN devices.status = 0 THEN 'none'
+			                      ELSE devices.vendor
+			                  END,
+			push_token      = CASE
+			                      WHEN $22 THEN NULL
+			                      WHEN $23 THEN EXCLUDED.push_token
+			                      WHEN devices.status = 0 THEN NULL
+			                      ELSE devices.push_token
+			                  END,
+			web_push_sub    = CASE
+			                      WHEN $22 THEN NULL
+			                      WHEN $23 THEN EXCLUDED.web_push_sub
+			                      WHEN devices.status = 0 THEN NULL
+			                      ELSE devices.web_push_sub
+			                  END,
+			locale          = CASE WHEN $24 THEN EXCLUDED.locale ELSE devices.locale END,
+			timezone        = CASE WHEN $25 THEN EXCLUDED.timezone ELSE devices.timezone END,
+			app_version     = COALESCE(EXCLUDED.app_version, devices.app_version),
+			os_name         = CASE WHEN EXCLUDED.os_name <> '' THEN EXCLUDED.os_name ELSE devices.os_name END,
+			os_version      = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE devices.os_version END,
+			browser_name    = CASE WHEN EXCLUDED.browser_name <> '' THEN EXCLUDED.browser_name ELSE devices.browser_name END,
+			browser_version = CASE WHEN EXCLUDED.browser_version <> '' THEN EXCLUDED.browser_version ELSE devices.browser_version END,
+			device_model    = CASE WHEN EXCLUDED.device_model <> '' THEN EXCLUDED.device_model ELSE devices.device_model END,
+			sdk_version     = CASE WHEN EXCLUDED.sdk_version <> '' THEN EXCLUDED.sdk_version ELSE devices.sdk_version END,
+			user_agent      = CASE WHEN EXCLUDED.user_agent <> '' THEN EXCLUDED.user_agent ELSE devices.user_agent END,
+			env_meta        = CASE WHEN EXCLUDED.env_meta <> '{}'::JSONB THEN devices.env_meta || EXCLUDED.env_meta ELSE devices.env_meta END,
+			dnd_start_min   = CASE WHEN $26 THEN EXCLUDED.dnd_start_min ELSE devices.dnd_start_min END,
+			dnd_end_min     = CASE WHEN $26 THEN EXCLUDED.dnd_end_min ELSE devices.dnd_end_min END,
+			status          = 1,
+			last_active_at  = NOW(),
+			updated_at      = NOW()
+		RETURNING `+deviceSelectCols+`
+	`, norm.AppID, norm.DeviceID, nullString(norm.UserID), norm.Platform, insertVendor,
+		nullString(insertToken), nullableJSON(insertWebPushSub), norm.Locale, norm.Timezone, nullString(norm.AppVersion),
+		norm.OSName, norm.OSVersion, norm.BrowserName, norm.BrowserVersion,
+		norm.DeviceModel, norm.SDKVersion, norm.UserAgent, []byte(norm.EnvMeta),
+		insertDNDStart, insertDNDEnd,
+		platformProvided, upd.ClearPushToken, vendorProvided, localeProvided, timezoneProvided, upd.HasDND)
 
 	out, err := scanDevice(row)
 	if err != nil {
 		return Device{}, mapPGError(err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return Device{}, fmt.Errorf("storage: commit update connected device tx: %w", err)
+	}
 	return out, nil
+}
+
+// GetDeviceAnalytics aggregates active devices across environment and channel dimensions in a single query.
+func (p *PostgresStore) GetDeviceAnalytics(ctx context.Context, appID int64) (DeviceAnalytics, error) {
+	rows, err := p.pool.Query(ctx, `
+		WITH active AS (
+			SELECT
+				platform,
+				vendor,
+				os_name,
+				btrim(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END) AS os_full,
+				browser_name,
+				COALESCE(app_version, '') AS app_version,
+				sdk_version,
+				locale,
+				timezone
+			FROM devices
+			WHERE app_id = $1 AND status = 1
+		),
+		counts AS (
+			SELECT 'total'::TEXT AS dim, ''::TEXT AS val, COUNT(*)::BIGINT AS cnt FROM active
+			UNION ALL SELECT 'platform', platform, COUNT(*) FROM active WHERE platform <> '' GROUP BY platform
+			UNION ALL SELECT 'os_name', os_name, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_name
+			UNION ALL SELECT 'os', os_full, COUNT(*) FROM active WHERE os_name <> '' GROUP BY os_full
+			UNION ALL SELECT 'browser', browser_name, COUNT(*) FROM active WHERE browser_name <> '' GROUP BY browser_name
+			UNION ALL SELECT 'vendor', vendor, COUNT(*) FROM active WHERE vendor <> '' GROUP BY vendor
+			UNION ALL SELECT 'app_version', app_version, COUNT(*) FROM active WHERE app_version <> '' GROUP BY app_version
+			UNION ALL SELECT 'sdk_version', sdk_version, COUNT(*) FROM active WHERE sdk_version <> '' GROUP BY sdk_version
+			UNION ALL SELECT 'locale', locale, COUNT(*) FROM active WHERE locale <> '' GROUP BY locale
+			UNION ALL SELECT 'timezone', timezone, COUNT(*) FROM active WHERE timezone <> '' GROUP BY timezone
+		),
+		ranked AS (
+			SELECT dim, val, cnt, ROW_NUMBER() OVER (PARTITION BY dim ORDER BY cnt DESC, val ASC) AS rn
+			FROM counts
+		)
+		SELECT dim, val, cnt FROM ranked WHERE rn <= 20 ORDER BY dim, rn
+	`, appID)
+	if err != nil {
+		return DeviceAnalytics{}, mapPGError(err)
+	}
+	defer rows.Close()
+
+	res := DeviceAnalytics{
+		ByPlatform: []DimCount{},
+		ByOSName:   []DimCount{},
+		ByOS:       []DimCount{},
+		ByBrowser:  []DimCount{},
+		ByVendor:   []DimCount{},
+		ByAppVer:   []DimCount{},
+		BySDKVer:   []DimCount{},
+		ByLocale:   []DimCount{},
+		ByTimezone: []DimCount{},
+	}
+	for rows.Next() {
+		var dim, val string
+		var cnt int64
+		if err := rows.Scan(&dim, &val, &cnt); err != nil {
+			return DeviceAnalytics{}, mapPGError(err)
+		}
+		item := DimCount{Name: val, Count: cnt}
+		switch dim {
+		case "total":
+			res.TotalActive = cnt
+		case "platform":
+			res.ByPlatform = append(res.ByPlatform, item)
+		case "os_name":
+			res.ByOSName = append(res.ByOSName, item)
+		case "os":
+			res.ByOS = append(res.ByOS, item)
+		case "browser":
+			res.ByBrowser = append(res.ByBrowser, item)
+		case "vendor":
+			res.ByVendor = append(res.ByVendor, item)
+		case "app_version":
+			res.ByAppVer = append(res.ByAppVer, item)
+		case "sdk_version":
+			res.BySDKVer = append(res.BySDKVer, item)
+		case "locale":
+			res.ByLocale = append(res.ByLocale, item)
+		case "timezone":
+			res.ByTimezone = append(res.ByTimezone, item)
+		}
+	}
+	return res, rows.Err()
 }
 
 func nullableJSON(raw []byte) any {
@@ -292,8 +457,10 @@ func scanDevice(row pgx.Row) (Device, error) {
 	var d Device
 	err := row.Scan(
 		&d.AppID, &d.DeviceID, &d.UserID, &d.Platform, &d.Vendor, &d.PushToken,
-		&d.WebPushSub, &d.Tags, &d.Locale, &d.Timezone, &d.AppVersion, &d.DNDStartMin, &d.DNDEndMin,
-		&d.Status, &d.LastActiveAt, &d.CreatedAt, &d.UpdatedAt,
+		&d.WebPushSub, &d.Tags, &d.Locale, &d.Timezone, &d.AppVersion,
+		&d.OSName, &d.OSVersion, &d.BrowserName, &d.BrowserVersion,
+		&d.DeviceModel, &d.SDKVersion, &d.UserAgent, &d.EnvMeta,
+		&d.DNDStartMin, &d.DNDEndMin, &d.Status, &d.LastActiveAt, &d.CreatedAt, &d.UpdatedAt,
 	)
 	return d, err
 }
@@ -313,8 +480,10 @@ func scanDevices(rows pgx.Rows) ([]Device, error) {
 
 const deviceSelectCols = `
 	app_id, device_id, COALESCE(user_id,''), platform, vendor, COALESCE(push_token,''),
-	web_push_sub, tags, locale, timezone, COALESCE(app_version,''), dnd_start_min, dnd_end_min,
-	status, last_active_at, created_at, updated_at
+	web_push_sub, tags, locale, timezone, COALESCE(app_version,''),
+	os_name, os_version, browser_name, browser_version,
+	device_model, sdk_version, user_agent, env_meta,
+	dnd_start_min, dnd_end_min, status, last_active_at, created_at, updated_at
 `
 
 // BindDeviceUser binds deviceID to userID.

@@ -1,49 +1,37 @@
 # Client App Developer Guide (Web, iOS & Android SDKs)
 
-NeoPush provides lightweight zero-dependency client SDKs under `sdk/`:
+NeoPush client SDKs are **self-contained**: your backend only needs **one** endpoint (`POST /api/push/token` → `POST /v1/auth/token`) to mint the initial short-lived client JWT. Once the SDK authenticates its WebSocket connection, the session is trusted for that `(app_id, user_id, device_id)` and the SDK handles device registration, offline push token / Web Push subscription sync, environment telemetry collection, VAPID public key discovery, DND updates, topic subscriptions, and Service Worker receipts automatically.
 
-- Web JavaScript SDK (native ES module, no compiler/build step required) & Service Worker: [sdk/web/neopush.js](../../sdk/web/neopush.js), [sdk/web/sw.js](../../sdk/web/sw.js)
+- Web JavaScript SDK (native ES module, zero build step) & Service Worker: [sdk/web/neopush.js](../../sdk/web/neopush.js), [sdk/web/sw.js](../../sdk/web/sw.js)
 - iOS Swift SDK: [sdk/ios/NeoPushClient.swift](../../sdk/ios/NeoPushClient.swift)
-- Android Kotlin protocol framing helper: [sdk/android/NeoPushClient.kt](../../sdk/android/NeoPushClient.kt)
+- Android Kotlin SDK: [sdk/android/NeoPushClient.kt](../../sdk/android/NeoPushClient.kt)
 
 ## Web app integration (JavaScript SDK + Service Worker)
 
-### End-to-end architecture
+### Architecture
 
 ```text
 Browser App (neopush.js + sw.js)
   ├── 1. POST /api/push/token      ──► Your Backend ──► POST /v1/auth/token (HMAC)
-  ├── 2. WSS /ws (16B binary)      ◄──► NeoPush Gateway (auto-registers device + real-time QoS 1 + SYNC + RECEIPT)
-  └── 3. (Optional, for offline Web Push / tags / DND):
-         POST /api/push/register   ──► Your Backend ──► POST /v1/devices (web_push_sub)
-         POST /api/push/receipt    ──► Your Backend ──► POST /v1/receipts (SW clicks)
+  ├── 2. WSS /ws (16B binary)      ◄──► NeoPush Gateway
+  │      ├── AUTH_REQ (0x01): auto-registers device + OS/browser/UA/locale/tz/env_meta
+  │      ├── AUTH_RESP (0x02): returns latest_inbox_seq, heartbeat_sec, vapid_public_key
+  │      ├── DEVICE_UPDATE_REQ (0x10): self-syncs Web Push subscription, DND & env updates
+  │      └── RECEIPT (0x0E): real-time + Service Worker queued displayed/clicked receipts
+  └── 3. Service Worker (sw.js) ◄──► postMessage / IndexedDB queue bridged by neopush.js
 ```
 
-### Step 1: Connect the real-time WebSocket client
-
-Load [sdk/web/neopush.js](../../sdk/web/neopush.js) directly in any modern browser using `<script type="module">` — no TypeScript compiler or bundler required:
+### Quick integration
 
 ```js
 import { NeoPushClient } from "./neopush.js";
 
-function getOrCreateDeviceId() {
-  const key = "neopush_device_id";
-  let id = localStorage.getItem(key);
-  if (!id) {
-    id = `web-${crypto.randomUUID()}`;
-    localStorage.setItem(key, id);
-  }
-  return id;
-}
-
-const deviceId = getOrCreateDeviceId();
-
 const client = new NeoPushClient({
   wsUrl: "wss://push.example.com/ws",
-  appId: "123456789012345678", // Always pass as a decimal string!
-  deviceId,
-  getToken: async () => {
-    // Call YOUR backend, which calls NeoPush POST /v1/auth/token with HMAC auth.
+  appId: "123456789012345678", // Decimal string to avoid IEEE-754 precision loss.
+  // deviceId is optional — auto-generated & persisted in localStorage.
+  appVersion: "2.4.0",
+  getToken: async (deviceId) => {
     const res = await fetch("/api/push/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -53,94 +41,35 @@ const client = new NeoPushClient({
     return token;
   },
   onMessage: (msg) => {
-    console.log("Received push:", msg.title, msg.body, msg.extra);
     renderInAppBanner(msg);
     client.reportReceipt(msg.msg_id, msg.task_id, "displayed");
   },
-  onRevoke: (msgId, reason) => {
-    console.log("Message revoked:", msgId, reason);
-    dismissInAppBanner(msgId);
-  },
-  onStatusChange: (connected) => {
-    console.log("NeoPush WS connected:", connected);
-  },
+  onRevoke: (msgId, reason) => dismissInAppBanner(msgId, reason),
+  onStatusChange: (connected) => console.log("Connected:", connected),
 });
 
 await client.connect();
 
-// Optional: manage user topic subscriptions over the open socket
-client.subscribe(["order-updates", "security-alerts"]);
-// On logout:
-// client.unsubscribe(["order-updates"]);
-// client.disconnect();
-```
+// Optional: one-line offline Web Push (uses vapid_public_key from AUTH_RESP automatically).
+await client.enableWebPush({ serviceWorkerPath: "/sw.js" });
 
-When a user clicks an in-app notification, report the click receipt:
+// Optional: update device-local preferences directly over the validated WS session.
+await client.updateDevice({ dnd_start_min: 1380, dnd_end_min: 420 });
+await client.subscribe(["order-updates"]);
 
-```js
-client.reportReceipt(msg.msg_id, msg.task_id, "clicked");
+// Disable offline Web Push when requested by user:
+// await client.disableWebPush();
 ```
 
 ### What the Web SDK handles automatically
 
-- **Automatic device registration on `AUTH_REQ`:** Sends `device_id`, `platform: "web"`, browser `locale`, `timezone`, and optional `appVersion` during WebSocket handshake. NeoPush automatically creates or refreshes the device record in storage (visible in Tenant Portal & `GET /v1/devices`) without requiring a separate `POST /v1/devices` call, and without overwriting any existing `web_push_sub`, `tags`, or DND settings.
-- **16-byte binary framing** (`Magic 0x9E`, JSON codec) over WebSocket `arraybuffer`.
-- **Keepalive heartbeats:** Sends `PING` at the server-specified `heartbeat_sec` interval.
-- **Full Jitter exponential backoff:** Reconnects automatically between `1s` and `30s` on unexpected disconnect.
-- **Batched `PUSH_ACK`:** Flushes acks after 10 messages or 150 ms, advancing `max_inbox_seq`.
-- **Incremental catch-up (`SYNC_REQ`):** On `AUTH_RESP`, if `latest_inbox_seq > lastInboxSeq`, automatically pages missed QoS 1 messages.
-- **Deduplication:** Maintains a bounded `seenMsgIds` ring (`4,096` entries) so retransmits never fire `onMessage` twice. Combined with server-side `fallback_devices` marking, a message already sent via offline Web Push will not be re-displayed on reconnect.
-- **Graceful server drain (`RECONNECT`) & single-device eviction (`KICK`).**
-
-### Step 2 (Optional): Register offline Web Push (Service Worker + VAPID/RFC 8291)
-
-Only needed if you want background browser notifications when all tabs are closed (otherwise Step 1's WebSocket connection already registers the device and handles real-time delivery + receipts). Serve [sdk/web/sw.js](../../sdk/web/sw.js) at your site root (`/sw.js`):
-
-```js
-function urlBase64ToUint8Array(base64Url) {
-  const padding = "=".repeat((4 - (base64Url.length % 4)) % 4);
-  const base64 = (base64Url + padding).replace(/-/g, "+").replace(/_/g, "/");
-  const raw = atob(base64);
-  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
-}
-
-async function enableWebPush(vapidPublicKey, deviceId) {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
-
-  const reg = await navigator.serviceWorker.register("/sw.js");
-  const permission = await Notification.requestPermission();
-  if (permission !== "granted") return;
-
-  const sub =
-    (await reg.pushManager.getSubscription()) ??
-    (await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-    }));
-
-  // Forward subscription to your backend, which calls NeoPush POST /v1/devices.
-  await fetch("/api/push/register", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      device_id: deviceId,
-      platform: "web",
-      vendor: "webpush",
-      web_push_sub: sub.toJSON(),
-      locale: navigator.language,
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    }),
-  });
-}
-```
-
-Your backend's `/api/push/register` simply adds the authenticated `user_id` (if logged in) and calls `POST /v1/devices`.
-
-To track `displayed` and `clicked` metrics for **background Service Worker notifications**, post the notification's `data.msg_id` and `data.task_id` from `sw.js` to your backend endpoint, which forwards them to `POST /v1/receipts`.
+- **Persistent `deviceId`:** Generates `web-<uuid>` and stores it in `localStorage` under `neopush:device_id:<appId>`.
+- **Environment telemetry:** Uses `navigator.userAgentData` (when available) with `navigator.userAgent` fallback to collect `os_name`, `os_version`, `browser_name`, `browser_version`, `device_model`, `sdk_version`, `user_agent`, `locale`, `timezone`, and compact `env_meta` (`screen`, `dpr`, `notification_permission`, `sw_supported`).
+- **Offline Web Push sync:** Discovers `vapid_public_key` from `AUTH_RESP`, syncs any existing granted `PushSubscription` automatically on connect, and sends updates over `DEVICE_UPDATE_REQ` (`0x10`) with no backend proxy needed.
+- **Background receipt bridge:** [sdk/web/sw.js](../../sdk/web/sw.js) forwards `displayed` and `clicked` events directly to open tabs via `postMessage`. When all tabs are closed, receipts are queued in a bounded IndexedDB store (`neopush_sw.receipts`, max 200 items) and automatically flushed over the authenticated WebSocket on the next connect.
+- **Reliable transport:** 16-byte binary framing, heartbeat `PING`, Full Jitter reconnect (`1s–30s`), batched `PUSH_ACK`, `SYNC_REQ` catch-up, bounded `seenMsgIds` deduplication (`4,096` entries), `RECONNECT` drain, and `KICK` handling.
 
 ## iOS integration (Swift SDK + APNs)
-
-Use [sdk/ios/NeoPushClient.swift](../../sdk/ios/NeoPushClient.swift) for the foreground WebSocket connection and register the APNs hex device token with your backend (`POST /v1/devices` with `platform: "ios"`, `vendor: "apns"`, `push_token: "<hex>"`):
 
 ```swift
 import Foundation
@@ -148,8 +77,8 @@ import Foundation
 let client = NeoPushClient(
     wsURL: URL(string: "wss://push.example.com/ws")!,
     appID: "123456789012345678",
-    deviceID: deviceID,
-    tokenProvider: {
+    // deviceID is optional — auto-generated & persisted in UserDefaults.
+    tokenProvider: { deviceID in
         try await fetchTokenFromYourBackend(deviceID: deviceID)
     }
 )
@@ -162,33 +91,56 @@ client.onMessage = { msg in
 }
 
 try await client.connect()
+
+// Inside AppDelegate.didRegisterForRemoteNotificationsWithDeviceToken:
+try await client.registerAPNsDeviceToken(deviceToken)
+
+// Optional DND / metadata update over the validated socket:
+try await client.updateDevice(["dnd_start_min": 1380, "dnd_end_min": 420])
 ```
+
+`NeoPushEnvironment.collect()` automatically reports OS name (`iOS`/`iPadOS`/`macOS`), OS version, hardware model (`utsname.machine`), app version (`CFBundleShortVersionString`), `sdk_version`, locale, timezone, and User-Agent.
 
 ## Android integration (Kotlin SDK + FCM / HMS / MiPush)
 
-Use `NeoPushProtocol` in [sdk/android/NeoPushClient.kt](../../sdk/android/NeoPushClient.kt) with your preferred WebSocket client (e.g., OkHttp `WebSocket`) to encode/decode 16-byte binary frames, and register the device's offline token via your backend (`POST /v1/devices` with `platform: "android"` and `vendor: "fcm" | "hms" | "xiaomi"`):
-
 ```kotlin
-import dev.neopush.sdk.NeoPushProtocol
-import okio.ByteString.Companion.toByteString
+import dev.neopush.sdk.NeoPushClient
 
-val authJson = """
-  {"app_id":"123456789012345678","token":"$jwt","device_id":"$deviceId","platform":"android","last_inbox_seq":$lastSeq}
-""".trimIndent()
-val frame = NeoPushProtocol.encode(NeoPushProtocol.CMD_AUTH_REQ, authJson)
-webSocket.send(frame.toByteString())
+val client = NeoPushClient(
+    context = applicationContext,
+    wsUrl = "wss://push.example.com/ws",
+    appId = "123456789012345678",
+    transportFactory = okHttpTransportFactory, // implements NeoPushTransportFactory
+    tokenProvider = { deviceId -> fetchTokenFromYourBackend(deviceId) },
+)
 
-// On incoming binary ByteString:
-val decoded = NeoPushProtocol.decode(bytes.toByteArray())
-if (decoded?.cmd == NeoPushProtocol.CMD_PUSH) {
-    val payload = decoded.body.toString(Charsets.UTF_8)
-    // Parse msg_id/task_id/inbox_seq, send CMD_PUSH_ACK, and display notification.
+client.onMessage = { msg ->
+    showNotification(msg)
+    client.reportReceipt(msg.optString("msg_id"), msg.optString("task_id"), "displayed")
 }
+
+client.connect()
+
+// Whenever FCM / HMS / MiPush issues or rotates a token:
+client.registerPushToken(vendor = "fcm", pushToken = fcmToken)
 ```
 
-## Custom protocol implementations
+`NeoPushEnvironment.collect(context)` automatically gathers Android version, manufacturer/model, app version, `sdk_int`, `brand`, locale, timezone, `sdk_version`, and User-Agent. Low-level framing helpers remain available on `NeoPushProtocol` (including `CMD_DEVICE_UPDATE_REQ = 0x10` and `CMD_DEVICE_UPDATE_RESP = 0x11`).
 
-The complete 16-byte binary frame header, command codes (`0x01`–`0x0F`), compression flags (`None`, `LZ4`, `Zstd`), and payload limits (`64 KiB` raw / `256 KiB` decompressed) are documented in [docs/ARCHITECTURE.md](../ARCHITECTURE.md#2-自建长连接二进制协议pkgprotocol) and implemented in [pkg/protocol/](../../pkg/protocol/).
+## Device analytics API
+
+Inspect aggregated environment breakdowns for an app via:
+
+- **S2S HMAC API:** `GET /v1/devices/analytics`
+- **Tenant Portal API:** `GET /portal/v1/tenants/{tenant_id}/apps/{app_id}/devices/analytics`
+
+Returns `total_active` plus top-20 distributions for `by_platform`, `by_os_name`, `by_os`, `by_browser`, `by_vendor`, `by_app_version`, `by_sdk_version`, `by_locale`, and `by_timezone`.
+
+## Security boundaries
+
+- `app_id`, `user_id`, and `device_id` remain strictly derived from the verified JWT — clients cannot spoof another device or bind/unbind `user_id` over WebSocket.
+- `tags` remain server-authoritative (managed via S2S `/v1/devices/{id}/tags`) so clients cannot self-assign privileged targeting tags.
+- Reporting an active offline `push_token` already bound to an older `device_id` transactionally deactivates the older record to avoid duplicate pushes after app reinstalls.
 
 ---
 

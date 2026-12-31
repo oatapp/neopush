@@ -52,51 +52,103 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 
 // AuthReq is sent by clients to authenticate a newly established connection.
 type AuthReq struct {
-	AppID        int64  `json:"app_id"`
-	Token        string `json:"token"`
-	DeviceID     string `json:"device_id"`
-	Platform     string `json:"platform"`
-	LastInboxSeq int64  `json:"last_inbox_seq"`
-	Locale       string `json:"locale,omitempty"`
-	Timezone     string `json:"timezone,omitempty"`
-	AppVersion   string `json:"app_version,omitempty"`
+	AppID          int64             `json:"app_id"`
+	Token          string            `json:"token"`
+	DeviceID       string            `json:"device_id"`
+	Platform       string            `json:"platform"`
+	LastInboxSeq   int64             `json:"last_inbox_seq"`
+	Locale         string            `json:"locale,omitempty"`
+	Timezone       string            `json:"timezone,omitempty"`
+	AppVersion     string            `json:"app_version,omitempty"`
+	OSName         string            `json:"os_name,omitempty"`
+	OSVersion      string            `json:"os_version,omitempty"`
+	BrowserName    string            `json:"browser_name,omitempty"`
+	BrowserVersion string            `json:"browser_version,omitempty"`
+	DeviceModel    string            `json:"device_model,omitempty"`
+	SDKVersion     string            `json:"sdk_version,omitempty"`
+	UserAgent      string            `json:"user_agent,omitempty"`
+	EnvMeta        map[string]string `json:"env_meta,omitempty"`
+	Vendor         string            `json:"vendor,omitempty"`
+	PushToken      string            `json:"push_token,omitempty"`
+	WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
+}
+
+func normalizeRawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
 }
 
 // MarshalJSON encodes AppID as a JSON string to preserve 64-bit precision in JS clients.
 func (a AuthReq) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		AppID        flexInt64 `json:"app_id"`
-		Token        string    `json:"token"`
-		DeviceID     string    `json:"device_id"`
-		Platform     string    `json:"platform"`
-		LastInboxSeq int64     `json:"last_inbox_seq"`
-		Locale       string    `json:"locale,omitempty"`
-		Timezone     string    `json:"timezone,omitempty"`
-		AppVersion   string    `json:"app_version,omitempty"`
+		AppID          flexInt64         `json:"app_id"`
+		Token          string            `json:"token"`
+		DeviceID       string            `json:"device_id"`
+		Platform       string            `json:"platform"`
+		LastInboxSeq   int64             `json:"last_inbox_seq"`
+		Locale         string            `json:"locale,omitempty"`
+		Timezone       string            `json:"timezone,omitempty"`
+		AppVersion     string            `json:"app_version,omitempty"`
+		OSName         string            `json:"os_name,omitempty"`
+		OSVersion      string            `json:"os_version,omitempty"`
+		BrowserName    string            `json:"browser_name,omitempty"`
+		BrowserVersion string            `json:"browser_version,omitempty"`
+		DeviceModel    string            `json:"device_model,omitempty"`
+		SDKVersion     string            `json:"sdk_version,omitempty"`
+		UserAgent      string            `json:"user_agent,omitempty"`
+		EnvMeta        map[string]string `json:"env_meta,omitempty"`
+		Vendor         string            `json:"vendor,omitempty"`
+		PushToken      string            `json:"push_token,omitempty"`
+		WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
 	}
 	return json.Marshal(wire{
-		AppID:        flexInt64(a.AppID),
-		Token:        a.Token,
-		DeviceID:     a.DeviceID,
-		Platform:     a.Platform,
-		LastInboxSeq: a.LastInboxSeq,
-		Locale:       a.Locale,
-		Timezone:     a.Timezone,
-		AppVersion:   a.AppVersion,
+		AppID:          flexInt64(a.AppID),
+		Token:          a.Token,
+		DeviceID:       a.DeviceID,
+		Platform:       a.Platform,
+		LastInboxSeq:   a.LastInboxSeq,
+		Locale:         a.Locale,
+		Timezone:       a.Timezone,
+		AppVersion:     a.AppVersion,
+		OSName:         a.OSName,
+		OSVersion:      a.OSVersion,
+		BrowserName:    a.BrowserName,
+		BrowserVersion: a.BrowserVersion,
+		DeviceModel:    a.DeviceModel,
+		SDKVersion:     a.SDKVersion,
+		UserAgent:      a.UserAgent,
+		EnvMeta:        a.EnvMeta,
+		Vendor:         a.Vendor,
+		PushToken:      a.PushToken,
+		WebPushSub:     normalizeRawJSON(a.WebPushSub),
 	})
 }
 
 // UnmarshalJSON decodes AppID from either a JSON string or integer.
 func (a *AuthReq) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		AppID        flexInt64 `json:"app_id"`
-		Token        string    `json:"token"`
-		DeviceID     string    `json:"device_id"`
-		Platform     string    `json:"platform"`
-		LastInboxSeq int64     `json:"last_inbox_seq"`
-		Locale       string    `json:"locale,omitempty"`
-		Timezone     string    `json:"timezone,omitempty"`
-		AppVersion   string    `json:"app_version,omitempty"`
+		AppID          flexInt64         `json:"app_id"`
+		Token          string            `json:"token"`
+		DeviceID       string            `json:"device_id"`
+		Platform       string            `json:"platform"`
+		LastInboxSeq   int64             `json:"last_inbox_seq"`
+		Locale         string            `json:"locale,omitempty"`
+		Timezone       string            `json:"timezone,omitempty"`
+		AppVersion     string            `json:"app_version,omitempty"`
+		OSName         string            `json:"os_name,omitempty"`
+		OSVersion      string            `json:"os_version,omitempty"`
+		BrowserName    string            `json:"browser_name,omitempty"`
+		BrowserVersion string            `json:"browser_version,omitempty"`
+		DeviceModel    string            `json:"device_model,omitempty"`
+		SDKVersion     string            `json:"sdk_version,omitempty"`
+		UserAgent      string            `json:"user_agent,omitempty"`
+		EnvMeta        map[string]string `json:"env_meta,omitempty"`
+		Vendor         string            `json:"vendor,omitempty"`
+		PushToken      string            `json:"push_token,omitempty"`
+		WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
 	}
 	var w wire
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -110,6 +162,17 @@ func (a *AuthReq) UnmarshalJSON(data []byte) error {
 	a.Locale = w.Locale
 	a.Timezone = w.Timezone
 	a.AppVersion = w.AppVersion
+	a.OSName = w.OSName
+	a.OSVersion = w.OSVersion
+	a.BrowserName = w.BrowserName
+	a.BrowserVersion = w.BrowserVersion
+	a.DeviceModel = w.DeviceModel
+	a.SDKVersion = w.SDKVersion
+	a.UserAgent = w.UserAgent
+	a.EnvMeta = w.EnvMeta
+	a.Vendor = w.Vendor
+	a.PushToken = w.PushToken
+	a.WebPushSub = normalizeRawJSON(w.WebPushSub)
 	return nil
 }
 
@@ -120,6 +183,36 @@ type AuthResp struct {
 	LatestInboxSeq int64  `json:"latest_inbox_seq"`
 	HeartbeatSec   int32  `json:"heartbeat_sec"`
 	Error          string `json:"error,omitempty"`
+	VAPIDPublicKey string `json:"vapid_public_key,omitempty"`
+}
+
+// DeviceUpdateReq updates offline push channel, environment metadata, or DND over an authenticated session.
+type DeviceUpdateReq struct {
+	Platform       string            `json:"platform,omitempty"`
+	Vendor         string            `json:"vendor,omitempty"`
+	PushToken      string            `json:"push_token,omitempty"`
+	WebPushSub     json.RawMessage   `json:"web_push_sub,omitempty"`
+	Locale         string            `json:"locale,omitempty"`
+	Timezone       string            `json:"timezone,omitempty"`
+	AppVersion     string            `json:"app_version,omitempty"`
+	OSName         string            `json:"os_name,omitempty"`
+	OSVersion      string            `json:"os_version,omitempty"`
+	BrowserName    string            `json:"browser_name,omitempty"`
+	BrowserVersion string            `json:"browser_version,omitempty"`
+	DeviceModel    string            `json:"device_model,omitempty"`
+	SDKVersion     string            `json:"sdk_version,omitempty"`
+	UserAgent      string            `json:"user_agent,omitempty"`
+	EnvMeta        map[string]string `json:"env_meta,omitempty"`
+	DNDStartMin    *int16            `json:"dnd_start_min,omitempty"`
+	DNDEndMin      *int16            `json:"dnd_end_min,omitempty"`
+	ClearPushToken bool              `json:"clear_push_token,omitempty"`
+	ClearDND       bool              `json:"clear_dnd,omitempty"`
+}
+
+// DeviceUpdateResp acknowledges a DeviceUpdateReq.
+type DeviceUpdateResp struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
 }
 
 // PushMessage carries a notification payload from server to client.
@@ -394,6 +487,17 @@ func marshalProto(msg any) ([]byte, error) {
 		b = appendString(b, 6, m.Locale)
 		b = appendString(b, 7, m.Timezone)
 		b = appendString(b, 8, m.AppVersion)
+		b = appendString(b, 9, m.OSName)
+		b = appendString(b, 10, m.OSVersion)
+		b = appendString(b, 11, m.BrowserName)
+		b = appendString(b, 12, m.BrowserVersion)
+		b = appendString(b, 13, m.DeviceModel)
+		b = appendString(b, 14, m.SDKVersion)
+		b = appendString(b, 15, m.UserAgent)
+		b = appendStringMap(b, 16, m.EnvMeta)
+		b = appendString(b, 17, m.Vendor)
+		b = appendString(b, 18, m.PushToken)
+		b = appendBytes(b, 19, normalizeRawJSON(m.WebPushSub))
 		return b, nil
 	case *AuthResp:
 		return marshalProto(*m)
@@ -403,6 +507,42 @@ func marshalProto(msg any) ([]byte, error) {
 		b = appendInt64(b, 3, m.LatestInboxSeq)
 		b = appendInt32(b, 4, m.HeartbeatSec)
 		b = appendString(b, 5, m.Error)
+		b = appendString(b, 6, m.VAPIDPublicKey)
+		return b, nil
+	case *DeviceUpdateReq:
+		return marshalProto(*m)
+	case DeviceUpdateReq:
+		b = appendString(b, 1, m.Platform)
+		b = appendString(b, 2, m.Vendor)
+		b = appendString(b, 3, m.PushToken)
+		b = appendBytes(b, 4, normalizeRawJSON(m.WebPushSub))
+		b = appendString(b, 5, m.Locale)
+		b = appendString(b, 6, m.Timezone)
+		b = appendString(b, 7, m.AppVersion)
+		b = appendString(b, 8, m.OSName)
+		b = appendString(b, 9, m.OSVersion)
+		b = appendString(b, 10, m.BrowserName)
+		b = appendString(b, 11, m.BrowserVersion)
+		b = appendString(b, 12, m.DeviceModel)
+		b = appendString(b, 13, m.SDKVersion)
+		b = appendString(b, 14, m.UserAgent)
+		b = appendStringMap(b, 15, m.EnvMeta)
+		if m.DNDStartMin != nil {
+			b = protowire.AppendTag(b, 16, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(int32(*m.DNDStartMin)))
+		}
+		if m.DNDEndMin != nil {
+			b = protowire.AppendTag(b, 17, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(int32(*m.DNDEndMin)))
+		}
+		b = appendBool(b, 18, m.ClearPushToken)
+		b = appendBool(b, 19, m.ClearDND)
+		return b, nil
+	case *DeviceUpdateResp:
+		return marshalProto(*m)
+	case DeviceUpdateResp:
+		b = appendBool(b, 1, m.OK)
+		b = appendString(b, 2, m.Error)
 		return b, nil
 	case *PushMessage:
 		return marshalProto(*m)
@@ -496,18 +636,7 @@ func appendPushMessage(b []byte, m PushMessage) []byte {
 	b = appendString(b, 6, m.CollapseKey)
 	b = appendString(b, 7, m.DeepLink)
 	b = appendString(b, 8, m.ImageURL)
-	if len(m.Extra) > 0 {
-		keys := slices.Sorted(maps.Keys(m.Extra))
-		for _, k := range keys {
-			var entry []byte
-			entry = protowire.AppendTag(entry, 1, protowire.BytesType)
-			entry = protowire.AppendString(entry, k)
-			entry = protowire.AppendTag(entry, 2, protowire.BytesType)
-			entry = protowire.AppendString(entry, m.Extra[k])
-			b = protowire.AppendTag(b, 9, protowire.BytesType)
-			b = protowire.AppendBytes(b, entry)
-		}
-	}
+	b = appendStringMap(b, 9, m.Extra)
 	b = appendInt64(b, 10, m.CreatedAtMS)
 	b = appendInt64(b, 11, m.ExpireAtMS)
 	return b
@@ -550,6 +679,51 @@ func unmarshalProto(raw []byte, dst any) error {
 				s, err := consumeString(typ, val)
 				m.AppVersion = s
 				return err
+			case 9:
+				s, err := consumeString(typ, val)
+				m.OSName = s
+				return err
+			case 10:
+				s, err := consumeString(typ, val)
+				m.OSVersion = s
+				return err
+			case 11:
+				s, err := consumeString(typ, val)
+				m.BrowserName = s
+				return err
+			case 12:
+				s, err := consumeString(typ, val)
+				m.BrowserVersion = s
+				return err
+			case 13:
+				s, err := consumeString(typ, val)
+				m.DeviceModel = s
+				return err
+			case 14:
+				s, err := consumeString(typ, val)
+				m.SDKVersion = s
+				return err
+			case 15:
+				s, err := consumeString(typ, val)
+				m.UserAgent = s
+				return err
+			case 16:
+				return unmarshalStringMapEntry(typ, val, &m.EnvMeta)
+			case 17:
+				s, err := consumeString(typ, val)
+				m.Vendor = s
+				return err
+			case 18:
+				s, err := consumeString(typ, val)
+				m.PushToken = s
+				return err
+			case 19:
+				raw, err := consumeBytes(typ, val)
+				if err != nil {
+					return err
+				}
+				m.WebPushSub = normalizeRawJSON(append([]byte(nil), raw...))
+				return nil
 			}
 			return nil
 		})
@@ -573,6 +747,115 @@ func unmarshalProto(raw []byte, dst any) error {
 				m.HeartbeatSec = int32(v)
 				return err
 			case 5:
+				s, err := consumeString(typ, val)
+				m.Error = s
+				return err
+			case 6:
+				s, err := consumeString(typ, val)
+				m.VAPIDPublicKey = s
+				return err
+			}
+			return nil
+		})
+	case *DeviceUpdateReq:
+		return parseFields(raw, func(num protowire.Number, typ protowire.Type, val []byte) error {
+			switch num {
+			case 1:
+				s, err := consumeString(typ, val)
+				m.Platform = s
+				return err
+			case 2:
+				s, err := consumeString(typ, val)
+				m.Vendor = s
+				return err
+			case 3:
+				s, err := consumeString(typ, val)
+				m.PushToken = s
+				return err
+			case 4:
+				raw, err := consumeBytes(typ, val)
+				if err != nil {
+					return err
+				}
+				m.WebPushSub = normalizeRawJSON(append([]byte(nil), raw...))
+				return nil
+			case 5:
+				s, err := consumeString(typ, val)
+				m.Locale = s
+				return err
+			case 6:
+				s, err := consumeString(typ, val)
+				m.Timezone = s
+				return err
+			case 7:
+				s, err := consumeString(typ, val)
+				m.AppVersion = s
+				return err
+			case 8:
+				s, err := consumeString(typ, val)
+				m.OSName = s
+				return err
+			case 9:
+				s, err := consumeString(typ, val)
+				m.OSVersion = s
+				return err
+			case 10:
+				s, err := consumeString(typ, val)
+				m.BrowserName = s
+				return err
+			case 11:
+				s, err := consumeString(typ, val)
+				m.BrowserVersion = s
+				return err
+			case 12:
+				s, err := consumeString(typ, val)
+				m.DeviceModel = s
+				return err
+			case 13:
+				s, err := consumeString(typ, val)
+				m.SDKVersion = s
+				return err
+			case 14:
+				s, err := consumeString(typ, val)
+				m.UserAgent = s
+				return err
+			case 15:
+				return unmarshalStringMapEntry(typ, val, &m.EnvMeta)
+			case 16:
+				v, err := consumeVarint(typ, val)
+				if err != nil {
+					return err
+				}
+				iv := int16(int32(v))
+				m.DNDStartMin = &iv
+				return nil
+			case 17:
+				v, err := consumeVarint(typ, val)
+				if err != nil {
+					return err
+				}
+				iv := int16(int32(v))
+				m.DNDEndMin = &iv
+				return nil
+			case 18:
+				v, err := consumeVarint(typ, val)
+				m.ClearPushToken = v != 0
+				return err
+			case 19:
+				v, err := consumeVarint(typ, val)
+				m.ClearDND = v != 0
+				return err
+			}
+			return nil
+		})
+	case *DeviceUpdateResp:
+		return parseFields(raw, func(num protowire.Number, typ protowire.Type, val []byte) error {
+			switch num {
+			case 1:
+				v, err := consumeVarint(typ, val)
+				m.OK = v != 0
+				return err
+			case 2:
 				s, err := consumeString(typ, val)
 				m.Error = s
 				return err
@@ -806,31 +1089,7 @@ func unmarshalPushMessage(raw []byte, m *PushMessage) error {
 			m.ImageURL = s
 			return err
 		case 9:
-			entry, err := consumeBytes(typ, val)
-			if err != nil {
-				return err
-			}
-			var k, v string
-			if err := parseFields(entry, func(enum protowire.Number, etyp protowire.Type, eval []byte) error {
-				switch enum {
-				case 1:
-					var e error
-					k, e = consumeString(etyp, eval)
-					return e
-				case 2:
-					var e error
-					v, e = consumeString(etyp, eval)
-					return e
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			if m.Extra == nil {
-				m.Extra = make(map[string]string)
-			}
-			m.Extra[k] = v
-			return nil
+			return unmarshalStringMapEntry(typ, val, &m.Extra)
 		case 10:
 			v, err := consumeVarint(typ, val)
 			m.CreatedAtMS = int64(v)
@@ -931,4 +1190,57 @@ func appendString(b []byte, num protowire.Number, s string) []byte {
 	}
 	b = protowire.AppendTag(b, num, protowire.BytesType)
 	return protowire.AppendString(b, s)
+}
+
+func appendBytes(b []byte, num protowire.Number, data []byte) []byte {
+	if len(data) == 0 {
+		return b
+	}
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	return protowire.AppendBytes(b, data)
+}
+
+func appendStringMap(b []byte, num protowire.Number, m map[string]string) []byte {
+	if len(m) == 0 {
+		return b
+	}
+	keys := slices.Sorted(maps.Keys(m))
+	for _, k := range keys {
+		var entry []byte
+		entry = protowire.AppendTag(entry, 1, protowire.BytesType)
+		entry = protowire.AppendString(entry, k)
+		entry = protowire.AppendTag(entry, 2, protowire.BytesType)
+		entry = protowire.AppendString(entry, m[k])
+		b = protowire.AppendTag(b, num, protowire.BytesType)
+		b = protowire.AppendBytes(b, entry)
+	}
+	return b
+}
+
+func unmarshalStringMapEntry(typ protowire.Type, val []byte, dst *map[string]string) error {
+	entry, err := consumeBytes(typ, val)
+	if err != nil {
+		return err
+	}
+	var k, v string
+	if err := parseFields(entry, func(enum protowire.Number, etyp protowire.Type, eval []byte) error {
+		switch enum {
+		case 1:
+			var e error
+			k, e = consumeString(etyp, eval)
+			return e
+		case 2:
+			var e error
+			v, e = consumeString(etyp, eval)
+			return e
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if *dst == nil {
+		*dst = make(map[string]string)
+	}
+	(*dst)[k] = v
+	return nil
 }

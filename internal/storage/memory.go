@@ -144,6 +144,7 @@ func cloneBytes(b []byte) []byte {
 
 func cloneDevice(d Device) Device {
 	d.WebPushSub = cloneBytes(d.WebPushSub)
+	d.EnvMeta = cloneBytes(d.EnvMeta)
 	d.Tags = slices.Clone(d.Tags)
 	if d.DNDStartMin != nil {
 		v := *d.DNDStartMin
@@ -154,6 +155,42 @@ func cloneDevice(d Device) Device {
 		d.DNDEndMin = &v
 	}
 	return d
+}
+
+func mergeEnvMetaJSON(existing, incoming json.RawMessage) json.RawMessage {
+	if len(incoming) == 0 || string(incoming) == "{}" {
+		if len(existing) == 0 {
+			return json.RawMessage(`{}`)
+		}
+		return cloneBytes(existing)
+	}
+	base := make(map[string]string)
+	if len(existing) > 0 {
+		_ = json.Unmarshal(existing, &base)
+	}
+	var patch map[string]string
+	if err := json.Unmarshal(incoming, &patch); err != nil {
+		if len(existing) == 0 {
+			return json.RawMessage(`{}`)
+		}
+		return cloneBytes(existing)
+	}
+	for k, v := range patch {
+		base[k] = v
+	}
+	out, err := json.Marshal(base)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return out
+}
+
+func normalizeEnvMetaJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return json.RawMessage(`{}`)
+	}
+	return raw
 }
 
 // CreateApp persists a new tenant application.
@@ -294,6 +331,7 @@ func (m *MemoryStore) RegisterDevice(_ context.Context, dev Device) (Device, err
 		}
 	}
 
+	dev.EnvMeta = normalizeEnvMetaJSON(dev.EnvMeta)
 	key := appDeviceKey{appID: dev.AppID, deviceID: dev.DeviceID}
 	if prev, ok := m.devices[key]; ok {
 		if dev.UserID == "" {
@@ -313,6 +351,28 @@ func (m *MemoryStore) RegisterDevice(_ context.Context, dev Device) (Device, err
 		if dev.AppVersion == "" {
 			dev.AppVersion = prev.AppVersion
 		}
+		if dev.OSName == "" {
+			dev.OSName = prev.OSName
+		}
+		if dev.OSVersion == "" {
+			dev.OSVersion = prev.OSVersion
+		}
+		if dev.BrowserName == "" {
+			dev.BrowserName = prev.BrowserName
+		}
+		if dev.BrowserVersion == "" {
+			dev.BrowserVersion = prev.BrowserVersion
+		}
+		if dev.DeviceModel == "" {
+			dev.DeviceModel = prev.DeviceModel
+		}
+		if dev.SDKVersion == "" {
+			dev.SDKVersion = prev.SDKVersion
+		}
+		if dev.UserAgent == "" {
+			dev.UserAgent = prev.UserAgent
+		}
+		dev.EnvMeta = mergeEnvMetaJSON(prev.EnvMeta, dev.EnvMeta)
 		if dev.Tags == nil {
 			dev.Tags = prev.Tags
 		}
@@ -361,17 +421,45 @@ func normalizeConnectedDevice(dev Device) (out Device, platformProvided, localeP
 		out.Timezone = "UTC"
 	}
 	out.AppVersion = truncateRunes(out.AppVersion, 32)
+	out.OSName = truncateRunes(out.OSName, 32)
+	out.OSVersion = truncateRunes(out.OSVersion, 32)
+	out.BrowserName = truncateRunes(out.BrowserName, 32)
+	out.BrowserVersion = truncateRunes(out.BrowserVersion, 32)
+	out.DeviceModel = truncateRunes(out.DeviceModel, 64)
+	out.SDKVersion = truncateRunes(out.SDKVersion, 32)
+	out.UserAgent = truncateRunes(out.UserAgent, 512)
+	out.EnvMeta = normalizeEnvMetaJSON(out.EnvMeta)
 	return out, platformProvided, localeProvided, timezoneProvided
 }
 
 // UpsertConnectedDevice registers or touches a device discovered via an authenticated WebSocket connection
 // without clobbering existing vendor push tokens, web_push_sub, tags, or DND preferences.
-func (m *MemoryStore) UpsertConnectedDevice(_ context.Context, dev Device) (Device, error) {
+func (m *MemoryStore) UpsertConnectedDevice(ctx context.Context, dev Device) (Device, error) {
+	return m.UpdateConnectedDevice(ctx, ConnectedDeviceUpdate{Device: dev})
+}
+
+// UpdateConnectedDevice upserts device metadata from an authenticated WebSocket session,
+// optionally updating or clearing offline push tokens (with duplicate deactivation) and DND.
+func (m *MemoryStore) UpdateConnectedDevice(_ context.Context, upd ConnectedDeviceUpdate) (Device, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := time.Now().UTC()
-	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(dev)
+	norm, platformProvided, localeProvided, timezoneProvided := normalizeConnectedDevice(upd.Device)
+	vendorProvided := !upd.ClearPushToken && norm.Vendor != "" && norm.Vendor != "none"
+
+	if vendorProvided && norm.PushToken != "" {
+		for k, existing := range m.devices {
+			if k.appID == norm.AppID && k.deviceID != norm.DeviceID &&
+				existing.Status == 1 && existing.Vendor == norm.Vendor && existing.PushToken == norm.PushToken {
+				existing.Status = 0
+				existing.PushToken = ""
+				existing.UpdatedAt = now
+				m.devices[k] = existing
+			}
+		}
+	}
+
 	key := appDeviceKey{appID: norm.AppID, deviceID: norm.DeviceID}
 	if prev, ok := m.devices[key]; ok {
 		if norm.UserID != "" {
@@ -380,7 +468,16 @@ func (m *MemoryStore) UpsertConnectedDevice(_ context.Context, dev Device) (Devi
 		if platformProvided {
 			prev.Platform = norm.Platform
 		}
-		if prev.Status == 0 {
+		switch {
+		case upd.ClearPushToken:
+			prev.Vendor = "none"
+			prev.PushToken = ""
+			prev.WebPushSub = nil
+		case vendorProvided:
+			prev.Vendor = norm.Vendor
+			prev.PushToken = norm.PushToken
+			prev.WebPushSub = cloneBytes(norm.WebPushSub)
+		case prev.Status == 0:
 			prev.Vendor = "none"
 			prev.PushToken = ""
 			prev.WebPushSub = nil
@@ -394,6 +491,32 @@ func (m *MemoryStore) UpsertConnectedDevice(_ context.Context, dev Device) (Devi
 		if norm.AppVersion != "" {
 			prev.AppVersion = norm.AppVersion
 		}
+		if norm.OSName != "" {
+			prev.OSName = norm.OSName
+		}
+		if norm.OSVersion != "" {
+			prev.OSVersion = norm.OSVersion
+		}
+		if norm.BrowserName != "" {
+			prev.BrowserName = norm.BrowserName
+		}
+		if norm.BrowserVersion != "" {
+			prev.BrowserVersion = norm.BrowserVersion
+		}
+		if norm.DeviceModel != "" {
+			prev.DeviceModel = norm.DeviceModel
+		}
+		if norm.SDKVersion != "" {
+			prev.SDKVersion = norm.SDKVersion
+		}
+		if norm.UserAgent != "" {
+			prev.UserAgent = norm.UserAgent
+		}
+		prev.EnvMeta = mergeEnvMetaJSON(prev.EnvMeta, norm.EnvMeta)
+		if upd.HasDND {
+			prev.DNDStartMin = norm.DNDStartMin
+			prev.DNDEndMin = norm.DNDEndMin
+		}
 		prev.Status = 1
 		prev.LastActiveAt = now
 		prev.UpdatedAt = now
@@ -402,23 +525,139 @@ func (m *MemoryStore) UpsertConnectedDevice(_ context.Context, dev Device) (Devi
 		return cloneDevice(stored), nil
 	}
 
+	vendor := "none"
+	var pushToken string
+	var webPushSub json.RawMessage
+	if vendorProvided {
+		vendor = norm.Vendor
+		pushToken = norm.PushToken
+		webPushSub = cloneBytes(norm.WebPushSub)
+	}
+	var dndStart, dndEnd *int16
+	if upd.HasDND {
+		dndStart = norm.DNDStartMin
+		dndEnd = norm.DNDEndMin
+	}
+
 	created := Device{
-		AppID:        norm.AppID,
-		DeviceID:     norm.DeviceID,
-		UserID:       norm.UserID,
-		Platform:     norm.Platform,
-		Vendor:       "none",
-		Locale:       norm.Locale,
-		Timezone:     norm.Timezone,
-		AppVersion:   norm.AppVersion,
-		Status:       1,
-		LastActiveAt: now,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		AppID:          norm.AppID,
+		DeviceID:       norm.DeviceID,
+		UserID:         norm.UserID,
+		Platform:       norm.Platform,
+		Vendor:         vendor,
+		PushToken:      pushToken,
+		WebPushSub:     webPushSub,
+		Locale:         norm.Locale,
+		Timezone:       norm.Timezone,
+		AppVersion:     norm.AppVersion,
+		OSName:         norm.OSName,
+		OSVersion:      norm.OSVersion,
+		BrowserName:    norm.BrowserName,
+		BrowserVersion: norm.BrowserVersion,
+		DeviceModel:    norm.DeviceModel,
+		SDKVersion:     norm.SDKVersion,
+		UserAgent:      norm.UserAgent,
+		EnvMeta:        norm.EnvMeta,
+		DNDStartMin:    dndStart,
+		DNDEndMin:      dndEnd,
+		Status:         1,
+		LastActiveAt:   now,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	stored := cloneDevice(created)
 	m.devices[key] = stored
 	return cloneDevice(stored), nil
+}
+
+func topDimCounts(m map[string]int64, limit int) []DimCount {
+	if len(m) == 0 {
+		return []DimCount{}
+	}
+	out := make([]DimCount, 0, len(m))
+	for k, v := range m {
+		out = append(out, DimCount{Name: k, Count: v})
+	}
+	slices.SortFunc(out, func(a, b DimCount) int {
+		if a.Count != b.Count {
+			if a.Count > b.Count {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// GetDeviceAnalytics returns top-20 active device breakdowns across environment and channel dimensions.
+func (m *MemoryStore) GetDeviceAnalytics(_ context.Context, appID int64) (DeviceAnalytics, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var total int64
+	byPlatform := make(map[string]int64)
+	byOSName := make(map[string]int64)
+	byOS := make(map[string]int64)
+	byBrowser := make(map[string]int64)
+	byVendor := make(map[string]int64)
+	byAppVer := make(map[string]int64)
+	bySDKVer := make(map[string]int64)
+	byLocale := make(map[string]int64)
+	byTimezone := make(map[string]int64)
+
+	for _, dev := range m.devices {
+		if dev.AppID != appID || dev.Status != 1 {
+			continue
+		}
+		total++
+		if dev.Platform != "" {
+			byPlatform[dev.Platform]++
+		}
+		if dev.OSName != "" {
+			byOSName[dev.OSName]++
+			osFull := dev.OSName
+			if dev.OSVersion != "" {
+				osFull += " " + dev.OSVersion
+			}
+			byOS[osFull]++
+		}
+		if dev.BrowserName != "" {
+			byBrowser[dev.BrowserName]++
+		}
+		if dev.Vendor != "" {
+			byVendor[dev.Vendor]++
+		}
+		if dev.AppVersion != "" {
+			byAppVer[dev.AppVersion]++
+		}
+		if dev.SDKVersion != "" {
+			bySDKVer[dev.SDKVersion]++
+		}
+		if dev.Locale != "" {
+			byLocale[dev.Locale]++
+		}
+		if dev.Timezone != "" {
+			byTimezone[dev.Timezone]++
+		}
+	}
+
+	const topN = 20
+	return DeviceAnalytics{
+		TotalActive: total,
+		ByPlatform:  topDimCounts(byPlatform, topN),
+		ByOSName:    topDimCounts(byOSName, topN),
+		ByOS:        topDimCounts(byOS, topN),
+		ByBrowser:   topDimCounts(byBrowser, topN),
+		ByVendor:    topDimCounts(byVendor, topN),
+		ByAppVer:    topDimCounts(byAppVer, topN),
+		BySDKVer:    topDimCounts(bySDKVer, topN),
+		ByLocale:    topDimCounts(byLocale, topN),
+		ByTimezone:  topDimCounts(byTimezone, topN),
+	}, nil
 }
 
 // BindDeviceUser explicitly binds a device to userID.
