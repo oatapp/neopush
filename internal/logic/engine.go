@@ -79,22 +79,22 @@ type PushPayload struct {
 
 // PushRequest is the domain input for creating and dispatching a push task.
 type PushRequest struct {
-	AppID           int64             `json:"app_id"`
-	BizMsgID        string            `json:"biz_msg_id,omitempty"`
+	AppID           int64              `json:"app_id"`
+	BizMsgID        string             `json:"biz_msg_id,omitempty"`
 	Source          storage.TaskSource `json:"-"`
-	TargetType      string            `json:"target_type"` // user | device | topic | tag | broadcast
-	UserIDs         []string          `json:"user_ids,omitempty"`
-	DeviceIDs       []string          `json:"device_ids,omitempty"`
-	Topic           string            `json:"topic,omitempty"`
-	TagFilter       storage.TagFilter `json:"tag_filter,omitempty"`
-	TemplateCode    string            `json:"template_code,omitempty"`
-	Payload         PushPayload       `json:"payload"`
-	QoS             *int16            `json:"qos,omitempty"`
-	CollapseKey     string            `json:"collapse_key,omitempty"`
-	TTLSec          int               `json:"ttl_sec,omitempty"`
-	ScheduleAt      *time.Time        `json:"schedule_at,omitempty"`
-	RespectTimezone bool              `json:"respect_timezone,omitempty"`
-	RateLimitQPS    int               `json:"rate_limit_qps,omitempty"`
+	TargetType      string             `json:"target_type"` // user | device | topic | tag | broadcast
+	UserIDs         []string           `json:"user_ids,omitempty"`
+	DeviceIDs       []string           `json:"device_ids,omitempty"`
+	Topic           string             `json:"topic,omitempty"`
+	TagFilter       storage.TagFilter  `json:"tag_filter,omitempty"`
+	TemplateCode    string             `json:"template_code,omitempty"`
+	Payload         PushPayload        `json:"payload"`
+	QoS             *int16             `json:"qos,omitempty"`
+	CollapseKey     string             `json:"collapse_key,omitempty"`
+	TTLSec          int                `json:"ttl_sec,omitempty"`
+	ScheduleAt      *time.Time         `json:"schedule_at,omitempty"`
+	RespectTimezone bool               `json:"respect_timezone,omitempty"`
+	RateLimitQPS    int                `json:"rate_limit_qps,omitempty"`
 }
 
 // PushResult summarizes the accepted task and immediate delivery counts.
