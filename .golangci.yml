@@ -1,0 +1,44 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - misspell
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - -QF1001
+        - -ST1003
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - bodyclose
+      # coder/websocket.Dial manages the upgrade HTTP response body internally.
+      - path: cmd/bench/main\.go
+        linters:
+          - bodyclose
+      # Go 1.26 crypto deprecation migration (ecdsa.ParseUncompressedPublicKey /
+      # ParseRawPrivateKey) is deferred to a dedicated follow-up commit.
+      - path: internal/(authn/oidc|dispatcher/webpush)\.go
+        linters:
+          - staticcheck
+        text: "SA1019"

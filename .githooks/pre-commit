@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mapfile -t go_files < <(git diff --cached --name-only --diff-filter=ACM -- '*.go')
+if [ "${#go_files[@]}" -gt 0 ]; then
+  unformatted=()
+  pkg_dirs=()
+  for f in "${go_files[@]}"; do
+    if ! diff -u <(git show ":$f") <(git show ":$f" | gofmt -s) >/dev/null; then
+      unformatted+=("$f")
+    fi
+    dir="$(dirname "$f")"
+    if [ "$dir" = "." ]; then
+      pkg_dirs+=(".")
+    else
+      pkg_dirs+=("./$dir")
+    fi
+  done
+
+  if [ "${#unformatted[@]}" -gt 0 ]; then
+    echo "Unformatted staged Go files:"
+    printf '  %s\n' "${unformatted[@]}"
+    echo "Run 'make fmt' and re-stage."
+    exit 1
+  fi
+
+  mapfile -t unique_pkgs < <(printf '%s\n' "${pkg_dirs[@]}" | sort -u)
+  if [ "${#unique_pkgs[@]}" -gt 0 ]; then
+    go vet "${unique_pkgs[@]}"
+  fi
+fi
+
+mapfile -t web_js_files < <(git diff --cached --name-only --diff-filter=ACM -- 'web/*.js' 'web/**/*.js')
+if [ "${#web_js_files[@]}" -gt 0 ]; then
+  ./scripts/check-web.sh "${web_js_files[@]}"
+fi

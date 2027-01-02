@@ -1045,14 +1045,14 @@ func (e *Engine) deliverToUserWithDevices(
 	// Determine user timezone and locale from the first eligible device (default UTC / zh-CN).
 	userTZ := "UTC"
 	primaryLocale := "zh-CN"
-	for _, d := range eligible {
+	if len(eligible) > 0 {
+		d := eligible[0]
 		if d.Timezone != "" {
 			userTZ = d.Timezone
 		}
 		if d.Locale != "" {
 			primaryLocale = d.Locale
 		}
-		break
 	}
 
 	allowed, freqErr := e.freq.Allow(ctx, app.AppID, userID, userTZ, app.DailyUserCap, now)

@@ -45,6 +45,11 @@ NeoPush 是 Go 实现的多平台 Push 服务（Web / iOS / Android）。本文�
 ## 常用命令
 
 ```bash
+make hooks-install     # 启用仓库内置 Git Hooks（.githooks/pre-commit & pre-push）
+make fmt               # 格式化全部 Go 文件（gofmt -s -w .）
+make lint              # 本地静态检查（go mod verify、gofmt -s、边界隔离、web JS 语法、go vet、golangci-lint）
+make lint-fix          # 自动修复格式化与可自动修复的 lint 问题
+make check             # 本地完整 CI 预检（lint + 单元测试 + integration 编译检查）
 make test              # 运行全部单元测试（-race -shuffle=on）
 make test-integration  # 在真实 PostgreSQL/Redis 上运行 integration 测试
 make vet               # 静态检查
@@ -56,7 +61,7 @@ make docker-up         # 启动本地 PostgreSQL + Redis
 
 ## 变更要求
 
-- 新增或修改模块需附带对应 `*_test.go` 单元测试并确保 `go test -race -shuffle=on ./...` 与 `go vet ./...` 全部通过。
+- 新增或修改模块需附带对应 `*_test.go` 单元测试并确保 `make check`（含 `gofmt -s`、边界检查、`go vet`、`golangci-lint`、`go test -race -shuffle=on ./...` 与 integration 编译校验）全部通过。
 - 涉及 Lua CAS、PostgreSQL 分区、`FOR UPDATE SKIP LOCKED` 与 SQL 约束的变更，需同步维护 `//go:build integration` 集成测试。
 - 新增或修改 `internal/storage/migrations/` 迁移脚本时，同步更新 `internal/storage/neopush.sql`（含 `-- Schema Version: <N>`），由 `TestSchemaSQLMatchesMigrations` 校验一致性。
 - 修改架构边界、协议帧格式或对外 API 时，同步更新 `docs/ARCHITECTURE.md`、`README.md` 与相关 `docs/guidance/` 文档。

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "Running pre-push checks (bypass in an emergency with 'git push --no-verify')..."
+make lint
+go test -tags=integration -run=^$ ./...
+make test

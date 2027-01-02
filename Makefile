@@ -1,9 +1,10 @@
-.PHONY: test test-integration vet fmt build build-all build-gateway build-logic build-dispatcher build-scheduler build-admin build-portal build-migrate build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate
+.PHONY: test test-integration vet fmt fmt-check check-boundaries check-web lint lint-fix check hooks-install build build-all build-gateway build-logic build-dispatcher build-scheduler build-admin build-portal build-migrate build-bench tidy docker-up docker-down docker-up-distributed docker-down-distributed docker-build docker-build-all docker-build-gateway docker-build-logic docker-build-dispatcher docker-build-scheduler docker-build-admin docker-build-portal docker-build-migrate
 
 BINARY := bin/neopush
 BENCH_BINARY := bin/neopush-bench
 IMAGE_REGISTRY ?= ghcr.io/oatapp
 IMAGE_TAG ?= latest
+GOLANGCI_LINT ?= golangci-lint
 
 test:
 	go test -race -shuffle=on -count=1 ./...
@@ -16,6 +17,37 @@ vet:
 
 fmt:
 	gofmt -s -w .
+
+fmt-check:
+	./scripts/check-fmt.sh
+
+check-boundaries:
+	./scripts/check-boundaries.sh
+
+check-web:
+	./scripts/check-web.sh
+
+lint: fmt-check check-boundaries check-web vet
+	@if command -v $(GOLANGCI_LINT) >/dev/null 2>&1; then \
+		$(GOLANGCI_LINT) run ./...; \
+	else \
+		echo "Skipping golangci-lint: $(GOLANGCI_LINT) not found on PATH."; \
+	fi
+
+lint-fix: fmt
+	@if command -v $(GOLANGCI_LINT) >/dev/null 2>&1; then \
+		$(GOLANGCI_LINT) run --fix ./...; \
+	else \
+		echo "Skipping golangci-lint: $(GOLANGCI_LINT) not found on PATH."; \
+	fi
+
+check: lint test
+	go test -tags=integration -run=^$$ ./...
+
+hooks-install:
+	git config core.hooksPath .githooks
+	chmod +x .githooks/* scripts/*.sh
+	@echo "Git hooks installed (core.hooksPath=.githooks)."
 
 tidy:
 	go mod tidy

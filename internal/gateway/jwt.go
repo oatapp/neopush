@@ -153,7 +153,7 @@ func VerifyClientToken(token string, appSecret []byte, now time.Time) (ClientCla
 
 // VerifyClientTokenAny verifies token against one or more candidate secrets (supporting dual-secret rotation).
 func VerifyClientTokenAny(token string, secrets [][]byte, now time.Time) (ClientClaims, error) {
-	var lastErr error = ErrInvalidToken
+	lastErr := ErrInvalidToken
 	for _, sec := range secrets {
 		claims, err := VerifyClientToken(token, sec, now)
 		if err == nil {
