@@ -8,7 +8,11 @@
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
     terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
     "sun-moon": '<path d="M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.3 17.7-1.4 1.4"/><path d="m19.1 4.9-1.4 1.4"/>',
+    search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "rotate-ccw": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
     "layout-grid": '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
     megaphone: '<path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
     users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
@@ -18,17 +22,14 @@
     settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
     "chevron-up": '<path d="m18 15-6-6-6 6"/>',
     "chevron-down": '<path d="m6 9 6 6 6-6"/>',
+    "chevron-right": '<path d="m9 18 6-6-6-6"/>',
     copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
     "trash-2": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
     "refresh-cw": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
-    scissors: '<circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/><path d="M20 4 8.12 15.88"/><circle cx="6" cy="18" r="3"/><path d="M14.8 14.8 20 20"/>',
     activity: '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
     key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
     "file-text": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
     "external-link": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
-    radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
-    ban: '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
-    eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     "log-out": '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
     building: '<rect width="16" height="20" x="4" y="2" rx="2" ry="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M12 6h.01"/><path d="M12 10h.01"/><path d="M12 14h.01"/><path d="M16 10h.01"/><path d="M16 14h.01"/><path d="M8 10h.01"/><path d="M8 14h.01"/>',
@@ -52,6 +53,29 @@
   const setLang = (lang) => I18n.setLang(lang);
   const initLang = (onChange) => I18n.initLang(onChange);
   const toggleLang = () => I18n.toggleLang();
+
+  function icon(name, cls) {
+    const body = ICONS[name] || ICONS.bell;
+    const classes = cls ? `ui-icon ${cls}` : "ui-icon";
+    return `<svg class="${classes}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function initials(str) {
+    const s = String(str || "").trim();
+    if (!s) return "NP";
+    const parts = s.split(/[\s@._-]+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return s.slice(0, 2).toUpperCase();
+  }
 
   function getSampleBannerSvg() {
     const badge = escapeHtml(t("preview.bannerBadge"));
@@ -78,24 +102,11 @@
   const SAMPLE_BANNER_SVG = getSampleBannerSvg();
 
   let themeChangeCb = null;
-  let lastModalTrigger = null;
+  let lastOverlayTrigger = null;
   let lastDrawerTrigger = null;
-  let chartResizeObs = null;
-
-  function icon(name, cls) {
-    const body = ICONS[name] || ICONS.bell;
-    const classes = cls ? `ui-icon ${cls}` : "ui-icon";
-    return `<svg class="${classes}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
-  }
-
-  function escapeHtml(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
+  let shellRootEl = null;
+  let shellNavItems = [];
+  const chartObservers = new WeakMap();
 
   function formatNumber(n) {
     const num = Number(n || 0);
@@ -128,8 +139,27 @@
     }
   }
 
+  function cssVar(name, fallback) {
+    try {
+      const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return val || fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
   function getTheme() {
     return document.documentElement.classList.contains("dark") ? "dark" : "light";
+  }
+
+  function syncThemeDom() {
+    const isDark = getTheme() === "dark";
+    document.querySelectorAll(".theme-label").forEach((el) => {
+      el.textContent = isDark ? t("shell.themeDark") : t("shell.themeLight");
+    });
+    document.querySelectorAll("[data-theme-icon]").forEach((el) => {
+      el.innerHTML = icon(isDark ? "sun" : "moon", "ui-icon-sm");
+    });
   }
 
   function applyTheme(theme) {
@@ -138,9 +168,7 @@
     try {
       localStorage.setItem("neopush-theme", isDark ? "dark" : "light");
     } catch (_) {}
-    document.querySelectorAll(".theme-label").forEach((el) => {
-      el.textContent = isDark ? t("shell.themeDark") : t("shell.themeLight");
-    });
+    syncThemeDom();
   }
 
   function initTheme(onChange) {
@@ -183,6 +211,7 @@
     } catch (_) {}
   }
 
+  // Toasts
   function ensureToastRoot() {
     let root = document.getElementById("toast-root");
     if (!root) {
@@ -211,7 +240,7 @@
       (description ? `<div class="toast-desc">${escapeHtml(description)}</div>` : "") +
       "</div>" +
       '<div class="toast-actions">' +
-      (action ? `<button type="button" class="shadcn-btn-outline btn-xs toast-action">${escapeHtml(action.label)}</button>` : "") +
+      (action ? `<button type="button" class="btn btn-outline btn-sm toast-action">${escapeHtml(action.label)}</button>` : "") +
       `<button type="button" class="toast-close" aria-label="${escapeHtml(t("shell.dismiss"))}">${icon("x", "ui-icon-sm")}</button>` +
       "</div>";
     root.appendChild(el);
@@ -279,82 +308,115 @@
     }
   }
 
+  // Unified Overlay Manager (Modal & Right-Hand Slide-Over Sheet — strictly 1 layer max)
   function getFocusable(container) {
     return [...container.querySelectorAll(
       'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     )].filter((el) => el.offsetParent !== null);
   }
 
-  function closeModal() {
+  function ensureOverlayRoot() {
+    let root = document.getElementById("modal-root");
+    if (!root) {
+      root = document.createElement("div");
+      root.id = "modal-root";
+      root.className = "overlay-backdrop hidden";
+      document.body.appendChild(root);
+    }
+    return root;
+  }
+
+  function closeOverlay() {
     const root = document.getElementById("modal-root");
     if (!root || root.classList.contains("hidden")) return;
     root.classList.add("hidden");
+    root.classList.remove("sheet-backdrop");
     root.innerHTML = "";
-    const trigger = lastModalTrigger;
-    lastModalTrigger = null;
+    const trigger = lastOverlayTrigger;
+    lastOverlayTrigger = null;
     if (trigger && typeof trigger.focus === "function" && document.contains(trigger)) {
       trigger.focus();
     }
   }
 
   function openModal(opts) {
-    let root = document.getElementById("modal-root");
-    if (!root) {
-      root = document.createElement("div");
-      root.id = "modal-root";
-      root.className = "modal-backdrop hidden";
-      document.body.appendChild(root);
-    }
+    const root = ensureOverlayRoot();
     if (root.classList.contains("hidden")) {
-      lastModalTrigger = document.activeElement;
+      lastOverlayTrigger = document.activeElement;
     }
+    root.className = "overlay-backdrop";
     const dialogCls = opts.wide ? "modal-dialog modal-dialog-wide" : "modal-dialog";
     root.innerHTML =
-      `<div class="${dialogCls}" role="dialog" aria-modal="true" aria-labelledby="modal-title-heading">` +
-      `<div class="modal-head"><h2 id="modal-title-heading" class="modal-title">${escapeHtml(opts.title || "")}</h2>` +
-      `<button type="button" id="modal-close-x" class="shadcn-btn-ghost btn-icon" aria-label="${escapeHtml(t("common.close"))}">${icon("x", "ui-icon-sm")}</button></div>` +
+      `<div class="${dialogCls}" role="dialog" aria-modal="true" aria-labelledby="overlay-title-heading">` +
+      `<div class="modal-head"><h2 id="overlay-title-heading" class="modal-title">${escapeHtml(opts.title || "")}</h2>` +
+      `<button type="button" id="overlay-close-x" class="btn btn-ghost btn-icon-sm" aria-label="${escapeHtml(t("common.close"))}">${icon("x", "ui-icon-sm")}</button></div>` +
       `<div class="modal-body">${opts.bodyHtml || ""}</div>` +
       (opts.footerHtml ? `<div class="modal-foot">${opts.footerHtml}</div>` : "") +
       "</div>";
-    root.classList.remove("hidden");
-    const closeBtn = document.getElementById("modal-close-x");
-    if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    const closeBtn = document.getElementById("overlay-close-x");
+    if (closeBtn) closeBtn.addEventListener("click", closeOverlay);
     root.onclick = (e) => {
-      if (e.target === root) closeModal();
+      if (e.target === root) closeOverlay();
     };
     if (opts.onMount) opts.onMount(root);
 
-    // Move focus to first interactive control inside modal body/footer.
-    const dialog = root.querySelector(".modal-dialog");
+    const dialog = root.querySelector('[role="dialog"]');
     if (dialog) {
-      const target = dialog.querySelector('.modal-body input:not([disabled]), .modal-body select:not([disabled]), .modal-body textarea:not([disabled])')
-        || dialog.querySelector('.modal-foot button:not([disabled])')
+      const target = dialog.querySelector(".modal-body input:not([disabled]), .modal-body select:not([disabled]), .modal-body textarea:not([disabled])")
+        || dialog.querySelector(".modal-foot button:not([disabled])")
         || closeBtn;
       if (target && typeof target.focus === "function") target.focus();
     }
   }
 
+  function openSheet(opts) {
+    const root = ensureOverlayRoot();
+    if (root.classList.contains("hidden")) {
+      lastOverlayTrigger = document.activeElement;
+    }
+    root.className = "overlay-backdrop sheet-backdrop";
+    root.innerHTML =
+      '<div class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="overlay-title-heading">' +
+      `<div class="sheet-head"><h2 id="overlay-title-heading" class="sheet-title">${escapeHtml(opts.title || "")}</h2>` +
+      `<button type="button" id="overlay-close-x" class="btn btn-ghost btn-icon-sm" aria-label="${escapeHtml(t("common.close"))}">${icon("x", "ui-icon-sm")}</button></div>` +
+      `<div class="sheet-body">${opts.bodyHtml || ""}</div>` +
+      (opts.footerHtml ? `<div class="sheet-foot">${opts.footerHtml}</div>` : "") +
+      "</div>";
+    const closeBtn = document.getElementById("overlay-close-x");
+    if (closeBtn) closeBtn.addEventListener("click", closeOverlay);
+    root.onclick = (e) => {
+      if (e.target === root) closeOverlay();
+    };
+    if (opts.onMount) opts.onMount(root);
+
+    const panel = root.querySelector('[role="dialog"]');
+    if (panel) {
+      const target = closeBtn || panel.querySelector("button:not([disabled])");
+      if (target && typeof target.focus === "function") target.focus();
+    }
+  }
+
   function confirm(opts) {
-    const confirmCls = opts.danger ? "shadcn-btn-confirm-danger btn-xs" : "shadcn-btn-primary btn-xs";
+    const confirmCls = opts.danger ? "btn btn-destructive btn-sm" : "btn btn-primary btn-sm";
     openModal({
       title: opts.title || t("common.confirm"),
       bodyHtml: opts.description ? `<p class="text-sm text-muted">${escapeHtml(opts.description)}</p>` : "",
       footerHtml:
-        `<button type="button" id="confirm-cancel" class="shadcn-btn-outline btn-xs">${escapeHtml(t("common.cancel"))}</button>` +
+        `<button type="button" id="confirm-cancel" class="btn btn-outline btn-sm">${escapeHtml(t("common.cancel"))}</button>` +
         `<button type="button" id="confirm-ok" class="${confirmCls}"><span class="btn-label">${escapeHtml(opts.confirmLabel || t("common.confirm"))}</span></button>`,
       onMount: () => {
         const cancelBtn = document.getElementById("confirm-cancel");
         const okBtn = document.getElementById("confirm-ok");
-        cancelBtn.addEventListener("click", closeModal);
+        cancelBtn.addEventListener("click", closeOverlay);
         okBtn.addEventListener("click", async () => {
           if (typeof opts.onConfirm !== "function") {
-            closeModal();
+            closeOverlay();
             return;
           }
           setButtonLoading(okBtn, true);
           try {
             await opts.onConfirm();
-            closeModal();
+            closeOverlay();
           } catch (_) {
             setButtonLoading(okBtn, false);
           }
@@ -365,15 +427,15 @@
 
   document.addEventListener("keydown", (e) => {
     const modalRoot = document.getElementById("modal-root");
-    const modalOpen = modalRoot && !modalRoot.classList.contains("hidden");
-    if (modalOpen) {
+    const overlayOpen = modalRoot && !modalRoot.classList.contains("hidden");
+    if (overlayOpen) {
       if (e.key === "Escape") {
         e.preventDefault();
-        closeModal();
+        closeOverlay();
         return;
       }
       if (e.key === "Tab") {
-        const dialog = modalRoot.querySelector(".modal-dialog");
+        const dialog = modalRoot.querySelector('[role="dialog"]');
         if (!dialog) return;
         const focusables = getFocusable(dialog);
         if (!focusables.length) return;
@@ -402,6 +464,7 @@
     }
   });
 
+  // Buttons, Validation, Tabs & Clickable Rows
   function setButtonLoading(btn, loading) {
     if (!btn) return;
     if (loading) {
@@ -498,9 +561,96 @@
     });
   }
 
+  function debounce(fn, delayMs) {
+    let timer = null;
+    return function (...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => fn.apply(this, args), delayMs || 250);
+    };
+  }
+
+  // Delayed Skeleton View Loader (180ms delay, 300ms min display)
+  function createViewLoader(onSkeletonChange) {
+    let timer = null;
+    let activeCount = 0;
+    let showing = false;
+    let shownAt = 0;
+    return {
+      isShowing: () => showing,
+      async run(fn) {
+        activeCount++;
+        const myToken = activeCount;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (activeCount === myToken && !showing) {
+            showing = true;
+            shownAt = Date.now();
+            if (onSkeletonChange) onSkeletonChange(true);
+          }
+        }, 180);
+        try {
+          return await fn();
+        } finally {
+          if (activeCount === myToken) {
+            if (timer) { clearTimeout(timer); timer = null; }
+            const wait = showing ? Math.max(0, 300 - (Date.now() - shownAt)) : 0;
+            if (wait > 0) {
+              setTimeout(() => {
+                if (activeCount === myToken) {
+                  showing = false;
+                  if (onSkeletonChange) onSkeletonChange(false);
+                }
+              }, wait);
+            } else if (showing) {
+              showing = false;
+              if (onSkeletonChange) onSkeletonChange(false);
+            }
+          }
+        }
+      },
+      reset() {
+        activeCount++;
+        if (timer) { clearTimeout(timer); timer = null; }
+        showing = false;
+      },
+    };
+  }
+
+  // Shared UI Rendering Primitives
+  function pageHeader(title, subtitleHtml, actionHtml) {
+    return (
+      '<div class="page-header">' +
+      `<div class="min-w-0"><h1 class="page-title">${escapeHtml(title)}</h1>${subtitleHtml ? `<p class="page-subtitle">${subtitleHtml}</p>` : ""}</div>` +
+      (actionHtml ? `<div class="page-actions">${actionHtml}</div>` : "") +
+      "</div>"
+    );
+  }
+
+  function searchBox(opts) {
+    const cls = opts.wide ? "search-box search-box-wide" : "search-box";
+    return (
+      `<div class="${cls}">` +
+      `<span class="search-icon">${icon("search", "ui-icon-sm")}</span>` +
+      `<input id="${escapeHtml(opts.id)}" type="search" class="input ${opts.mono ? "mono" : ""}" aria-label="${escapeHtml(opts.placeholder || t("common.search"))}" value="${escapeHtml(opts.value || "")}" placeholder="${escapeHtml(opts.placeholder || t("common.search"))}" />` +
+      "</div>"
+    );
+  }
+
+  function renderKvList(rows, boxed) {
+    const inner = rows
+      .filter((r) => r && r.label !== undefined)
+      .map((r) =>
+        '<div class="kv-row-item">' +
+        `<span class="kv-label">${escapeHtml(r.label)}</span>` +
+        `<span class="kv-value ${r.mono ? "mono" : ""}">${r.html !== undefined ? r.html : escapeHtml(r.value ?? "—")}</span>` +
+        "</div>"
+      ).join("");
+    return `<div class="${boxed ? "inset-box " : ""}kv-list">${inner}</div>`;
+  }
+
   function renderEmptyState(opts) {
     const actionHtml = opts.actionLabel
-      ? `<button type="button" ${opts.actionId ? `id="${escapeHtml(opts.actionId)}"` : ""} ${opts.actionAttr || ""} class="shadcn-btn-outline btn-xs mt-2">${escapeHtml(opts.actionLabel)}</button>`
+      ? `<button type="button" ${opts.actionId ? `id="${escapeHtml(opts.actionId)}"` : ""} ${opts.actionAttr || ""} class="btn btn-outline btn-sm mt-2">${escapeHtml(opts.actionLabel)}</button>`
       : "";
     return (
       '<div class="empty-state">' +
@@ -515,19 +665,16 @@
     return (
       '<div class="error-banner" role="alert">' +
       `<span>${escapeHtml(opts.message || t("common.loadFailed"))}</span>` +
-      (opts.retryId ? `<button type="button" id="${escapeHtml(opts.retryId)}" class="shadcn-btn-outline btn-xs">${escapeHtml(t("common.retry"))}</button>` : "") +
+      (opts.retryId ? `<button type="button" id="${escapeHtml(opts.retryId)}" class="btn btn-outline btn-sm">${escapeHtml(t("common.retry"))}</button>` : "") +
       "</div>"
     );
   }
 
-  function debounce(fn, delayMs) {
-    let timer = null;
-    return function (...args) {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => fn.apply(this, args), delayMs || 250);
-    };
+  function renderSkeleton(heightClass) {
+    return `<div class="skeleton-block ${escapeHtml(heightClass || "skeleton-h-table")}" aria-hidden="true"></div>`;
   }
 
+  // Keyset Pagination Helpers
   function createPageState(defaultLimit) {
     return {
       items: [],
@@ -549,6 +696,19 @@
     ps.hasMore = false;
   }
 
+  function buildPageQuery(ps, extra) {
+    const params = new URLSearchParams();
+    params.set("limit", String(ps.limit));
+    const cur = ps.cursors[ps.page - 1] || "";
+    if (cur) params.set("cursor", cur);
+    if (extra) {
+      Object.entries(extra).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && String(v).trim() !== "") params.set(k, String(v).trim());
+      });
+    }
+    return params.toString();
+  }
+
   function renderPagination(opts) {
     const id = escapeHtml(opts.id || "pg");
     const page = Number(opts.page || 1);
@@ -566,12 +726,12 @@
       `<div class="table-pagination" data-pg-id="${id}">` +
       `<span class="pagination-summary">${escapeHtml(summary)}</span>` +
       '<div class="pagination-controls">' +
-      `<select class="shadcn-select pagination-size" data-pg-size="${id}" aria-label="${escapeHtml(t("pagination.pageSizeLabel"))}" ${loading ? "disabled" : ""}>` +
+      `<select class="select select-sm pagination-size" data-pg-size="${id}" aria-label="${escapeHtml(t("pagination.pageSizeLabel"))}" ${loading ? "disabled" : ""}>` +
       sizes.map((n) => `<option value="${n}" ${n === limit ? "selected" : ""}>${escapeHtml(t("pagination.perPage", { n }))}</option>`).join("") +
       "</select>" +
-      `<button type="button" class="shadcn-btn-outline btn-xs" data-pg-prev="${id}" ${page <= 1 || loading ? "disabled" : ""}>${escapeHtml(t("pagination.prev"))}</button>` +
+      `<button type="button" class="btn btn-outline btn-sm" data-pg-prev="${id}" ${page <= 1 || loading ? "disabled" : ""}>${escapeHtml(t("pagination.prev"))}</button>` +
       `<span class="pagination-page">${escapeHtml(t("pagination.page", { page: formatNumber(page) }))}</span>` +
-      `<button type="button" class="shadcn-btn-outline btn-xs" data-pg-next="${id}" ${!hasMore || loading ? "disabled" : ""}>${escapeHtml(t("pagination.next"))}</button>` +
+      `<button type="button" class="btn btn-outline btn-sm" data-pg-next="${id}" ${!hasMore || loading ? "disabled" : ""}>${escapeHtml(t("pagination.next"))}</button>` +
       "</div></div>"
     );
   }
@@ -588,10 +748,30 @@
     }
   }
 
-  function renderSkeleton(heightClass) {
-    return `<div class="skeleton-block ${escapeHtml(heightClass || "skeleton-h-table")}" aria-hidden="true"></div>`;
+  function bindPageControls(containerId, ps, loader) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    bindPagination(el, containerId.replace(/-pg$/, ""), {
+      onPrev: () => {
+        if (ps.page <= 1) return;
+        ps.page--;
+        loader(true);
+      },
+      onNext: () => {
+        if (!ps.hasMore || !ps.nextCursor) return;
+        ps.cursors[ps.page] = ps.nextCursor;
+        ps.page++;
+        loader(true);
+      },
+      onLimitChange: (lim) => {
+        ps.limit = lim;
+        resetPageState(ps);
+        loader(true);
+      },
+    });
   }
 
+  // Exception-Only Status & Domain Formatters
   function taskStatusLabel(status) {
     if (status === 0 || status === "0") return "Pending";
     if (status === 1 || status === "1") return "Running";
@@ -609,13 +789,28 @@
     return v || "—";
   }
 
-  function taskSourceBadge(source) {
-    return `<span class="badge badge-outline">${escapeHtml(taskSourceLabel(source))}</span>`;
+  function taskSourceCell(source) {
+    return `<span class="status-plain">${escapeHtml(taskSourceLabel(source))}</span>`;
   }
 
-  // Exception-only status display: normal states render as plain muted text,
-  // live/transient states show a quiet dot, roles use outline tags, and
-  // exceptions/warnings use tinted badges.
+  function taskSourceBadge(source) {
+    return taskSourceCell(source);
+  }
+
+  function renderTagsCell(tags, maxVisible) {
+    const list = Array.isArray(tags) ? tags.filter(Boolean) : [];
+    if (!list.length) return '<span class="text-muted">—</span>';
+    const limit = maxVisible || 2;
+    const shown = list.slice(0, limit);
+    const rest = list.length - shown.length;
+    return (
+      '<div class="tags-cell">' +
+      shown.map((tg) => `<span class="badge badge-outline">${escapeHtml(tg)}</span>`).join("") +
+      (rest > 0 ? `<span class="tag-more">${escapeHtml(t("common.moreTags", { count: rest }))}</span>` : "") +
+      "</div>"
+    );
+  }
+
   function statusBadge(status) {
     const label = typeof status === "number" || /^[0-4]$/.test(String(status))
       ? taskStatusLabel(status)
@@ -645,11 +840,161 @@
     return `<span class="status-plain">${escapeHtml(displayLabel)}</span>`;
   }
 
+  // Shared Device Environment & Inspection Sheets
+  function formatDeviceEnv(d) {
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ");
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ");
+    let primary = "—";
+    if (os && br) primary = `${os} · ${d.browser_name}`;
+    else if (os) primary = os;
+    else if (d.device_model) primary = d.device_model;
+    else if (br) primary = br;
+    const parts = [];
+    if (d.device_model && d.os_name) parts.push(d.device_model);
+    if (d.app_version) parts.push(`v${d.app_version}`);
+    if (d.sdk_version) parts.push(d.sdk_version);
+    return { primary, sub: parts.join(" · ") };
+  }
+
+  function renderDeviceAnalyticsCard(stats, activeDimId, fallbackTotal) {
+    const dims = [
+      { id: "os", label: t("devices.dimOs"), key: "by_os" },
+      { id: "browser", label: t("devices.dimBrowser"), key: "by_browser" },
+      { id: "platform", label: t("devices.dimPlatform"), key: "by_platform" },
+      { id: "vendor", label: t("devices.dimVendor"), key: "by_vendor" },
+      { id: "app_version", label: t("devices.dimAppVersion"), key: "by_app_version" },
+    ];
+    const activeDim = dims.find((x) => x.id === activeDimId) || dims[0];
+    const rows = stats && Array.isArray(stats[activeDim.key]) ? stats[activeDim.key].slice(0, 6) : [];
+    const hasAnyData = stats && dims.some((d) => Array.isArray(stats[d.key]) && stats[d.key].length > 0);
+    if (!hasAnyData) return "";
+
+    const total = Number(stats?.total_active || fallbackTotal || 0);
+    const maxCount = rows.reduce((m, r) => Math.max(m, Number(r.count || 0)), 0);
+
+    return (
+      '<div class="card card-pad mb-4">' +
+      '<div class="card-head">' +
+      `<div><h2 class="card-title">${escapeHtml(t("devices.envTitle"))}</h2><p class="card-sub">${escapeHtml(t("devices.envSub", { dim: activeDim.label }))}</p></div>` +
+      '<div class="tabs" role="tablist">' +
+      dims.map((d) =>
+        `<button type="button" role="tab" aria-selected="${activeDim.id === d.id}" class="tab" data-dev-dim="${d.id}" data-active="${activeDim.id === d.id}">${escapeHtml(d.label)}</button>`
+      ).join("") +
+      "</div></div>" +
+      (rows.length
+        ? '<div class="env-breakdown-list">' +
+          rows.map((r) => {
+            const cnt = Number(r.count || 0);
+            const pct = total > 0 ? (cnt / total) * 100 : 0;
+            return (
+              '<div class="env-bar-row">' +
+              `<span class="env-bar-label" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>` +
+              `<progress class="env-bar-progress" value="${cnt}" max="${maxCount || 1}"></progress>` +
+              `<span class="env-bar-val">${formatNumber(cnt)} · ${pct.toFixed(1)}%</span>` +
+              "</div>"
+            );
+          }).join("") +
+          "</div>"
+        : `<p class="text-xs text-muted">${escapeHtml(t("devices.envEmpty"))}</p>`) +
+      "</div>"
+    );
+  }
+
+  function openJsonSheet(title, objOrStr) {
+    const j = typeof objOrStr === "string" ? objOrStr : JSON.stringify(objOrStr || {}, null, 2);
+    openSheet({
+      title,
+      bodyHtml: `<pre class="code-block code-block-soft">${escapeHtml(j)}</pre>`,
+      footerHtml:
+        `<button type="button" id="sh-cp" class="btn btn-outline btn-sm">${icon("copy", "ui-icon-xs")}${escapeHtml(t("common.copyJson"))}</button>` +
+        `<button type="button" id="sh-ok" class="btn btn-primary btn-sm">${escapeHtml(t("common.close"))}</button>`,
+      onMount: () => {
+        document.getElementById("sh-cp").addEventListener("click", () => copyText(j));
+        document.getElementById("sh-ok").addEventListener("click", closeOverlay);
+      },
+    });
+  }
+
+  function openDeviceDetailsSheet(d) {
+    if (!d) return;
+    const os = [d.os_name, d.os_version].filter(Boolean).join(" ") || "—";
+    const br = [d.browser_name, d.browser_version].filter(Boolean).join(" ") || "—";
+    const meta = d.env_meta && Object.keys(d.env_meta).length ? JSON.stringify(d.env_meta, null, 2) : "";
+    const tagList = Array.isArray(d.tags) && d.tags.length
+      ? `<div class="tags-cell">${d.tags.map((tg) => `<span class="badge badge-outline">${escapeHtml(tg)}</span>`).join("")}</div>`
+      : '<span class="text-muted">—</span>';
+
+    openSheet({
+      title: t("devices.detailTitle"),
+      bodyHtml:
+        renderKvList([
+          { label: t("common.device"), value: d.device_id, mono: true },
+          { label: t("common.user"), value: d.user_id || t("common.anonymous"), mono: true },
+          { label: t("common.platform"), html: `${escapeHtml(d.platform)} · <span class="mono">${escapeHtml(d.vendor || t("common.none"))}</span>` },
+          { label: t("common.status"), html: statusBadge(d.status === 1 ? "Active" : "Disabled") },
+          { label: t("common.tags"), html: tagList },
+          { label: t("devices.detailOs"), value: os },
+          { label: t("devices.detailBrowser"), value: br },
+          { label: t("devices.detailModel"), value: d.device_model || "—" },
+          { label: t("devices.detailAppVer"), value: d.app_version || "—", mono: true },
+          { label: t("devices.detailSdkVer"), value: d.sdk_version || "—", mono: true },
+          { label: t("common.locale"), value: d.locale || "—", mono: true },
+          { label: t("devices.detailTimezone"), value: d.timezone || "—", mono: true },
+        ], true) +
+        (d.user_agent
+          ? `<div><div class="row-between mb-1"><span class="sheet-section-title">${escapeHtml(t("devices.detailUserAgent"))}</span><button type="button" id="sh-cp-ua" class="btn btn-ghost btn-sm">${icon("copy", "ui-icon-xs")}${escapeHtml(t("common.copy"))}</button></div><pre class="code-block code-block-soft">${escapeHtml(d.user_agent)}</pre></div>`
+          : "") +
+        (meta
+          ? `<div><h3 class="sheet-section-title">${escapeHtml(t("devices.detailEnvMeta"))}</h3><pre class="code-block code-block-soft">${escapeHtml(meta)}</pre></div>`
+          : ""),
+      footerHtml:
+        `<button type="button" id="sh-cp-id" class="btn btn-outline btn-sm">${icon("copy", "ui-icon-xs")}${escapeHtml(t("common.copy"))}</button>` +
+        `<button type="button" id="sh-ok" class="btn btn-primary btn-sm">${escapeHtml(t("common.close"))}</button>`,
+      onMount: () => {
+        const cpUa = document.getElementById("sh-cp-ua");
+        if (cpUa) cpUa.addEventListener("click", () => copyText(d.user_agent, t("devices.uaCopied")));
+        document.getElementById("sh-cp-id").addEventListener("click", () => copyText(d.device_id));
+        document.getElementById("sh-ok").addEventListener("click", closeOverlay);
+      },
+    });
+  }
+
+  function openTaskInspectSheet(title, task, funnel, summaryText) {
+    const f = funnel || {};
+    const j = JSON.stringify(task || {}, null, 2);
+    openSheet({
+      title,
+      bodyHtml:
+        '<div class="metric-strip">' +
+        ["accepted", "dispatched", "delivered", "displayed"].map((k) =>
+          `<div class="metric-strip-item"><div class="stat-label">${escapeHtml(t("funnel." + k))}</div><div class="metric-strip-value">${formatNumber(f[k] || 0)}</div></div>`
+        ).join("") +
+        "</div>" +
+        renderKvList([
+          { label: t("common.status"), html: statusBadge(task?.status) },
+          { label: t("common.source"), value: taskSourceLabel(task?.source) },
+          { label: t("common.target"), value: task?.target_type || "—", mono: true },
+          { label: t("common.qos"), value: task?.qos !== undefined ? `QoS ${task.qos}` : "—", mono: true },
+          { label: t("common.created"), value: formatTime(task?.created_at), mono: true },
+        ], true) +
+        (summaryText ? `<p class="text-xs text-muted tabular-nums">${escapeHtml(summaryText)}</p>` : "") +
+        `<div><h3 class="sheet-section-title">${escapeHtml(t("common.rawPayload"))}</h3><pre class="code-block code-block-soft">${escapeHtml(j)}</pre></div>`,
+      footerHtml:
+        `<button type="button" id="sh-cp" class="btn btn-outline btn-sm">${icon("copy", "ui-icon-xs")}${escapeHtml(t("common.copyJson"))}</button>` +
+        `<button type="button" id="sh-ok" class="btn btn-primary btn-sm">${escapeHtml(t("common.close"))}</button>`,
+      onMount: () => {
+        document.getElementById("sh-cp").addEventListener("click", () => copyText(j));
+        document.getElementById("sh-ok").addEventListener("click", closeOverlay);
+      },
+    });
+  }
+
+  // Charts (CSS token driven + WeakMap ResizeObserver + hover highlights)
   function prepCanvas(canvas) {
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(240, Math.round(rect.width || canvas.parentElement?.clientWidth || 500));
-    const h = Math.max(180, Math.round(rect.height || 240));
+    const h = Math.max(180, Math.round(rect.height || 260));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -673,42 +1018,44 @@
 
   function observeCanvasResize(canvas, redraw) {
     if (typeof ResizeObserver === "undefined" || !canvas || !canvas.parentElement) return;
-    if (chartResizeObs) {
-      chartResizeObs.disconnect();
-    }
+    const existing = chartObservers.get(canvas);
+    if (existing) existing.disconnect();
     let timer = null;
-    chartResizeObs = new ResizeObserver(() => {
+    const obs = new ResizeObserver(() => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         if (document.contains(canvas)) redraw();
-      }, 100);
+      }, 90);
     });
-    chartResizeObs.observe(canvas.parentElement);
+    obs.observe(canvas.parentElement);
+    chartObservers.set(canvas, obs);
   }
 
   function drawLineAreaChart(canvas, opts) {
+    let hoverIdx = -1;
     const render = () => {
       const ready = prepCanvas(canvas);
       if (!ready) return;
       const { ctx, w, h } = ready;
-      const isDark = opts.isDark !== false;
       const labels = opts.labels || [];
       const datasets = opts.datasets || [];
-      const pad = { top: 28, right: 16, bottom: 28, left: 48 };
+      const pad = { top: 30, right: 16, bottom: 28, left: 48 };
       const cw = Math.max(40, w - pad.left - pad.right);
       const ch = Math.max(40, h - pad.top - pad.bottom);
 
       let maxVal = 0;
       datasets.forEach((ds) => (ds.data || []).forEach((v) => { if (v > maxVal) maxVal = v; }));
       const empty = maxVal === 0;
-      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
+      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.18);
 
-      const gridColor = isDark ? "rgba(63,63,70,0.4)" : "rgba(228,228,231,0.9)";
-      const textColor = isDark ? "#a1a1aa" : "#5f5f6a";
+      const gridColor = cssVar("--chart-grid", "rgba(228,228,231,0.9)");
+      const textColor = cssVar("--chart-axis", "#71717a");
+      const fgColor = cssVar("--foreground", "#09090b");
+      const cardColor = cssVar("--card", "#ffffff");
       ctx.font = '11px ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
       ctx.textBaseline = "middle";
 
-      // Legend
+      // Legend (pill swatches)
       let lx = w - pad.right;
       for (let i = datasets.length - 1; i >= 0; i--) {
         const ds = datasets[i];
@@ -718,8 +1065,10 @@
         ctx.textAlign = "left";
         ctx.fillText(ds.label || "", lx, 11);
         lx -= 14;
-        ctx.fillStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
-        ctx.fillRect(lx, 7, 10, 8);
+        ctx.fillStyle = ds.color || fgColor;
+        ctx.beginPath();
+        ctx.arc(lx + 4, 11, 3.5, 0, Math.PI * 2);
+        ctx.fill();
         lx -= 14;
       }
 
@@ -746,23 +1095,59 @@
         ctx.fillText(t("chart.empty"), pad.left + cw / 2, pad.top + ch / 2);
       }
 
-      // X labels
       const step = labels.length > 1 ? cw / (labels.length - 1) : 0;
+
+      // Crosshair on hover
+      if (hoverIdx >= 0 && hoverIdx < labels.length) {
+        const hx = labels.length > 1 ? pad.left + hoverIdx * step : pad.left + cw / 2;
+        ctx.strokeStyle = gridColor;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(hx, pad.top);
+        ctx.lineTo(hx, pad.top + ch);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // X labels
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       labels.forEach((lbl, i) => {
         const x = labels.length > 1 ? pad.left + i * step : pad.left + cw / 2;
-        ctx.fillStyle = textColor;
-        ctx.fillText(String(lbl), x, h - pad.bottom + 8);
+        ctx.fillStyle = i === hoverIdx ? fgColor : textColor;
+        ctx.fillText(String(lbl), x, h - pad.bottom + 9);
       });
 
-      // Series
+      // Series (area fill + smooth stroke + points)
       datasets.forEach((ds) => {
+        const color = ds.color || fgColor;
         const pts = (ds.data || []).map((v, i) => ({
           x: labels.length > 1 ? pad.left + i * step : pad.left + cw / 2,
           y: pad.top + ch - (Math.max(0, v) / maxVal) * ch,
         }));
         if (!pts.length) return;
+
+        // Subtle area gradient for first series
+        if (pts.length > 1 && ds.area !== false) {
+          ctx.beginPath();
+          pts.forEach((p, i) => {
+            if (i === 0) ctx.moveTo(p.x, p.y);
+            else {
+              const prev = pts[i - 1];
+              const cx = (prev.x + p.x) / 2;
+              ctx.bezierCurveTo(cx, prev.y, cx, p.y, p.x, p.y);
+            }
+          });
+          ctx.lineTo(pts[pts.length - 1].x, pad.top + ch);
+          ctx.lineTo(pts[0].x, pad.top + ch);
+          ctx.closePath();
+          ctx.save();
+          ctx.globalAlpha = 0.08;
+          ctx.fillStyle = color;
+          ctx.fill();
+          ctx.restore();
+        }
+
         ctx.beginPath();
         pts.forEach((p, i) => {
           if (i === 0) ctx.moveTo(p.x, p.y);
@@ -772,47 +1157,67 @@
             ctx.bezierCurveTo(cx, prev.y, cx, p.y, p.x, p.y);
           }
         });
-        ctx.strokeStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.stroke();
 
-        pts.forEach((p) => {
+        pts.forEach((p, i) => {
+          const active = i === hoverIdx;
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-          ctx.fillStyle = ds.color || (isDark ? "#f4f4f5" : "#18181b");
+          ctx.arc(p.x, p.y, active ? 4.5 : 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = active ? cardColor : color;
           ctx.fill();
+          if (active) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
         });
       });
 
-      // Accessible summary
       const summary = labels.map((lbl, i) =>
         `${lbl}: ${datasets.map((ds) => `${ds.label} ${formatNumber((ds.data || [])[i] || 0)}`).join(", ")}`
       ).join("; ");
       canvas.setAttribute("role", "img");
       canvas.setAttribute("aria-label", summary || t("chart.empty"));
+    };
 
-      // Hover tooltip
-      const tip = ensureChartTooltip(canvas);
-      canvas.onmousemove = (e) => {
-        if (!tip || !labels.length) return;
-        const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        let closest = 0;
-        let best = Infinity;
-        labels.forEach((_, i) => {
-          const x = labels.length > 1 ? pad.left + i * step : pad.left + cw / 2;
-          const d = Math.abs(mx - x);
-          if (d < best) { best = d; closest = i; }
-        });
-        const px = labels.length > 1 ? pad.left + closest * step : pad.left + cw / 2;
-        const clampedX = Math.max(52, Math.min(w - 52, px));
-        const lines = datasets.map((ds) => `${escapeHtml(ds.label || "")}: ${formatNumber((ds.data || [])[closest] || 0)}`).join(" · ");
-        tip.innerHTML = `<div class="chart-tooltip-label">${escapeHtml(labels[closest])}</div><div class="chart-tooltip-value">${lines}</div>`;
-        tip.style.left = `${clampedX}px`;
-        tip.style.top = `${pad.top + 16}px`;
-        tip.classList.remove("hidden");
-      };
-      canvas.onmouseleave = () => { if (tip) tip.classList.add("hidden"); };
+    const tip = ensureChartTooltip(canvas);
+    canvas.onmousemove = (e) => {
+      const labels = opts.labels || [];
+      const datasets = opts.datasets || [];
+      if (!tip || !labels.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 48;
+      const padRight = 16;
+      const cw = Math.max(40, rect.width - padLeft - padRight);
+      const step = labels.length > 1 ? cw / (labels.length - 1) : 0;
+      const mx = e.clientX - rect.left;
+      let closest = 0;
+      let best = Infinity;
+      labels.forEach((_, i) => {
+        const x = labels.length > 1 ? padLeft + i * step : padLeft + cw / 2;
+        const d = Math.abs(mx - x);
+        if (d < best) { best = d; closest = i; }
+      });
+      if (closest !== hoverIdx) {
+        hoverIdx = closest;
+        render();
+      }
+      const px = labels.length > 1 ? padLeft + closest * step : padLeft + cw / 2;
+      const clampedX = Math.max(58, Math.min(rect.width - 58, px));
+      const rowsHtml = datasets.map((ds, idx) => {
+        const swatchCls = idx === 0 ? "chart-swatch chart-swatch-1" : "chart-swatch chart-swatch-2";
+        return `<div class="chart-tooltip-row"><span class="${swatchCls}"></span><span>${escapeHtml(ds.label || "")}: ${formatNumber((ds.data || [])[closest] || 0)}</span></div>`;
+      }).join("");
+      tip.innerHTML = `<div class="chart-tooltip-label">${escapeHtml(labels[closest])}</div>${rowsHtml}`;
+      tip.style.left = `${clampedX}px`;
+      tip.style.top = "44px";
+      tip.classList.remove("hidden");
+    };
+    canvas.onmouseleave = () => {
+      if (hoverIdx !== -1) { hoverIdx = -1; render(); }
+      if (tip) tip.classList.add("hidden");
     };
 
     render();
@@ -820,26 +1225,30 @@
   }
 
   function drawBarChart(canvas, opts) {
+    let hoverIdx = -1;
+    let bars = [];
     const render = () => {
       const ready = prepCanvas(canvas);
       if (!ready) return;
       const { ctx, w, h } = ready;
-      const isDark = opts.isDark !== false;
       const labels = opts.labels || [];
       const values = opts.values || [];
       const colors = opts.colors || [];
-      const pad = { top: 20, right: 16, bottom: 30, left: 48 };
+      const swatches = opts.swatches || [];
+      const pad = { top: 22, right: 16, bottom: 30, left: 48 };
       const cw = Math.max(40, w - pad.left - pad.right);
       const ch = Math.max(40, h - pad.top - pad.bottom);
 
       let maxVal = 0;
       values.forEach((v) => { if (v > maxVal) maxVal = v; });
       const empty = maxVal === 0;
-      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.15);
+      maxVal = maxVal <= 5 ? 5 : Math.ceil(maxVal * 1.18);
 
-      const gridColor = isDark ? "rgba(63,63,70,0.4)" : "rgba(228,228,231,0.9)";
-      const textColor = isDark ? "#a1a1aa" : "#5f5f6a";
-      const defaultBar = isDark ? "#e4e4e7" : "#18181b";
+      const gridColor = cssVar("--chart-grid", "rgba(228,228,231,0.9)");
+      const textColor = cssVar("--chart-axis", "#71717a");
+      const fgColor = cssVar("--foreground", "#09090b");
+      const hoverBg = cssVar("--chart-hover", "rgba(24,24,27,0.045)");
+      const defaultBar = cssVar("--chart-1", "#18181b");
       ctx.font = '11px ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
 
       for (let i = 0; i <= 4; i++) {
@@ -865,18 +1274,25 @@
       }
 
       const slot = labels.length ? cw / labels.length : cw;
-      const barW = Math.min(48, Math.max(12, slot * 0.56));
-      const bars = [];
+      const barW = Math.min(52, Math.max(14, slot * 0.54));
+      bars = [];
       labels.forEach((lbl, i) => {
         const v = Math.max(0, Number(values[i] || 0));
         const bh = (v / maxVal) * ch;
-        const x = pad.left + i * slot + (slot - barW) / 2;
+        const slotX = pad.left + i * slot;
+        const x = slotX + (slot - barW) / 2;
         const y = pad.top + ch - bh;
-        bars.push({ lbl, v, x, y, w: barW, h: bh, cx: x + barW / 2 });
+        bars.push({ lbl, v, x, y, w: barW, h: bh, cx: x + barW / 2, swatch: swatches[i] || "chart-swatch-1" });
+
+        if (i === hoverIdx) {
+          ctx.fillStyle = hoverBg;
+          ctx.fillRect(slotX + 2, pad.top, slot - 4, ch);
+        }
+
         ctx.fillStyle = colors[i] || defaultBar;
-        const r = Math.min(4, bh / 2, barW / 2);
-        ctx.beginPath();
+        const r = Math.min(5, bh / 2, barW / 2);
         if (bh > 0) {
+          ctx.beginPath();
           ctx.moveTo(x, pad.top + ch);
           ctx.lineTo(x, y + r);
           ctx.quadraticCurveTo(x, y, x + r, y);
@@ -886,46 +1302,106 @@
           ctx.closePath();
           ctx.fill();
         }
-        ctx.fillStyle = textColor;
+        ctx.fillStyle = i === hoverIdx ? fgColor : textColor;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        ctx.fillText(String(lbl), x + barW / 2, h - pad.bottom + 8);
+        ctx.fillText(String(lbl), x + barW / 2, h - pad.bottom + 9);
         if (v > 0 && bh > 14) {
-          ctx.fillStyle = isDark ? "#f4f4f5" : "#09090b";
+          ctx.fillStyle = fgColor;
           ctx.textBaseline = "bottom";
-          ctx.fillText(formatCompact(v), x + barW / 2, y - 4);
+          ctx.fillText(formatCompact(v), x + barW / 2, y - 5);
         }
       });
 
       const summary = labels.map((lbl, i) => `${lbl}: ${formatNumber(values[i] || 0)}`).join(", ");
       canvas.setAttribute("role", "img");
       canvas.setAttribute("aria-label", summary || t("chart.empty"));
+    };
 
-      const tip = ensureChartTooltip(canvas);
-      canvas.onmousemove = (e) => {
-        if (!tip || !bars.length) return;
-        const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const idx = Math.floor((mx - pad.left) / slot);
-        if (idx < 0 || idx >= bars.length) {
-          tip.classList.add("hidden");
-          return;
-        }
-        const b = bars[idx];
-        const clampedX = Math.max(48, Math.min(w - 48, b.cx));
-        const clampedY = Math.max(36, b.y);
-        tip.innerHTML = `<div class="chart-tooltip-label">${escapeHtml(b.lbl)}</div><div class="chart-tooltip-value">${escapeHtml(formatNumber(b.v))}</div>`;
-        tip.style.left = `${clampedX}px`;
-        tip.style.top = `${clampedY}px`;
-        tip.classList.remove("hidden");
-      };
-      canvas.onmouseleave = () => { if (tip) tip.classList.add("hidden"); };
+    const tip = ensureChartTooltip(canvas);
+    canvas.onmousemove = (e) => {
+      if (!tip || !bars.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 48;
+      const padRight = 16;
+      const cw = Math.max(40, rect.width - padLeft - padRight);
+      const slot = cw / bars.length;
+      const mx = e.clientX - rect.left;
+      const idx = Math.floor((mx - padLeft) / slot);
+      if (idx < 0 || idx >= bars.length) {
+        if (hoverIdx !== -1) { hoverIdx = -1; render(); }
+        tip.classList.add("hidden");
+        return;
+      }
+      if (idx !== hoverIdx) {
+        hoverIdx = idx;
+        render();
+      }
+      const b = bars[idx];
+      const clampedX = Math.max(52, Math.min(rect.width - 52, b.cx));
+      const clampedY = Math.max(42, b.y);
+      tip.innerHTML =
+        `<div class="chart-tooltip-label">${escapeHtml(b.lbl)}</div>` +
+        `<div class="chart-tooltip-row"><span class="chart-swatch ${escapeHtml(b.swatch)}"></span><span>${escapeHtml(formatNumber(b.v))}</span></div>`;
+      tip.style.left = `${clampedX}px`;
+      tip.style.top = `${clampedY}px`;
+      tip.classList.remove("hidden");
+    };
+    canvas.onmouseleave = () => {
+      if (hoverIdx !== -1) { hoverIdx = -1; render(); }
+      if (tip) tip.classList.add("hidden");
     };
 
     render();
     observeCanvasResize(canvas, render);
   }
 
+  function drawFunnelChart(canvas, funnel) {
+    if (!canvas) return;
+    const f = funnel || {};
+    const c1 = cssVar("--chart-1", "#18181b");
+    const c2 = cssVar("--chart-2", "#71717a");
+    const cd = cssVar("--chart-danger", "#dc2626");
+    const cw = cssVar("--chart-warn", "#d97706");
+    drawBarChart(canvas, {
+      labels: [
+        t("funnel.accepted"),
+        t("funnel.dispatched"),
+        t("funnel.delivered"),
+        t("funnel.displayed"),
+        t("funnel.clicked"),
+        t("funnel.failed"),
+        t("funnel.revoked"),
+      ],
+      values: [f.accepted, f.dispatched, f.delivered, f.displayed, f.clicked, f.failed, f.revoked].map((x) => Number(x || 0)),
+      colors: [c1, c1, c1, c2, c2, cd, cw],
+      swatches: ["chart-swatch-1", "chart-swatch-1", "chart-swatch-1", "chart-swatch-2", "chart-swatch-2", "chart-swatch-danger", "chart-swatch-warn"],
+    });
+  }
+
+  function drawActivityChart(canvas, tasks) {
+    if (!canvas) return;
+    const map = new Map();
+    (tasks || []).slice().reverse().forEach((task) => {
+      const day = String(task.created_at || "").slice(5, 10) || t("common.today");
+      const cur = map.get(day) || { q1: 0, q0: 0 };
+      if (Number(task.qos) === 1) cur.q1++;
+      else cur.q0++;
+      map.set(day, cur);
+    });
+    const labels = [...map.keys()];
+    const c1 = cssVar("--chart-1", "#18181b");
+    const c2 = cssVar("--chart-2", "#71717a");
+    drawLineAreaChart(canvas, {
+      labels: labels.length ? labels : [t("common.today")],
+      datasets: [
+        { label: "QoS 1", data: labels.length ? labels.map((l) => map.get(l).q1) : [0], color: c1, area: true },
+        { label: "QoS 0", data: labels.length ? labels.map((l) => map.get(l).q0) : [0], color: c2, area: false },
+      ],
+    });
+  }
+
+  // Device Notification Preview
   function renderDevicePreview(opts) {
     const p = opts.platform || "ios";
     const exp = opts.expanded !== false;
@@ -933,16 +1409,16 @@
     const showImg = exp && opts.includeImage && opts.imageUrl;
     const imgSrc = !opts.imageUrl || opts.imageUrl === SAMPLE_BANNER_SVG ? getSampleBannerSvg() : opts.imageUrl;
     return (
-      '<div class="shadcn-card">' +
+      '<div class="card">' +
       '<div class="preview-header">' +
       `<span class="text-sm font-medium">${escapeHtml(t("preview.title"))}</span>` +
       '<div class="row">' +
-      '<div class="shadcn-tabs-list" role="tablist">' +
-      `<button type="button" role="tab" aria-selected="${p === "ios"}" class="shadcn-tab" data-preview-plat="ios" data-active="${p === "ios"}">iOS</button>` +
-      `<button type="button" role="tab" aria-selected="${p === "android"}" class="shadcn-tab" data-preview-plat="android" data-active="${p === "android"}">Android</button>` +
-      `<button type="button" role="tab" aria-selected="${p === "web"}" class="shadcn-tab" data-preview-plat="web" data-active="${p === "web"}">Web</button>` +
+      '<div class="tabs" role="tablist">' +
+      `<button type="button" role="tab" aria-selected="${p === "ios"}" class="tab" data-preview-plat="ios" data-active="${p === "ios"}">iOS</button>` +
+      `<button type="button" role="tab" aria-selected="${p === "android"}" class="tab" data-preview-plat="android" data-active="${p === "android"}">Android</button>` +
+      `<button type="button" role="tab" aria-selected="${p === "web"}" class="tab" data-preview-plat="web" data-active="${p === "web"}">Web</button>` +
       "</div>" +
-      `<button type="button" id="btn-toggle-expand" class="shadcn-btn-outline btn-xs">${escapeHtml(exp ? t("preview.expanded") : t("preview.compact"))}</button>` +
+      `<button type="button" id="btn-toggle-expand" class="btn btn-outline btn-sm">${escapeHtml(exp ? t("preview.expanded") : t("preview.compact"))}</button>` +
       "</div></div>" +
       '<div class="preview-stage">' +
       (opts.dataOnly
@@ -956,11 +1432,11 @@
           '<div class="flex-1 min-w-0">' +
           '<div class="row-between">' +
           `<span class="text-xs font-semibold truncate">${escapeHtml(opts.title || t("preview.defaultTitle"))}</span>` +
-          `<span class="text-10 text-muted whitespace-nowrap">${escapeHtml(t("preview.now"))}</span>` +
+          `<span class="text-2xs text-muted whitespace-nowrap">${escapeHtml(t("preview.now"))}</span>` +
           "</div>" +
-          (p === "ios" && opts.subtitle ? `<div class="text-11 font-medium truncate">${escapeHtml(opts.subtitle)}</div>` : "") +
+          (p === "ios" && opts.subtitle ? `<div class="text-xs font-medium truncate">${escapeHtml(opts.subtitle)}</div>` : "") +
           `<p class="preview-body ${exp ? "" : "line-clamp-1"}">${escapeHtml(opts.body || t("preview.defaultBody"))}</p>` +
-          (opts.deepLink && exp ? `<div class="text-10 mono text-muted truncate mt-1">${escapeHtml(opts.deepLink)}</div>` : "") +
+          (opts.deepLink && exp ? `<div class="text-2xs mono text-muted truncate mt-1">${escapeHtml(opts.deepLink)}</div>` : "") +
           "</div></div>" +
           (showImg ? `<img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(t("preview.imageAlt"))}" class="preview-banner" />` : "") +
           "</div>") +
@@ -968,94 +1444,164 @@
     );
   }
 
-  function renderNavButtons(items, activeView) {
-    return items.map((item) => {
-      const active = activeView === item.id || (item.match && item.match.includes(activeView));
-      const badgeVal = typeof item.badge === "function" ? item.badge() : item.badge;
-      const badgeCls = item.badgeOk ? "nav-badge nav-badge-ok" : "nav-badge";
-      return (
-        `<button type="button" class="nav-item" data-nav="${escapeHtml(item.id)}" data-active="${active}" ${active ? 'aria-current="page"' : ""}>` +
-        `<span class="nav-item-label">${icon(item.icon)}<span>${escapeHtml(item.label)}</span></span>` +
-        (badgeVal ? `<span class="${badgeCls}">${escapeHtml(badgeVal)}</span>` : "") +
-        "</button>"
-      );
+  // Persistent Grouped App Shell (mountShell once + updateShell in-place)
+  function renderGroupedNav(items, activeView) {
+    const groups = [];
+    let current = null;
+    (items || []).forEach((item) => {
+      const gName = item.group || "";
+      if (!current || current.name !== gName) {
+        current = { name: gName, items: [] };
+        groups.push(current);
+      }
+      current.items.push(item);
+    });
+    return groups.map((g) =>
+      '<div class="nav-group">' +
+      (g.name ? `<div class="nav-group-label">${escapeHtml(g.name)}</div>` : "") +
+      g.items.map((item) => {
+        const active = activeView === item.id || (item.match && item.match.includes(activeView));
+        const badgeVal = typeof item.badge === "function" ? item.badge() : item.badge;
+        const badgeCls = item.badgeOk ? "nav-badge nav-badge-ok" : "nav-badge";
+        return (
+          `<button type="button" class="nav-item" data-nav="${escapeHtml(item.id)}" data-active="${active}" ${active ? 'aria-current="page"' : ""}>` +
+          `<span class="nav-item-label">${icon(item.icon)}<span>${escapeHtml(item.label)}</span></span>` +
+          `<span class="${badgeCls} ${badgeVal ? "" : "hidden"}" data-nav-badge="${escapeHtml(item.id)}">${escapeHtml(badgeVal || "")}</span>` +
+          "</button>"
+        );
+      }).join("") +
+      "</div>"
+    ).join("");
+  }
+
+  function renderContextHtml(contextParts) {
+    const parts = (contextParts || []).filter(Boolean);
+    if (!parts.length) return "";
+    return parts.map((part, i, arr) => {
+      const cls = i === arr.length - 1 ? "topbar-context-current truncate" : "truncate";
+      const sep = i < arr.length - 1 ? `<span class="topbar-sep">${icon("chevron-right", "ui-icon-xs")}</span>` : "";
+      return `<span class="${cls}">${escapeHtml(part)}</span>${sep}`;
     }).join("");
   }
 
-  function renderShell(cfg) {
-    const themeLabel = getTheme() === "dark" ? t("shell.themeDark") : t("shell.themeLight");
+  function mountShell(container, cfg, handlers) {
+    if (!container) return;
+    shellRootEl = container;
+    shellNavItems = cfg.navItems || [];
+    const isDark = getTheme() === "dark";
+    const themeLabel = isDark ? t("shell.themeDark") : t("shell.themeLight");
+    const themeIcon = icon(isDark ? "sun" : "moon", "ui-icon-sm");
     const langLabel = t("shell.langShort");
-    const navHtml = renderNavButtons(cfg.navItems || [], cfg.activeView);
+    const navHtml = renderGroupedNav(shellNavItems, cfg.activeView);
     const brandIcon = icon(cfg.brandIcon || "bell");
     const statusDotCls = cfg.statusTone === "err" ? "status-dot status-dot-err" : cfg.statusTone === "warn" ? "status-dot status-dot-warn" : "status-dot";
+    const testBtn = cfg.showTest
+      ? `<button type="button" class="btn btn-outline btn-sm" data-shell-action="test">${icon("terminal", "ui-icon-xs")}${escapeHtml(t("common.test"))}</button>`
+      : "";
 
-    const crumbs = cfg.breadcrumb || [];
-    const breadcrumbHtml = crumbs.length >= 3
-      ? crumbs.map((part, i, arr) => {
-          const cls = i < arr.length - 1 ? "text-muted" : "";
-          return `<span class="${cls}">${escapeHtml(part)}</span>${i < arr.length - 1 ? '<span class="breadcrumb-sep">/</span>' : ""}`;
-        }).join("")
-      : (crumbs.length ? `<span>${escapeHtml(crumbs[crumbs.length - 1])}</span>` : "");
-
-    const actionButtons = (showTest, showNew) => {
-      let out = "";
-      if (cfg.showTest === true && showTest) {
-        out += `<button type="button" class="shadcn-btn-outline btn-xs" data-shell-action="test">${icon("terminal", "ui-icon-xs")}${escapeHtml(t("common.test"))}</button>`;
-      }
-      if (cfg.showNew === true && showNew) {
-        out += `<button type="button" class="shadcn-btn-primary btn-xs" data-shell-action="new">${icon("plus", "ui-icon-xs")}${escapeHtml(cfg.newLabel || t("common.new"))}</button>`;
-      }
-      return out;
-    };
-
-    const footerActions =
-      `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-shell-action="lang">` +
+    const drawerUtilsHtml =
+      '<div class="sidebar-drawer-utils">' +
+      `<button type="button" class="btn btn-ghost btn-sm btn-justify-between" data-shell-action="lang">` +
       `<span class="row">${icon("globe", "ui-icon-xs")}${escapeHtml(t("shell.language"))}</span>` +
       `<span class="lang-label text-muted">${escapeHtml(langLabel)}</span>` +
       "</button>" +
-      `<button type="button" class="shadcn-btn-ghost btn-justify-between btn-xs" data-shell-action="theme">` +
+      `<button type="button" class="btn btn-ghost btn-sm btn-justify-between" data-shell-action="theme">` +
       `<span class="row">${icon("sun-moon", "ui-icon-xs")}${escapeHtml(t("shell.appearance"))}</span>` +
       `<span class="theme-label text-muted">${escapeHtml(themeLabel)}</span>` +
       "</button>" +
-      (cfg.footerHtml || "");
+      "</div>";
 
-    return (
-      '<div class="app-shell">' +
+    container.innerHTML =
+      '<div class="app-shell" data-shell-mounted="true">' +
       `<a href="#view-root" class="skip-link">${escapeHtml(t("shell.skipToContent"))}</a>` +
       '<header class="mobile-topbar">' +
       '<div class="mobile-brand">' +
-      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-open" aria-label="${escapeHtml(t("shell.openMenu"))}">${icon("menu")}</button>` +
+      `<button type="button" class="btn btn-ghost btn-icon-sm" data-shell-action="menu-open" aria-label="${escapeHtml(t("shell.openMenu"))}">${icon("menu")}</button>` +
       `<div class="brand-mark brand-mark-sm">${brandIcon}</div>` +
       `<span class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</span>` +
       "</div>" +
-      `<div class="mobile-actions">${actionButtons(true, true)}</div>` +
+      `<div class="mobile-actions">${testBtn}</div>` +
       "</header>" +
       '<div id="mobile-nav-drawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true">' +
       '<div class="drawer-panel">' +
       '<div class="drawer-head">' +
-      `<div class="row"><div class="brand-mark">${brandIcon}</div><div><div class="brand-title">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
-      `<button type="button" class="shadcn-btn-ghost btn-icon" data-shell-action="menu-close" aria-label="${escapeHtml(t("shell.closeMenu"))}">${icon("x")}</button>` +
+      `<div class="row min-w-0"><div class="brand-mark brand-mark-sm">${brandIcon}</div><div class="min-w-0"><div class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub truncate">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
+      `<button type="button" class="btn btn-ghost btn-icon-sm" data-shell-action="menu-close" aria-label="${escapeHtml(t("shell.closeMenu"))}">${icon("x")}</button>` +
       "</div>" +
-      (cfg.sidebarTopHtml ? `<div class="stack-sm">${cfg.sidebarTopHtml}</div>` : "") +
+      (cfg.sidebarTopHtml ? `<div class="sidebar-selectors" data-shell-selectors="drawer">${cfg.sidebarTopHtml}</div>` : "") +
       `<nav class="sidebar-nav" aria-label="Main navigation">${navHtml}</nav>` +
-      `<div class="sidebar-footer">${footerActions}</div>` +
+      `<div class="sidebar-footer">${drawerUtilsHtml}${cfg.footerHtml || ""}</div>` +
       "</div></div>" +
       '<aside class="sidebar">' +
       `<div class="sidebar-head"><div class="brand-mark">${brandIcon}</div><div class="min-w-0"><div class="brand-title truncate">${escapeHtml(cfg.brandTitle || "NeoPush")}</div><div class="brand-sub truncate">${escapeHtml(cfg.brandSubtitle || "")}</div></div></div>` +
-      (cfg.sidebarTopHtml ? `<div class="sidebar-selectors">${cfg.sidebarTopHtml}</div>` : "") +
+      (cfg.sidebarTopHtml ? `<div class="sidebar-selectors" data-shell-selectors="desktop">${cfg.sidebarTopHtml}</div>` : "") +
       `<nav class="sidebar-nav" aria-label="Main navigation">${navHtml}</nav>` +
-      `<div class="sidebar-footer">${footerActions}</div>` +
+      (cfg.footerHtml ? `<div class="sidebar-footer">${cfg.footerHtml}</div>` : "") +
       "</aside>" +
       '<div class="main-area">' +
-      '<div class="desktop-topbar">' +
-      `<div class="breadcrumb">${breadcrumbHtml}</div>` +
+      '<header class="desktop-topbar">' +
+      `<div id="shell-context" class="topbar-context">${renderContextHtml(cfg.context || cfg.breadcrumb)}</div>` +
       '<div class="topbar-right">' +
-      (cfg.statusText ? `<span id="shell-status-pill" class="status-pill"><span id="shell-status-dot" class="${statusDotCls}"></span><span id="shell-status-text">${escapeHtml(cfg.statusText)}</span></span>` : "") +
-      actionButtons(true, true) +
-      "</div></div>" +
+      `<span id="shell-status-pill" class="status-pill ${cfg.statusText ? "" : "hidden"}"><span id="shell-status-dot" class="${statusDotCls}"></span><span id="shell-status-text">${escapeHtml(cfg.statusText || "")}</span></span>` +
+      testBtn +
+      (cfg.statusText || cfg.showTest ? '<span class="topbar-divider" aria-hidden="true"></span>' : "") +
+      `<button type="button" class="btn btn-ghost btn-sm" data-shell-action="lang" aria-label="${escapeHtml(t("shell.switchLang"))}"><span class="lang-label">${escapeHtml(langLabel)}</span></button>` +
+      `<button type="button" class="btn btn-ghost btn-icon-sm" data-shell-action="theme" aria-label="${escapeHtml(t("shell.toggleTheme"))}"><span data-theme-icon>${themeIcon}</span></button>` +
+      "</div></header>" +
       '<main class="content-container"><div id="view-root" tabindex="-1"></div></main>' +
-      "</div></div>"
-    );
+      "</div></div>";
+
+    bindShellEvents(handlers || {});
+    if (handlers && typeof handlers.onAfterMount === "function") handlers.onAfterMount(container);
+  }
+
+  function updateShell(cfg) {
+    if (!shellRootEl || !shellRootEl.querySelector("[data-shell-mounted]")) return false;
+    if (cfg.navItems) shellNavItems = cfg.navItems;
+    const activeView = cfg.activeView;
+
+    shellRootEl.querySelectorAll("[data-nav]").forEach((btn) => {
+      const id = btn.getAttribute("data-nav");
+      const item = shellNavItems.find((x) => x.id === id);
+      const active = activeView === id || (item && item.match && item.match.includes(activeView));
+      btn.setAttribute("data-active", String(Boolean(active)));
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+      if (item) {
+        const badgeEl = btn.querySelector("[data-nav-badge]");
+        if (badgeEl) {
+          const val = typeof item.badge === "function" ? item.badge() : item.badge;
+          badgeEl.textContent = val || "";
+          badgeEl.classList.toggle("hidden", !val);
+          badgeEl.classList.toggle("nav-badge-ok", Boolean(item.badgeOk));
+        }
+      }
+    });
+
+    const ctxEl = document.getElementById("shell-context");
+    if (ctxEl && (cfg.context !== undefined || cfg.breadcrumb !== undefined)) {
+      ctxEl.innerHTML = renderContextHtml(cfg.context || cfg.breadcrumb);
+    }
+
+    const pill = document.getElementById("shell-status-pill");
+    const dot = document.getElementById("shell-status-dot");
+    const txt = document.getElementById("shell-status-text");
+    if (pill && cfg.statusText !== undefined) {
+      pill.classList.toggle("hidden", !cfg.statusText);
+      if (txt) txt.textContent = cfg.statusText || "";
+    }
+    if (dot && cfg.statusTone !== undefined) {
+      dot.className = cfg.statusTone === "err" ? "status-dot status-dot-err" : cfg.statusTone === "warn" ? "status-dot status-dot-warn" : "status-dot";
+    }
+    return true;
+  }
+
+  function updateShellSelectors(html, onBind) {
+    if (!shellRootEl) return;
+    shellRootEl.querySelectorAll("[data-shell-selectors]").forEach((el) => {
+      el.innerHTML = html;
+    });
+    if (typeof onBind === "function") onBind(shellRootEl);
   }
 
   function bindShellEvents(handlers) {
@@ -1110,11 +1656,6 @@
         if (handlers.onTest) handlers.onTest();
       });
     });
-    document.querySelectorAll('[data-shell-action="new"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (handlers.onNew) handlers.onNew();
-      });
-    });
   }
 
   window.NeoUI = {
@@ -1128,6 +1669,7 @@
     toggleLang,
     icon,
     escapeHtml,
+    initials,
     formatNumber,
     formatCompact,
     formatTime,
@@ -1140,28 +1682,46 @@
     toast,
     copyText,
     openModal,
-    closeModal,
+    openSheet,
+    closeOverlay,
+    closeModal: closeOverlay,
     confirm,
     setButtonLoading,
     validateField,
     bindTabKeyboard,
     bindClickableRows,
+    debounce,
+    createViewLoader,
+    pageHeader,
+    searchBox,
+    renderKvList,
     renderEmptyState,
     renderErrorBanner,
     renderSkeleton,
-    debounce,
     createPageState,
     resetPageState,
+    buildPageQuery,
     renderPagination,
     bindPagination,
+    bindPageControls,
     taskStatusLabel,
     taskSourceLabel,
+    taskSourceCell,
     taskSourceBadge,
+    renderTagsCell,
     statusBadge,
+    formatDeviceEnv,
+    renderDeviceAnalyticsCard,
+    openJsonSheet,
+    openDeviceDetailsSheet,
+    openTaskInspectSheet,
     drawLineAreaChart,
     drawBarChart,
+    drawFunnelChart,
+    drawActivityChart,
     renderDevicePreview,
-    renderShell,
-    bindShellEvents,
+    mountShell,
+    updateShell,
+    updateShellSelectors,
   };
 })();

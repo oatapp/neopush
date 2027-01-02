@@ -836,6 +836,33 @@
       "static.quickTest.optBroadcast": "Broadcast (QoS 0)",
       "static.quickTest.acceptedToast": "Test sent",
       "static.quickTest.failedToast": "Send failed",
+
+      // Navigation Groups
+      "nav.group.platform": "Platform",
+      "nav.group.governance": "Governance",
+      "nav.group.observe": "Observe",
+      "nav.group.workspace": "Workspace",
+      "nav.group.console": "Console",
+      "nav.group.diagnostics": "Diagnostics",
+      "nav.group.configuration": "Configuration",
+
+      // Added Common / Shell / Human-readable Labels
+      "common.reset": "Reset",
+      "common.metadata": "Metadata",
+      "common.rawPayload": "Raw payload",
+      "common.moreTags": "+{count}",
+      "shell.toggleTheme": "Toggle theme",
+      "shell.workspace": "Workspace",
+      "admin.contextLabel": "Platform admin",
+      "admin.security.inboxDefault": "Inbox default partition",
+      "admin.security.logsDefault": "Delivery logs default partition",
+      "admin.security.recentDlq": "Recent webhook DLQ",
+      "portal.settings.qpsLimit": "QPS limit",
+      "portal.settings.dailyCap": "Daily user cap",
+      "portal.settings.appIdLabel": "App ID",
+      "portal.settings.appKeyLabel": "App key",
+      "static.contextLabel": "Local dev",
+      "static.compose.sideWsShort": "{conns} active · seq {seq}",
     },
 
     "zh-CN": {
@@ -1669,6 +1696,33 @@
       "static.quickTest.optBroadcast": "broadcast（QoS 0）",
       "static.quickTest.acceptedToast": "测试推送已受理",
       "static.quickTest.failedToast": "测试推送失败",
+
+      // Navigation Groups
+      "nav.group.platform": "平台",
+      "nav.group.governance": "治理与审计",
+      "nav.group.observe": "观测",
+      "nav.group.workspace": "工作区",
+      "nav.group.console": "控制台",
+      "nav.group.diagnostics": "诊断",
+      "nav.group.configuration": "配置",
+
+      // Added Common / Shell / Human-readable Labels
+      "common.reset": "重置",
+      "common.metadata": "元数据",
+      "common.rawPayload": "原始载荷",
+      "common.moreTags": "+{count}",
+      "shell.toggleTheme": "切换主题",
+      "shell.workspace": "工作区",
+      "admin.contextLabel": "平台管理",
+      "admin.security.inboxDefault": "收件箱默认分区",
+      "admin.security.logsDefault": "投递日志默认分区",
+      "admin.security.recentDlq": "近期 Webhook 死信",
+      "portal.settings.qpsLimit": "QPS 限流",
+      "portal.settings.dailyCap": "单用户日上限",
+      "portal.settings.appIdLabel": "应用 ID",
+      "portal.settings.appKeyLabel": "App Key",
+      "static.contextLabel": "本地调试",
+      "static.compose.sideWsShort": "{conns} 在线 · seq {seq}",
     },
   };
 
